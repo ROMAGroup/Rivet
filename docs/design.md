@@ -1,0 +1,168 @@
+# Rivet design
+
+How Rivet is built, why, and what is built so far. For setup see
+[rivetga-setup.md](rivetga-setup.md).
+
+## Status
+
+| Module | State |
+|--------|-------|
+| GitHub integration and durable event intake | Milestone 1 |
+| Repository indexing and the Change Graph | Milestone 1 |
+| Change Passport, published as a Check run | Milestone 1 |
+| Adaptive Validation | Not built |
+| Failure Forensics | Not built |
+| Collision Radar | Not built (passport lists related open changes only) |
+| Flow Autopsy | Not built |
+| Agent-Aware Integration (MCP) | Not built |
+
+Milestone 1 arrives as a stack of PRs; this table is true once they merge.
+
+## Principles
+- **Evidence or "unknown".** Every finding has a confidence (low, medium,
+  high, certain) and evidence. What Rivet can't see goes in the passport's
+  `unknowns` list, never into a guess.
+- **Store, then acknowledge.** A webhook is answered `202` only after it is
+  committed to SQLite. A storage error answers `503` so GitHub records a
+  failed delivery that can be redelivered.
+- **Full-state events.** A pull request event carries its whole state, so
+  duplicates and out-of-order arrivals are resolved by comparing the
+  provider's `updated_at`, not by arrival order.
+- **Never run analysed code.** Analysis reads Git objects and tokenizes
+  text. It never builds, tests or runs a repository's scripts.
+- **Content-addressed cache.** Per-file results are keyed by Git blob id and
+  analyzer version, so a result is never stale and unchanged files cost
+  nothing on the next commit.
+- **One provider edge.** Only `rivet-github` knows GitHub shapes. Everything
+  else uses `rivet-core` types, so another code host is a new adapter.
+
+## Components
+
+```
+GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue)
+                                                │ claim (lease)
+                                                v
+                                         rivet worker
+                     ┌──────────────┬──────────┼────────────┬─────────────┐
+                     v              v          v            v             v
+               normalize      git mirror   rivet-index  rivet-passport  Checks API
+             (rivet-github)  (fetch PR    (Change Graph) (passport)    (RivetGA token)
+                              commits)
+```
+
+| Crate | Responsibility |
+|-------|----------------|
+| `rivet-core` | Models: `RepoKey`, `DomainEvent`, `Confidence`, `Evidence`, `ChangePassport`, the `BlobCache` trait |
+| `rivet-github` | Webhook header and HMAC checks, payload to `DomainEvent`, App JWT, installation tokens, check runs, open-PR listing |
+| `rivet-store` | SQLite (WAL): event log and work queue, repositories, change requests, analysis cache, passports |
+| `rivet-index` | Git reading via the `git` CLI, language detection, manifests, per-file extraction, diff, Change Graph |
+| `rivet-passport` | Computes and renders the Change Passport |
+| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `index`, `passport` |
+
+### Event flow
+1. `rivet serve` checks size (25 MB, GitHub's limit), headers and the
+   `X-Hub-Signature-256` HMAC. Bad signature: `401`, nothing stored.
+2. The delivery is inserted under `UNIQUE(provider, delivery_id)`. A repeat
+   delivery answers `200` and is not queued again.
+3. `rivet worker` claims the oldest ready event with a lease. A crashed
+   worker's lease expires and the event is retried.
+4. The payload is normalized. Malformed or unsupported events complete with
+   a recorded outcome; they are not retried forever.
+5. A change-request state is applied only if its `(updated_at, delivery seq)`
+   is not older than the stored one. Older states are ignored as stale.
+6. For an open change request whose head has no passport yet, the worker
+   fetches only the missing commits into a bare mirror, indexes base and
+   head, computes the passport, publishes the check run, then saves it.
+   Publishing before saving means a failed publish is retried.
+7. Failures back off exponentially (5 s doubling to 15 min, 6 attempts),
+   then the event is marked `dead`. `rivet requeue-dead` retries them.
+8. `rivet reconcile` lists open pull requests through the API and applies
+   them, to recover from deliveries missed while Rivet was down.
+
+### Change Graph
+- Files come from `git ls-tree` of one commit; content from one batched
+  `git cat-file --batch`. Files over 1 MiB are listed as skipped, not
+  dropped.
+- Extraction is lexical (tokenizer plus structural matching) for Rust,
+  Python, JavaScript and TypeScript: symbols with line ranges, imports,
+  `mod` declarations, path references, inline tests.
+- Imports resolve to files: Rust module rules (`crate`, `self`, `super`,
+  `mod.rs`, inline modules, workspace crates), Python packages and relative
+  imports, JS relative paths, ESM `.js` to `.ts`, index files and workspace
+  packages. Third-party imports are recorded as external; anything else is
+  reported as unresolved.
+- Modules come from manifests (`Cargo.toml`, `pyproject.toml`,
+  `package.json`); the deepest manifest wins.
+- Dependents are found by breadth-first search over reverse edges, with the
+  distance and the edge chain kept as evidence.
+
+### Change Passport
+Computed from the base graph, the head graph and the diff (from the merge
+base, so unrelated base-branch changes are excluded). Schema
+`rivet.change-passport/1`:
+
+| Field | Meaning |
+|-------|---------|
+| `changed_files` | Path, kind (added, modified, deleted, renamed), module, lines |
+| `changed_symbols` | Symbols added, removed or overlapping a changed hunk |
+| `downstream_consumers` | Files that depend on the change, with distance, confidence and the import chain |
+| `affected_modules` | Modules containing changed or downstream files |
+| `required_validation` | Tests that reach the change, and a full suite when build files change |
+| `related_changes` | Other open change requests sharing files or modules |
+| `constraints`, `completed_validation` | Always empty in milestone 1; the matching unknowns say why |
+| `unknowns` | What Rivet could not determine, and why |
+
+Confidence by distance: the changed file is certain, a direct dependent
+high, distance 2 medium, further low. Depth is capped (default 3) and lists
+at 200 items; hitting either adds an unknown.
+
+## Data model
+SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and
+queue), `repositories`, `change_requests`, `analysis_cache`, `passports`.
+One database per deployment. One worker process per data directory: Git
+mirrors are not locked against a second worker.
+
+## Security
+- The App private key and webhook secret are read from files or env vars,
+  never logged; their `Debug` output is redacted.
+- Installation tokens are requested for one repository with
+  `contents:read`, `pull_requests:read`, `checks:write`, `metadata:read`,
+  and cached until five minutes before they expire.
+- Git fetch passes the token in an HTTP header through `GIT_CONFIG_*`
+  variables, never on the command line or on disk.
+- Only `https://` remotes (and local paths, for tests) are fetched.
+- Payloads are untrusted: size-limited, validated, and parsed into typed
+  structs; Markdown output escapes HTML.
+
+## Implementation plan
+| Milestone | Scope | State |
+|-----------|-------|-------|
+| 1 | GitHub App, intake, index, Change Graph, Change Passport | Built |
+| 2 | Push and base-branch re-indexing; CI status and check ingestion | Next |
+| 3 | Adaptive Validation: test selection from graph plus history | Planned |
+| 4 | Failure Forensics: correlate failures with changes and flakiness | Planned |
+| 5 | Collision Radar: semantic conflicts between open changes | Planned |
+| 6 | Flow Autopsy: review and CI wait analysis | Planned |
+| 7 | MCP tools: `get_change_context`, `get_validation_plan`, `explain_finding`, `report_work_result` | Planned |
+
+Known gaps in milestone 1:
+- Push events are stored but don't trigger re-analysis.
+- Workspace packages whose `package.json` entry points at unbuilt output
+  (`dist/`) stay unresolved.
+- Macro-generated modules and items aren't seen.
+- CI results aren't ingested, so the passport says so as an unknown.
+
+## Test strategy
+- Unit tests next to the code for parsing, ordering, extraction and
+  resolution rules.
+- Integration tests build real Git repositories in temp directories and
+  index them; nothing is mocked below Git.
+- The worker test runs delivery to published passport end to end with a
+  local Git remote and a recording forge, including retries after a failed
+  publish and duplicate deliveries.
+- The App test runs against a local HTTP server and verifies the JWT with
+  a key generated at test time.
+- Sabotage runs: breaking a rule on purpose must fail a test (done for
+  ESM resolution, depth limits, hunk overlap and deleted-file dependents).
+- Performance is measured on public open-source repositories; see
+  `docs/performance.md` (added with the CLI).
