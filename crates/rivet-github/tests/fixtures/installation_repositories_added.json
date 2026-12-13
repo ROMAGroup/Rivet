@@ -1,0 +1,12 @@
+{
+  "action": "added",
+  "installation": { "id": 987654, "account": { "login": "octo-org", "id": 2 }, "repository_selection": "selected" },
+  "repository_selection": "selected",
+  "repositories_added": [
+    { "id": 42, "node_id": "R_1", "name": "widgets", "full_name": "octo-org/widgets", "private": true },
+    { "id": 43, "node_id": "R_2", "name": "gadgets", "full_name": "octo-org/gadgets", "private": false }
+  ],
+  "repositories_removed": [],
+  "requester": null,
+  "sender": { "login": "octocat", "id": 1 }
+}

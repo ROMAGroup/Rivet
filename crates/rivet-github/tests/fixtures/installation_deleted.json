@@ -1,0 +1,6 @@
+{
+  "action": "deleted",
+  "installation": { "id": 987654, "account": { "login": "octo-org", "id": 2 } },
+  "repositories": [ { "id": 42, "name": "widgets", "full_name": "octo-org/widgets", "private": true } ],
+  "sender": { "login": "octocat", "id": 1 }
+}

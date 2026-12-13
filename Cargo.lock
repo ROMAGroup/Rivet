@@ -143,6 +143,9 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "hmac",
+ "rivet-core",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror",
 ]
