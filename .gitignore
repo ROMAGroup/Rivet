@@ -1,0 +1,9 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+.env
+*.pem
+/rivet-data/
+.idea/
+.vscode/
