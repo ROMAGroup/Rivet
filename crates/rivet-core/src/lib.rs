@@ -5,9 +5,11 @@
 //! provider-specific shape.
 
 pub mod cache;
+pub mod event;
 pub mod finding;
 pub mod repo;
 pub mod time;
 
+pub use event::{ChangeRequestState, ChangeRequestStatus, DomainEvent};
 pub use finding::{Confidence, Evidence, EvidenceKind};
 pub use repo::{Provider, RepoKey};
