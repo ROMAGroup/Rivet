@@ -4,6 +4,11 @@
 pub mod diff;
 pub mod extract;
 pub mod git;
+pub mod graph;
+pub mod indexer;
 pub mod lang;
 pub mod manifest;
 pub mod mirror;
+
+pub use graph::{ChangeGraph, Edge, EdgeKind, FileNode, Module, Reach, Unresolved};
+pub use indexer::{IndexError, IndexOptions, IndexStats, index_commit};
