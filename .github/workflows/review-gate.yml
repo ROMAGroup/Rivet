@@ -1,8 +1,11 @@
 name: review-gate
-# Handbook template minus `schedule`: private repo, sweep would bill ~2,900 min/month.
+# Copy to .github/workflows/review-gate.yml in every ROMA repo.
+# DevelopmentHandbook standards/review-before-merge.md
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "7,22,37,52 * * * *" # picks up reviews that land in AgentEvals
   workflow_dispatch:
 permissions:
   contents: read

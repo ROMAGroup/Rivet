@@ -44,5 +44,3 @@ Tests need `git` and `openssl` on PATH. Speed: `docs/performance.md`.
   not resend a delivery it saw answered.
 - Never run code from an analysed repository (no build scripts, no tests).
   Reason: pull requests are untrusted input.
-- Private repo, so Actions minutes cost money: no scheduled workflows
-  without the studio lead's OK.
