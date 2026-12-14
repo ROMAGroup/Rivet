@@ -2,6 +2,7 @@
 //! the Change Graph for a commit.
 
 pub mod diff;
+pub mod extract;
 pub mod git;
 pub mod lang;
 pub mod manifest;
