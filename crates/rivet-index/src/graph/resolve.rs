@@ -1,0 +1,388 @@
+//! Import resolution: turns an import as written into files of the same
+//! commit, a package outside the repository, or "unresolved".
+//!
+//! Rules are per language and deliberately conservative: an import that
+//! cannot be tied to a file is reported, never guessed.
+
+use super::{ChangeGraph, Resolution, join, parent};
+use crate::extract::Import;
+use crate::lang::Language;
+use crate::manifest::{Manifest, ManifestKind};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Where a Rust file sits in its crate's module tree.
+#[derive(Debug, Clone)]
+struct RustCtx {
+    /// Directory module paths are relative to.
+    base: String,
+    /// Module path below `base`; empty for a crate root.
+    path: Vec<String>,
+    /// The crate root `crate::` refers to, when known.
+    root: Option<usize>,
+}
+
+pub(super) struct Resolver<'g> {
+    g: &'g ChangeGraph,
+    rust: HashMap<usize, RustCtx>,
+    rust_modules: HashMap<(String, Vec<String>), usize>,
+    /// Library crate name (with `-` as `_`) to (src dir, lib.rs).
+    crates: HashMap<String, (String, usize)>,
+    py_modules: HashMap<String, usize>,
+    py_top: HashSet<String>,
+    npm: HashMap<String, String>,
+}
+
+impl<'g> Resolver<'g> {
+    pub(super) fn new(g: &'g ChangeGraph, manifests: &BTreeMap<String, Manifest>) -> Self {
+        let mut r = Resolver {
+            g,
+            rust: HashMap::new(),
+            rust_modules: HashMap::new(),
+            crates: HashMap::new(),
+            py_modules: HashMap::new(),
+            py_top: HashSet::new(),
+            npm: HashMap::new(),
+        };
+        let cargo_dirs: Vec<(&str, Option<&str>)> = manifests
+            .iter()
+            .filter(|(_, m)| m.kind == ManifestKind::Cargo)
+            .map(|(p, m)| (parent(p), m.name.as_deref()))
+            .collect();
+        let mut py_roots: Vec<String> = vec![String::new(), "src".into()];
+        for (path, m) in manifests {
+            let dir = parent(path);
+            match m.kind {
+                ManifestKind::Cargo => {
+                    if let Some(name) = &m.name {
+                        let src = prefixed(dir, "src");
+                        if let Some(lib) = g.file(&format!("{src}/lib.rs")) {
+                            r.crates.insert(name.replace('-', "_"), (src, lib));
+                        }
+                    }
+                }
+                ManifestKind::Npm => {
+                    if let Some(name) = &m.name {
+                        r.npm.insert(name.clone(), dir.to_string());
+                    }
+                }
+                ManifestKind::Python => {
+                    if !dir.is_empty() {
+                        py_roots.push(dir.to_string());
+                        py_roots.push(prefixed(dir, "src"));
+                    }
+                }
+            }
+        }
+        for (i, f) in g.files.iter().enumerate() {
+            match f.language {
+                Some(Language::Rust) => {
+                    let crate_dir = cargo_dirs
+                        .iter()
+                        .filter(|(d, _)| d.is_empty() || f.path.starts_with(&format!("{d}/")))
+                        .map(|(d, _)| *d)
+                        .max_by_key(|d| d.len());
+                    let ctx = rust_ctx(g, &f.path, crate_dir);
+                    r.rust_modules.entry((ctx.base.clone(), ctx.path.clone())).or_insert(i);
+                    r.rust.insert(i, ctx);
+                }
+                Some(Language::Python) => {
+                    for root in &py_roots {
+                        let rel = if root.is_empty() {
+                            Some(f.path.as_str())
+                        } else {
+                            f.path.strip_prefix(&format!("{root}/"))
+                        };
+                        let Some(name) = rel.and_then(py_module_name) else { continue };
+                        if let Some(top) = name.split('.').next() {
+                            r.py_top.insert(top.to_string());
+                        }
+                        r.py_modules.entry(name).or_insert(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        r
+    }
+
+    pub(super) fn resolve(&self, file: usize, lang: Language, imp: &Import) -> Resolution {
+        match lang {
+            Language::Rust => self.rust(file, imp),
+            Language::Python => self.python(file, imp),
+            Language::JavaScript | Language::TypeScript => self.js(file, imp),
+        }
+    }
+
+    fn rust(&self, file: usize, imp: &Import) -> Resolution {
+        let path = &self.g.files[file].path;
+        if imp.kind == crate::extract::ImportKind::ModDecl {
+            let dir = rust_child_dir(path);
+            let rel = imp.spec.replace("::", "/");
+            let found: Vec<usize> = [format!("{rel}.rs"), format!("{rel}/mod.rs")]
+                .iter()
+                .filter_map(|c| self.g.file(&prefixed(&dir, c)))
+                .take(1)
+                .collect();
+            return if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(found) };
+        }
+        let Some(ctx) = self.rust.get(&file) else { return Resolution::Unresolved };
+        let mut segs: Vec<&str> = imp.spec.split("::").filter(|s| !s.is_empty() && *s != "*").collect();
+        if segs.last() == Some(&"self") {
+            segs.pop();
+        }
+        let Some(&first) = segs.first() else { return Resolution::Ignore };
+        // (base dir, module path, root file for the empty path, remaining segments)
+        let (base, mut module, root, rest): (&str, Vec<String>, Option<usize>, &[&str]) = match first {
+            "crate" => (&ctx.base, vec![], ctx.root, &segs[1..]),
+            "self" | "super" => {
+                let mut m = ctx.path.clone();
+                let mut i = 0;
+                while segs.get(i) == Some(&"super") || (i == 0 && segs[0] == "self") {
+                    if segs[i] == "super" && m.pop().is_none() {
+                        // Above the crate root: written inside an inline
+                        // module Rivet does not track, so it stays local.
+                        return Resolution::Ignore;
+                    }
+                    i += 1;
+                }
+                (&ctx.base, m, ctx.root, &segs[i..])
+            }
+            "std" | "core" | "alloc" | "proc_macro" | "test" => return Resolution::Ignore,
+            name => {
+                let mut child = ctx.path.clone();
+                child.push(name.to_string());
+                let inline_mod = self.g.files[file].symbols().iter().any(|s| s.kind == "mod" && s.name == name);
+                if inline_mod || self.rust_modules.contains_key(&(ctx.base.clone(), child)) {
+                    (&ctx.base, ctx.path.clone(), ctx.root, &segs[..])
+                } else if let Some((src, lib)) = self.crates.get(name) {
+                    (src.as_str(), vec![], Some(*lib), &segs[1..])
+                } else if imp.kind == crate::extract::ImportKind::PathRef {
+                    return Resolution::Ignore;
+                } else {
+                    return Resolution::External(name.to_string());
+                }
+            }
+        };
+        let start =
+            if module.is_empty() { root } else { self.rust_modules.get(&(base.to_string(), module.clone())).copied() };
+        let mut best = start;
+        // Longest prefix that is a module file. Intermediate segments may be
+        // inline modules with no file of their own, so a gap does not stop
+        // the walk.
+        for seg in rest {
+            module.push((*seg).to_string());
+            if let Some(&f) = self.rust_modules.get(&(base.to_string(), module.clone())) {
+                best = Some(f);
+            }
+        }
+        match best {
+            Some(f) => Resolution::Files(vec![f]),
+            None => Resolution::Unresolved,
+        }
+    }
+
+    fn python(&self, file: usize, imp: &Import) -> Resolution {
+        let path = &self.g.files[file].path;
+        let dots = imp.spec.chars().take_while(|c| *c == '.').count();
+        if dots > 0 {
+            let mut dir = parent(path).to_string();
+            for _ in 1..dots {
+                if dir.is_empty() {
+                    return Resolution::Unresolved;
+                }
+                dir = parent(&dir).to_string();
+            }
+            let rest = imp.spec[dots..].replace('.', "/");
+            let module_dir = prefixed(&dir, &rest);
+            let mut found = Vec::new();
+            for n in &imp.names {
+                if let Some(f) = self.py_file(&prefixed(&module_dir, n)) {
+                    found.push(f);
+                }
+            }
+            if found.len() < imp.names.len() || imp.names.is_empty() {
+                let module = if rest.is_empty() { self.py_file_init(&dir) } else { self.py_file(&module_dir) };
+                found.extend(module);
+            }
+            return if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(dedup(found)) };
+        }
+        let top = imp.spec.split('.').next().unwrap_or_default();
+        if !self.py_top.contains(top) {
+            return Resolution::External(top.to_string());
+        }
+        let mut found = Vec::new();
+        for n in &imp.names {
+            if let Some(&f) = self.py_modules.get(&format!("{}.{n}", imp.spec)) {
+                found.push(f);
+            }
+        }
+        if found.len() < imp.names.len() || imp.names.is_empty() {
+            let mut name = imp.spec.as_str();
+            loop {
+                if let Some(&f) = self.py_modules.get(name) {
+                    found.push(f);
+                    break;
+                }
+                match name.rsplit_once('.') {
+                    Some((head, _)) => name = head,
+                    None => break,
+                }
+            }
+        }
+        if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(dedup(found)) }
+    }
+
+    fn py_file(&self, base: &str) -> Option<usize> {
+        self.g
+            .file(&format!("{base}.py"))
+            .or_else(|| self.g.file(&format!("{base}.pyi")))
+            .or_else(|| self.py_file_init(base))
+    }
+
+    fn py_file_init(&self, dir: &str) -> Option<usize> {
+        self.g.file(&prefixed(dir, "__init__.py"))
+    }
+
+    fn js(&self, file: usize, imp: &Import) -> Resolution {
+        // Bundler queries (`./a.css?inline`, `./w.js?worker`) name the same file.
+        let spec = imp.spec.split(['?', '#']).next().unwrap_or_default();
+        if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
+            let Some(target) = join(parent(&self.g.files[file].path), spec) else { return Resolution::Unresolved };
+            return match self.js_file(&target) {
+                Some(f) => Resolution::Files(vec![f]),
+                None => Resolution::Unresolved,
+            };
+        }
+        if spec.starts_with('/') || spec.contains("://") {
+            return Resolution::Unresolved;
+        }
+        // Node built-ins (`node:fs`) are neither files nor packages to track.
+        if spec.starts_with("node:") || spec.is_empty() {
+            return Resolution::Ignore;
+        }
+        let mut parts = spec.splitn(3, '/');
+        let first = parts.next().unwrap_or_default();
+        let (pkg, sub) = if first.starts_with('@') {
+            let name = parts.next().unwrap_or_default();
+            (format!("{first}/{name}"), parts.next().unwrap_or_default().to_string())
+        } else {
+            let rest: Vec<&str> = parts.collect();
+            (first.to_string(), rest.join("/"))
+        };
+        let Some(dir) = self.npm.get(&pkg) else { return Resolution::External(pkg) };
+        let candidates: Vec<String> = if sub.is_empty() {
+            ["src/index", "index", "src/main", "main", "lib/index"].iter().map(|c| prefixed(dir, c)).collect()
+        } else {
+            vec![prefixed(dir, &sub), prefixed(dir, &format!("src/{sub}"))]
+        };
+        match candidates.iter().find_map(|c| self.js_file(c)) {
+            Some(f) => Resolution::Files(vec![f]),
+            None => Resolution::Unresolved,
+        }
+    }
+
+    fn js_file(&self, base: &str) -> Option<usize> {
+        const EXTS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
+        // An exact path wins, whatever the file is: styles, JSON and assets
+        // imported by code are dependencies too.
+        if let Some(f) = self.g.file(base) {
+            return Some(f);
+        }
+        // TypeScript ESM imports name the emitted `.js` file.
+        let stem = [".js", ".jsx", ".mjs", ".cjs"].iter().find_map(|e| base.strip_suffix(e)).unwrap_or(base);
+        EXTS.iter()
+            .find_map(|e| self.g.file(&format!("{stem}.{e}")))
+            .or_else(|| EXTS.iter().find_map(|e| self.g.file(&format!("{base}/index.{e}"))))
+    }
+}
+
+fn prefixed(dir: &str, rest: &str) -> String {
+    match (dir.is_empty(), rest.is_empty()) {
+        (true, _) => rest.to_string(),
+        (_, true) => dir.to_string(),
+        _ => format!("{dir}/{rest}"),
+    }
+}
+
+fn dedup(mut v: Vec<usize>) -> Vec<usize> {
+    let mut seen = HashSet::new();
+    v.retain(|x| seen.insert(*x));
+    v
+}
+
+fn py_module_name(rel: &str) -> Option<String> {
+    let stem = rel.strip_suffix(".py").or_else(|| rel.strip_suffix(".pyi"))?;
+    let mut parts: Vec<&str> = stem.split('/').collect();
+    if parts.last() == Some(&"__init__") {
+        parts.pop();
+    }
+    let valid = |p: &&str| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_');
+    (!parts.is_empty() && parts.iter().all(valid)).then(|| parts.join("."))
+}
+
+/// Directory holding the children of a Rust file's module.
+fn rust_child_dir(path: &str) -> String {
+    let dir = parent(path);
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let is_root_like = matches!(file, "mod.rs" | "lib.rs" | "main.rs" | "build.rs")
+        || dir.ends_with("/tests")
+        || dir == "tests"
+        || dir.ends_with("/examples")
+        || dir == "examples"
+        || dir.ends_with("/benches")
+        || dir == "benches"
+        || dir.ends_with("src/bin")
+        || dir == "src/bin";
+    if is_root_like { dir.to_string() } else { prefixed(dir, file.trim_end_matches(".rs")) }
+}
+
+fn module_path(sub: &str) -> Vec<String> {
+    let mut parts: Vec<String> = sub.trim_end_matches(".rs").split('/').map(String::from).collect();
+    if parts.last().is_some_and(|p| p == "mod") {
+        parts.pop();
+    }
+    parts
+}
+
+fn rust_ctx(g: &ChangeGraph, path: &str, crate_dir: Option<&str>) -> RustCtx {
+    let me = g.file(path);
+    let lone = || RustCtx { base: parent(path).to_string(), path: vec![], root: me };
+    let Some(cd) = crate_dir else { return lone() };
+    let rel = if cd.is_empty() { path } else { &path[cd.len() + 1..] };
+    if rel == "build.rs" {
+        return lone();
+    }
+    if let Some(sub) = rel.strip_prefix("src/bin/") {
+        return match sub.split_once('/') {
+            None => lone(),
+            Some((bin, inner)) => {
+                let base = prefixed(cd, &format!("src/bin/{bin}"));
+                let root = g.file(&format!("{base}/main.rs"));
+                if inner == "main.rs" {
+                    RustCtx { base, path: vec![], root }
+                } else {
+                    RustCtx { base, path: module_path(inner), root }
+                }
+            }
+        };
+    }
+    if let Some(sub) = rel.strip_prefix("src/") {
+        let base = prefixed(cd, "src");
+        let root = g.file(&format!("{base}/lib.rs")).or_else(|| g.file(&format!("{base}/main.rs")));
+        if sub == "lib.rs" || sub == "main.rs" {
+            return RustCtx { base, path: vec![], root: me };
+        }
+        return RustCtx { base, path: module_path(sub), root };
+    }
+    for d in ["tests", "examples", "benches"] {
+        if let Some(sub) = rel.strip_prefix(&format!("{d}/")) {
+            let base = prefixed(cd, d);
+            return match sub.split_once('/') {
+                None => RustCtx { base, path: vec![], root: me },
+                Some((dir, "main.rs")) => RustCtx { base: format!("{base}/{dir}"), path: vec![], root: me },
+                Some(_) => RustCtx { base, path: module_path(sub), root: None },
+            };
+        }
+    }
+    lone()
+}
