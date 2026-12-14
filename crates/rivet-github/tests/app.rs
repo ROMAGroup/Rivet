@@ -1,0 +1,221 @@
+//! RivetGA client against a local mock of the GitHub API. The RSA key is
+//! generated for each run with `openssl` and never stored in the repository.
+
+use rivet_core::repo::RepoKey;
+use rivet_github::app::{AppClient, AppConfig, CheckRun, GithubError, env};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+struct Keys {
+    dir: PathBuf,
+}
+
+impl Keys {
+    fn new(tag: &str) -> Keys {
+        let dir = std::env::temp_dir().join(format!("rivet-app-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = Command::new("openssl")
+            .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out"])
+            .arg(dir.join("key.pem"))
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "openssl genpkey failed");
+        let ok = Command::new("openssl")
+            .args(["pkey", "-pubout", "-in"])
+            .arg(dir.join("key.pem"))
+            .arg("-out")
+            .arg(dir.join("pub.pem"))
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "openssl pkey failed");
+        std::fs::write(dir.join("secret"), "0123456789abcdef-secret\n").unwrap();
+        Keys { dir }
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+type Log = Arc<Mutex<Vec<(String, String, String, String)>>>;
+
+/// Serves canned answers and records (method, url, authorization, body).
+fn mock() -> (String, Log) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let log: Log = Arc::default();
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let mut body = String::new();
+            req.as_reader().read_to_string(&mut body).unwrap();
+            let auth = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Authorization"))
+                .map(|h| h.value.to_string())
+                .unwrap_or_default();
+            let url = req.url().to_string();
+            seen.lock().unwrap().push((req.method().to_string(), url.clone(), auth, body));
+            let expires = "2099-01-01T00:00:00Z";
+            let (status, text) = match url.as_str() {
+                "/app/installations/42/access_tokens" => {
+                    (201, format!("{{\"token\":\"ghs_test\",\"expires_at\":\"{expires}\"}}"))
+                }
+                "/repos/roma/fixture/check-runs" => (201, "{\"id\": 7}".to_string()),
+                u if u.starts_with("/repos/roma/fixture/pulls") => (200, pulls()),
+                _ => (403, "{\"message\":\"API rate limit exceeded\"}".to_string()),
+            };
+            let resp = tiny_http::Response::from_string(text)
+                .with_status_code(status)
+                .with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap())
+                .with_header("Retry-After: 30".parse::<tiny_http::Header>().unwrap());
+            let _ = req.respond(resp);
+        }
+    });
+    (base, log)
+}
+
+fn pulls() -> String {
+    let sha = "a".repeat(40);
+    format!(
+        "[{{\"number\":3,\"title\":\"Add cache\",\"state\":\"open\",\"draft\":false,\"updated_at\":\"2026-12-13T08:30:00Z\",\
+         \"base\":{{\"ref\":\"main\",\"sha\":\"{sha}\"}},\"head\":{{\"ref\":\"claude/cache\",\"sha\":\"{sha}\"}}}}]"
+    )
+}
+
+fn config(keys: &Keys, base: &str) -> AppConfig {
+    let vars: HashMap<&str, String> = HashMap::from([
+        (env::CLIENT_ID, "Iv1.test".to_string()),
+        (env::PRIVATE_KEY_FILE, keys.dir.join("key.pem").display().to_string()),
+        (env::WEBHOOK_SECRET_FILE, keys.dir.join("secret").display().to_string()),
+        (env::API_BASE, base.to_string()),
+    ]);
+    AppConfig::from_lookup(|k| vars.get(k).cloned()).unwrap()
+}
+
+#[derive(serde::Deserialize)]
+struct Claims {
+    iss: String,
+    iat: u64,
+    exp: u64,
+}
+
+#[test]
+fn tokens_check_runs_and_reconciliation() {
+    let keys = Keys::new("flow");
+    let (base, log) = mock();
+    let cfg = config(&keys, &base);
+    assert_eq!(cfg.webhook_secret.expose(), b"0123456789abcdef-secret", "trailing newline is trimmed");
+    let client = AppClient::new(cfg, false).unwrap();
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+
+    let t1 = client.installation_token(42, &repo).unwrap();
+    let t2 = client.installation_token(42, &repo).unwrap();
+    assert_eq!(t1.expose(), "ghs_test");
+    assert_eq!(t2.expose(), "ghs_test");
+    assert!(!format!("{t1:?}").contains("ghs_test"), "Debug must not show the token");
+
+    let id = client
+        .create_check_run(
+            &t1,
+            &repo,
+            &CheckRun {
+                name: "Rivet: Change Passport".into(),
+                head_sha: "b".repeat(40),
+                conclusion: "neutral".into(),
+                title: "2 files changed".into(),
+                summary: "summary".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(id, 7);
+    let open = client.open_pull_requests(&t1, &repo).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].number, 3);
+    assert_eq!(open[0].head_ref, "claude/cache");
+
+    let log = log.lock().unwrap();
+    let token_calls: Vec<_> = log.iter().filter(|r| r.1.ends_with("/access_tokens")).collect();
+    assert_eq!(token_calls.len(), 1, "the second token comes from the cache");
+    let (_, _, auth, body) = token_calls[0];
+    let jwt = auth.strip_prefix("Bearer ").unwrap();
+    let pubkey = std::fs::read(keys.dir.join("pub.pem")).unwrap();
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_required_spec_claims(&["exp", "iss"]);
+    let claims =
+        jsonwebtoken::decode::<Claims>(jwt, &jsonwebtoken::DecodingKey::from_rsa_pem(&pubkey).unwrap(), &validation)
+            .unwrap()
+            .claims;
+    assert_eq!(claims.iss, "Iv1.test");
+    assert!(claims.exp - claims.iat <= 600, "GitHub rejects JWTs valid for more than 10 minutes");
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["repositories"], serde_json::json!(["fixture"]));
+    assert_eq!(body["permissions"]["checks"], "write");
+    assert_eq!(body["permissions"]["contents"], "read");
+    assert_eq!(body["permissions"].as_object().unwrap().len(), 4);
+
+    let check = log.iter().find(|r| r.1.ends_with("/check-runs")).unwrap();
+    assert_eq!(check.2, "Bearer ghs_test");
+    let body: serde_json::Value = serde_json::from_str(&check.3).unwrap();
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["conclusion"], "neutral");
+}
+
+#[test]
+fn errors_carry_status_and_retry_after() {
+    let keys = Keys::new("err");
+    let (base, _) = mock();
+    let client = AppClient::new(config(&keys, &base), false).unwrap();
+    let repo = RepoKey::parse("github:roma/other").unwrap();
+    match client.installation_token(9, &repo) {
+        Err(GithubError::Status { status: 403, retry_after: Some(30), message, .. }) => {
+            assert!(message.contains("rate limit"));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn config_is_validated_and_redacted() {
+    let keys = Keys::new("cfg");
+    let key = keys.dir.join("key.pem").display().to_string();
+    let missing = AppConfig::from_lookup(|_| None).unwrap_err();
+    assert!(missing.to_string().contains(env::CLIENT_ID));
+    let short = AppConfig::from_lookup(|k| match k {
+        env::APP_ID => Some("123".into()),
+        env::PRIVATE_KEY_FILE => Some(key.clone()),
+        env::WEBHOOK_SECRET => Some("short".into()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(short.to_string().contains("at least 16"));
+    let plain_http = AppConfig::from_lookup(|k| match k {
+        env::APP_ID => Some("123".into()),
+        env::PRIVATE_KEY_FILE => Some(key.clone()),
+        env::WEBHOOK_SECRET => Some("0123456789abcdef".into()),
+        env::API_BASE => Some("http://example.com".into()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(plain_http.to_string().contains("https"));
+    let ok = AppConfig::from_lookup(|k| match k {
+        env::APP_ID => Some("123".into()),
+        env::PRIVATE_KEY_FILE => Some(key.clone()),
+        env::WEBHOOK_SECRET => Some("0123456789abcdef".into()),
+        _ => None,
+    })
+    .unwrap();
+    let shown = format!("{ok:?}");
+    assert!(!shown.contains("PRIVATE KEY") && !shown.contains("0123456789abcdef"), "{shown}");
+    let bad_key = AppConfig { private_key: rivet_github::app::Secret::new(b"not a key".to_vec()), ..ok };
+    assert!(matches!(AppClient::new(bad_key, false), Err(GithubError::Key(_))));
+}
