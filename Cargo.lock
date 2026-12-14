@@ -245,6 +245,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rivet-passport"
+version = "0.1.0"
+dependencies = [
+ "rivet-core",
+ "rivet-index",
+ "serde_json",
+]
+
+[[package]]
 name = "rivet-store"
 version = "0.1.0"
 dependencies = [

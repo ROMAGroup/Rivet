@@ -1,0 +1,19 @@
+[package]
+name = "rivet-passport"
+description = "Computes the Change Passport for a change request from two Change Graphs and a diff."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+rivet-core.workspace = true
+rivet-index.workspace = true
+
+[dev-dependencies]
+rivet-index = { workspace = true, features = ["testing"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true
