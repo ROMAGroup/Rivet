@@ -1,0 +1,299 @@
+//! Change requests, repositories and passports.
+
+use crate::{Result, Store, StoreError, int, uint};
+use rivet_core::event::InstallationChange;
+use rivet_core::passport::ChangePassport;
+use rivet_core::{ChangeRequestState, ChangeRequestStatus, RepoKey};
+use rusqlite::{OptionalExtension, params};
+
+/// Whether an update was applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// Stored: it was newer than what was known.
+    Applied,
+    /// Dropped: a newer (or the same) update was already stored. This is
+    /// how out-of-order and duplicate deliveries are made harmless.
+    Stale,
+}
+
+fn read_state(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, ChangeRequestStateRow)> {
+    Ok((
+        r.get(0)?,
+        ChangeRequestStateRow {
+            number: uint(r.get(1)?)?,
+            title: r.get(2)?,
+            status: r.get(3)?,
+            draft: r.get(4)?,
+            base_ref: r.get(5)?,
+            base_sha: r.get(6)?,
+            head_ref: r.get(7)?,
+            head_sha: r.get(8)?,
+            updated_at_ms: r.get(9)?,
+        },
+    ))
+}
+
+struct ChangeRequestStateRow {
+    number: u64,
+    title: String,
+    status: String,
+    draft: bool,
+    base_ref: String,
+    base_sha: String,
+    head_ref: String,
+    head_sha: String,
+    updated_at_ms: i64,
+}
+
+impl ChangeRequestStateRow {
+    fn into_state(self, repo: &str) -> Result<ChangeRequestState> {
+        let corrupt = |what: &str| StoreError::Corrupt(format!("change request {repo}#{}: {what}", self.number));
+        Ok(ChangeRequestState {
+            repo: RepoKey::parse(repo).map_err(|_| corrupt("bad repository key"))?,
+            number: self.number,
+            title: self.title,
+            status: ChangeRequestStatus::parse(&self.status).ok_or_else(|| corrupt("bad status"))?,
+            draft: self.draft,
+            base_ref: self.base_ref,
+            base_sha: self.base_sha,
+            head_ref: self.head_ref,
+            head_sha: self.head_sha,
+            updated_at_ms: self.updated_at_ms,
+        })
+    }
+}
+
+const SELECT_CR: &str =
+    "SELECT repo, number, title, status, draft, base_ref, base_sha, head_ref, head_sha, updated_at_ms
+                         FROM change_requests";
+
+impl Store {
+    /// Stores a change request's state unless the stored one is newer.
+    /// Order is `(updated_at_ms, seq)`: the provider's time first, then
+    /// arrival order to break ties between equal timestamps. Replaying the
+    /// same event (equal order) applies again, so a retried event is
+    /// processed rather than mistaken for a stale one.
+    pub fn apply_change_request(
+        &self,
+        state: &ChangeRequestState,
+        installation_id: Option<u64>,
+        seq: i64,
+    ) -> Result<ApplyOutcome> {
+        let changed = self.conn.execute(
+            "INSERT INTO change_requests (repo, number, title, status, draft, base_ref, base_sha, head_ref, head_sha,
+                                          updated_at_ms, source_seq, installation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT (repo, number) DO UPDATE SET
+                 title = excluded.title, status = excluded.status, draft = excluded.draft,
+                 base_ref = excluded.base_ref, base_sha = excluded.base_sha,
+                 head_ref = excluded.head_ref, head_sha = excluded.head_sha,
+                 updated_at_ms = excluded.updated_at_ms, source_seq = excluded.source_seq,
+                 installation_id = COALESCE(excluded.installation_id, change_requests.installation_id)
+             WHERE (excluded.updated_at_ms, excluded.source_seq)
+                 >= (change_requests.updated_at_ms, change_requests.source_seq)",
+            params![
+                state.repo.to_string(),
+                int(state.number)?,
+                state.title,
+                state.status.as_str(),
+                state.draft,
+                state.base_ref,
+                state.base_sha,
+                state.head_ref,
+                state.head_sha,
+                state.updated_at_ms,
+                seq,
+                installation_id.map(int).transpose()?,
+            ],
+        )?;
+        Ok(if changed == 1 { ApplyOutcome::Applied } else { ApplyOutcome::Stale })
+    }
+
+    /// The latest known state of one change request.
+    pub fn change_request(&self, repo: &RepoKey, number: u64) -> Result<Option<ChangeRequestState>> {
+        let row = self
+            .conn
+            .query_row(
+                &format!("{SELECT_CR} WHERE repo = ?1 AND number = ?2"),
+                params![repo.to_string(), int(number)?],
+                read_state,
+            )
+            .optional()?;
+        row.map(|(repo, row)| row.into_state(&repo)).transpose()
+    }
+
+    /// Every open change request in a repository, by number.
+    pub fn open_change_requests(&self, repo: &RepoKey) -> Result<Vec<ChangeRequestState>> {
+        let mut stmt =
+            self.conn.prepare(&format!("{SELECT_CR} WHERE repo = ?1 AND status = 'open' ORDER BY number"))?;
+        let rows = stmt.query_map([repo.to_string()], read_state)?;
+        rows.map(|r| {
+            let (repo, row) = r?;
+            row.into_state(&repo)
+        })
+        .collect()
+    }
+
+    /// Records which repositories an installation can see. Removals and
+    /// uninstalls mark repositories inactive; nothing is deleted.
+    pub fn apply_installation(&self, change: &InstallationChange, seq: i64) -> Result<()> {
+        let upsert = "INSERT INTO repositories (repo, installation_id, active, updated_seq) VALUES (?1, ?2, ?3, ?4)
+                      ON CONFLICT (repo) DO UPDATE SET installation_id = excluded.installation_id,
+                          active = excluded.active, updated_seq = excluded.updated_seq
+                      WHERE excluded.updated_seq > repositories.updated_seq";
+        for repo in &change.added {
+            self.conn.execute(upsert, params![repo.to_string(), int(change.installation_id)?, true, seq])?;
+        }
+        for repo in &change.removed {
+            self.conn.execute(upsert, params![repo.to_string(), int(change.installation_id)?, false, seq])?;
+        }
+        if change.uninstalled {
+            self.conn.execute(
+                "UPDATE repositories SET active = 0, updated_seq = ?2 WHERE installation_id = ?1 AND updated_seq < ?2",
+                params![int(change.installation_id)?, seq],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Notes that an installation delivered an event for `repo`, so Rivet
+    /// knows which installation to fetch its code with.
+    pub fn note_repository(&self, repo: &RepoKey, installation_id: u64, seq: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO repositories (repo, installation_id, active, updated_seq) VALUES (?1, ?2, 1, ?3)
+             ON CONFLICT (repo) DO NOTHING",
+            params![repo.to_string(), int(installation_id)?, seq],
+        )?;
+        Ok(())
+    }
+
+    /// The installation that can read `repo`, if it is active.
+    pub fn installation_for(&self, repo: &RepoKey) -> Result<Option<u64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT installation_id FROM repositories WHERE repo = ?1 AND active = 1",
+                [repo.to_string()],
+                |r| uint(r.get(0)?),
+            )
+            .optional()?)
+    }
+
+    /// Stores a passport. Recomputing for the same head replaces it.
+    pub fn save_passport(&self, passport: &ChangePassport, computed_at_ms: i64) -> Result<()> {
+        let Some(number) = passport.number else {
+            return Err(StoreError::Corrupt("only passports for a change request are stored".into()));
+        };
+        let data = serde_json::to_string(passport).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO passports (repo, number, head_sha, base_sha, computed_at_ms, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                passport.repo.to_string(),
+                int(number)?,
+                passport.head_sha,
+                passport.base_sha,
+                computed_at_ms,
+                data
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The passport for one head commit of a change request.
+    pub fn passport(&self, repo: &RepoKey, number: u64, head_sha: &str) -> Result<Option<ChangePassport>> {
+        let data: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT data FROM passports WHERE repo = ?1 AND number = ?2 AND head_sha = ?3",
+                params![repo.to_string(), int(number)?, head_sha],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| serde_json::from_str(&d).map_err(|e| StoreError::Corrupt(format!("passport: {e}")))).transpose()
+    }
+
+    /// The most recently computed passport of a change request.
+    pub fn latest_passport(&self, repo: &RepoKey, number: u64) -> Result<Option<ChangePassport>> {
+        let data: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT data FROM passports WHERE repo = ?1 AND number = ?2
+                 ORDER BY computed_at_ms DESC, rowid DESC LIMIT 1",
+                params![repo.to_string(), int(number)?],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| serde_json::from_str(&d).map_err(|e| StoreError::Corrupt(format!("passport: {e}")))).transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rivet_core::Provider;
+
+    fn repo() -> RepoKey {
+        RepoKey::new(Provider::Github, "o", "r").unwrap()
+    }
+
+    fn state(head: char, updated: i64, status: ChangeRequestStatus) -> ChangeRequestState {
+        ChangeRequestState {
+            repo: repo(),
+            number: 1,
+            title: format!("head {head}"),
+            status,
+            draft: false,
+            base_ref: "main".into(),
+            base_sha: "b".repeat(40),
+            head_ref: "f".into(),
+            head_sha: head.to_string().repeat(40),
+            updated_at_ms: updated,
+        }
+    }
+
+    #[test]
+    fn out_of_order_updates_never_win() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(
+            store.apply_change_request(&state('2', 200, ChangeRequestStatus::Open), Some(9), 5).unwrap(),
+            ApplyOutcome::Applied
+        );
+        // An older delivery arriving later is dropped.
+        assert_eq!(
+            store.apply_change_request(&state('1', 100, ChangeRequestStatus::Open), None, 6).unwrap(),
+            ApplyOutcome::Stale
+        );
+        // A retry of the same event (same sequence) applies again, so the
+        // worker carries on with it; the stored state is unchanged.
+        assert_eq!(
+            store.apply_change_request(&state('2', 200, ChangeRequestStatus::Open), None, 5).unwrap(),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(store.change_request(&repo(), 1).unwrap().unwrap().head_sha, "2".repeat(40));
+        // Same provider timestamp, later arrival: the later one wins.
+        assert_eq!(
+            store.apply_change_request(&state('3', 200, ChangeRequestStatus::Open), None, 7).unwrap(),
+            ApplyOutcome::Applied
+        );
+        let got = store.change_request(&repo(), 1).unwrap().unwrap();
+        assert_eq!(got.head_sha, "3".repeat(40));
+        assert_eq!(store.open_change_requests(&repo()).unwrap().len(), 1);
+        store.apply_change_request(&state('3', 300, ChangeRequestStatus::Merged), None, 8).unwrap();
+        assert!(store.open_change_requests(&repo()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn installations_track_access() {
+        let store = Store::open_in_memory().unwrap();
+        let add = InstallationChange { installation_id: 4, added: vec![repo()], removed: vec![], uninstalled: false };
+        store.apply_installation(&add, 1).unwrap();
+        assert_eq!(store.installation_for(&repo()).unwrap(), Some(4));
+        let gone = InstallationChange { installation_id: 4, added: vec![], removed: vec![], uninstalled: true };
+        store.apply_installation(&gone, 2).unwrap();
+        assert_eq!(store.installation_for(&repo()).unwrap(), None);
+        // A late "added" delivery older than the uninstall does not revive it.
+        store.apply_installation(&add, 1).unwrap();
+        assert_eq!(store.installation_for(&repo()).unwrap(), None);
+    }
+}

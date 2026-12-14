@@ -7,6 +7,7 @@
 pub mod cache;
 pub mod event;
 pub mod finding;
+pub mod passport;
 pub mod repo;
 pub mod time;
 
