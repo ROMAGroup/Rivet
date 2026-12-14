@@ -19,3 +19,18 @@ Connect pull requests, code changes, builds, tests, dependencies, and CI activit
 Rivet works alongside your existing tools and CI infrastructure. It does not require replacing your development environment, test runners, or coding agents.
 
 **Understand every change. Validate what matters. Keep engineering moving.**
+
+## Status
+
+Milestone 1 is built: Rivet receives RivetGA webhooks, stores them durably, indexes the pull request's base and head, and publishes a **Change Passport** check run listing changed files and symbols, downstream code with evidence, tests to run, related open pull requests, and what it couldn't determine. Validation, forensics, collision and flow modules are planned, not built. Rivet is not hosted yet.
+
+- How it works: [docs/design.md](docs/design.md)
+- Connecting RivetGA and hosting options: [docs/rivetga-setup.md](docs/rivetga-setup.md)
+- Measured speed: [docs/performance.md](docs/performance.md)
+
+Try it on any local clone:
+
+```sh
+cargo build --release
+target/release/rivet passport --repo-dir <clone> --base main --markdown
+```

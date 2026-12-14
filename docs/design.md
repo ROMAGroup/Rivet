@@ -165,4 +165,4 @@ Known gaps in milestone 1:
 - Sabotage runs: breaking a rule on purpose must fail a test (done for
   ESM resolution, depth limits, hunk overlap and deleted-file dependents).
 - Performance is measured on public open-source repositories; see
-  `docs/performance.md` (added with the CLI).
+  [performance.md](performance.md).
