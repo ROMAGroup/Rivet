@@ -15,8 +15,8 @@ This file is the single source of truth for agent instructions in this repo.
 ## Status
 Milestone 1 works: event intake, index, Change Graph, Change Passport as a
 check run, RivetGA client. Modules 3 to 7 are not built. Plan:
-[docs/design.md](docs/design.md). Not hosted: the studio lead decides
-([docs/rivetga-setup.md](docs/rivetga-setup.md)).
+[docs/design.md](docs/design.md). Not hosted yet. Fly.io is the chosen host
+([docs/fly.md](docs/fly.md)); deploying is the studio lead's.
 
 ## Build and test
 ```sh

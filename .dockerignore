@@ -1,0 +1,8 @@
+target
+.git
+*.db
+*.db-wal
+*.db-shm
+*.pem
+.env
+/rivet-data/

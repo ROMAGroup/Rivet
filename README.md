@@ -22,10 +22,11 @@ Rivet works alongside your existing tools and CI infrastructure. It does not req
 
 ## Status
 
-Milestone 1 is built: Rivet receives RivetGA webhooks, stores them durably, indexes the pull request's base and head, and publishes a **Change Passport** check run listing changed files and symbols, downstream code with evidence, tests to run, related open pull requests, and what it couldn't determine. Validation, forensics, collision and flow modules are planned, not built. Rivet is not hosted yet.
+Milestone 1 is built: Rivet receives RivetGA webhooks, stores them durably, indexes the pull request's base and head, and publishes a **Change Passport** check run listing changed files and symbols, downstream code with evidence, tests to run, related open pull requests, and what it couldn't determine. Validation, forensics, collision and flow modules are planned, not built. Rivet is not hosted yet; it is ready for Fly.io ([docs/fly.md](docs/fly.md)).
 
 - How it works: [docs/design.md](docs/design.md)
 - Connecting RivetGA and hosting options: [docs/rivetga-setup.md](docs/rivetga-setup.md)
+- Hosting on Fly.io: [docs/fly.md](docs/fly.md)
 - Measured speed: [docs/performance.md](docs/performance.md)
 
 Try it on any local clone:

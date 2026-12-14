@@ -1,0 +1,43 @@
+# Fly.io settings for Rivet. Secrets (webhook secret, App Client ID and
+# private key) are set with `fly secrets set`, never here. See docs/fly.md.
+#
+# Rivet must run on exactly one Machine: the webhook server and the worker
+# share one SQLite store on one volume. Launch and deploy with --ha=false
+# and never scale above one Machine.
+
+app = "roma-rivet"
+primary_region = "iad"
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  RIVET_DATA = "/data"
+  RIVET_LOG = "info"
+
+[mounts]
+  source = "rivet_data"
+  destination = "/data"
+  initial_size = "3gb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # The worker runs in the same Machine, so it must not be stopped when
+  # no requests are coming in.
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/healthz"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
