@@ -1,7 +1,7 @@
 //! Local bare mirrors of remote repositories, fetched with a short-lived
 //! credential that never touches disk or the command line.
 
-use crate::git::{GitError, GitRepo, Result, check_rev};
+use crate::git::{GitError, GitRepo, Result};
 use rivet_core::event::is_object_id;
 use std::path::Path;
 
@@ -61,9 +61,7 @@ impl GitRepo {
         ]);
         cmd.args(&missing);
         if let Some(a) = auth {
-            cmd.env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", format!("http.{}.extraheader", a.url_prefix))
-                .env("GIT_CONFIG_VALUE_0", &a.header);
+            cmd.envs(auth_env(a));
         }
         let out = cmd.stdin(std::process::Stdio::null()).output()?;
         if !out.status.success() {
@@ -75,16 +73,28 @@ impl GitRepo {
         Ok(missing.len())
     }
 
-    /// The best common ancestor, or `None` for unrelated histories.
+    /// The best common ancestor, or `None` for unrelated histories. A
+    /// commit that isn't in the repository is an error, not "unrelated".
     pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
-        check_rev(a)?;
-        check_rev(b)?;
+        let a = self.resolve_commit(a)?;
+        let b = self.resolve_commit(b)?;
+        let (a, b) = (a.as_str(), b.as_str());
         match self.run(&["merge-base", "--end-of-options", a, b]) {
             Ok(out) => Ok(Some(String::from_utf8_lossy(&out).trim().to_string()).filter(|o| is_object_id(o))),
             Err(GitError::Failed { .. }) => Ok(None),
             Err(e) => Err(e),
         }
     }
+}
+
+/// Environment that makes Git send the auth header on fetches under the
+/// URL prefix only, without writing it to any config file.
+fn auth_env(a: &FetchAuth) -> [(&'static str, String); 3] {
+    [
+        ("GIT_CONFIG_COUNT", "1".to_string()),
+        ("GIT_CONFIG_KEY_0", format!("http.{}.extraheader", a.url_prefix)),
+        ("GIT_CONFIG_VALUE_0", a.header.clone()),
+    ]
 }
 
 #[cfg(test)]
@@ -108,5 +118,14 @@ mod tests {
         assert!(mirror.fetch_commits("http://insecure.example/x", &[&base], None).is_err());
         assert!(mirror.fetch_commits(&url, &["-upload-pack=x"], None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_header_is_scoped_to_its_url_prefix() {
+        let a = FetchAuth { url_prefix: "https://github.com/".into(), header: "AUTHORIZATION: basic abc".into() };
+        let env = auth_env(&a);
+        assert_eq!(env[0], ("GIT_CONFIG_COUNT", "1".to_string()));
+        assert_eq!(env[1], ("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader".to_string()));
+        assert_eq!(env[2], ("GIT_CONFIG_VALUE_0", "AUTHORIZATION: basic abc".to_string()));
     }
 }

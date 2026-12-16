@@ -61,20 +61,33 @@ impl GitRepo {
         args.extend_from_slice(DIFF_OPTS);
         args.extend_from_slice(&["-U0", "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options", base, head]);
         let patch = self.run(&args)?;
-        let sections = parse_sections(&patch);
-        if sections.len() != files.len() {
-            return Err(GitError::Parse(format!(
-                "name-status listed {} files but the patch has {} sections",
-                files.len(),
-                sections.len()
-            )));
-        }
-        for (file, (hunks, binary)) in files.iter_mut().zip(sections) {
-            file.hunks = hunks;
-            file.binary = binary;
-        }
+        attach_sections(&mut files, parse_sections(&patch))?;
         Ok(files)
     }
+}
+
+/// Gives each name-status entry its patch sections, in order. A type change
+/// (file to symlink or back) is one entry but two sections in a row: the
+/// old blob deleted, the new one added. Every other entry is one section.
+/// A count that doesn't add up is an error, never a silent mismatch.
+fn attach_sections(files: &mut [FileDiff], sections: Vec<(Vec<Hunk>, bool)>) -> Result<()> {
+    let parts = |f: &FileDiff| if f.kind == ChangeKind::TypeChanged { 2 } else { 1 };
+    let expected: usize = files.iter().map(parts).sum();
+    if sections.len() != expected {
+        return Err(GitError::Parse(format!(
+            "name-status listed {} files ({expected} sections expected) but the patch has {} sections",
+            files.len(),
+            sections.len()
+        )));
+    }
+    let mut sections = sections.into_iter();
+    for file in files.iter_mut() {
+        for (hunks, binary) in sections.by_ref().take(parts(file)) {
+            file.hunks.extend(hunks);
+            file.binary |= binary;
+        }
+    }
+    Ok(())
 }
 
 fn parse_name_status(out: &[u8]) -> Result<Vec<FileDiff>> {
@@ -182,5 +195,61 @@ mod tests {
         let keep = &diff[2].hunks;
         assert_eq!(keep[0], Hunk { old_start: 2, old_len: 1, new_start: 2, new_len: 1 });
         assert_eq!(keep[1], Hunk { old_start: 4, old_len: 0, new_start: 5, new_len: 1 });
+    }
+
+    fn file(kind: ChangeKind) -> FileDiff {
+        FileDiff { path: "a".into(), old_path: None, kind, hunks: vec![], binary: false }
+    }
+
+    #[test]
+    fn section_count_mismatch_is_an_error() {
+        let one = || (vec![Hunk { old_start: 1, old_len: 1, new_start: 1, new_len: 1 }], false);
+        let mut files = vec![file(ChangeKind::Modified), file(ChangeKind::Modified)];
+        assert!(attach_sections(&mut files, vec![one()]).is_err());
+        assert!(attach_sections(&mut files, vec![one(), one(), one()]).is_err());
+        let mut files = vec![file(ChangeKind::TypeChanged)];
+        assert!(attach_sections(&mut files, vec![one()]).is_err());
+        assert!(attach_sections(&mut files, vec![one(), (vec![], true)]).is_ok());
+        assert_eq!(files[0].hunks.len(), 1);
+        assert!(files[0].binary);
+    }
+
+    /// Repository config is under the PR author's control, so a diff
+    /// driver or textconv in it must never shape what Rivet reads, and a
+    /// submodule pointer has no content to analyse. Pinned here because a
+    /// git wrapper that already overrides these settings would hide their
+    /// loss from the behaviour test below.
+    #[test]
+    fn diff_options_disable_drivers_and_submodules() {
+        for opt in ["--no-ext-diff", "--no-textconv", "--ignore-submodules=all"] {
+            assert!(DIFF_OPTS.contains(&opt), "{opt} missing");
+        }
+    }
+
+    #[test]
+    fn diff_ignores_external_diff_and_textconv() {
+        let repo = TestRepo::new("diff-drivers");
+        repo.git(&["config", "diff.external", "false"]);
+        repo.git(&["config", "diff.same.textconv", "sh -c 'echo same' textconv"]);
+        let base = repo.commit(&[(".gitattributes", "*.txt diff=same\n"), ("a.txt", "one\n")], "one");
+        let head = repo.commit(&[("a.txt", "two\n")], "two");
+        let files = GitRepo::new(repo.path()).diff(&base, &head).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].added(), files[0].removed()), (1, 1), "textconv or an external diff was used");
+    }
+
+    #[test]
+    fn diff_leaves_out_submodule_pointer_changes() {
+        let repo = TestRepo::new("diff-submodule");
+        let base = repo.commit(&[("a.txt", "one\n")], "one");
+        let gitlink = |oid: &str| repo.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{oid},sub")]);
+        gitlink(&base);
+        repo.git(&["commit", "-q", "-m", "add submodule"]);
+        let with_sub = repo.git(&["rev-parse", "HEAD"]);
+        gitlink(&"1".repeat(40));
+        repo.git(&["commit", "-q", "-m", "move submodule"]);
+        let moved = repo.git(&["rev-parse", "HEAD"]);
+        let files = GitRepo::new(repo.path()).diff(&with_sub, &moved).unwrap();
+        assert!(files.is_empty(), "{files:?}");
     }
 }

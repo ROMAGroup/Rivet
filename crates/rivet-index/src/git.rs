@@ -285,4 +285,18 @@ mod tests {
         assert!(git.read_blobs(&["--batch-all-objects"]).is_err());
         assert!(!git.has_commit(&"0".repeat(40)));
     }
+
+    #[test]
+    fn tree_leaves_out_symlinks_and_submodules() {
+        let repo = TestRepo::new("tree-kinds");
+        let first = repo.commit(&[("a.txt", "a")], "one");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", repo.dir.join("link")).unwrap();
+        repo.git(&["add", "-A"]);
+        repo.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{first},sub")]);
+        repo.git(&["commit", "-q", "-m", "two"]);
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let paths: Vec<String> = GitRepo::new(repo.path()).tree(&head).unwrap().into_iter().map(|e| e.path).collect();
+        assert_eq!(paths, vec!["a.txt"]);
+    }
 }
