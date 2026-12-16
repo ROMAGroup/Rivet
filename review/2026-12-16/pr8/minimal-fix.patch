@@ -1,0 +1,41 @@
+diff --git a/crates/rivet-index/src/diff.rs b/crates/rivet-index/src/diff.rs
+index 46e153f..8b40988 100644
+--- a/crates/rivet-index/src/diff.rs
++++ b/crates/rivet-index/src/diff.rs
+@@ -61,8 +61,21 @@ impl GitRepo {
+         args.extend_from_slice(DIFF_OPTS);
+         args.extend_from_slice(&["-U0", "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options", base, head]);
+         let patch = self.run(&args)?;
+-        let sections = parse_sections(&patch);
+-        if sections.len() != files.len() {
++        let mut sections = parse_sections(&patch).into_iter();
++        let mut merged = Vec::new();
++        for f in &files {
++            let Some(mut s) = sections.next() else { break };
++            if f.kind == ChangeKind::TypeChanged
++                && let Some(s2) = sections.next()
++            {
++                s.0.extend(s2.0);
++                s.1 |= s2.1;
++            }
++            merged.push(s);
++        }
++        let extra = sections.count();
++        let sections = merged;
++        if sections.len() != files.len() || extra != 0 {
+             return Err(GitError::Parse(format!(
+                 "name-status listed {} files but the patch has {} sections",
+                 files.len(),
+diff --git a/crates/rivet-index/src/mirror.rs b/crates/rivet-index/src/mirror.rs
+index 872bc57..9ecb1ad 100644
+--- a/crates/rivet-index/src/mirror.rs
++++ b/crates/rivet-index/src/mirror.rs
+@@ -79,6 +79,8 @@ impl GitRepo {
+     pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
+         check_rev(a)?;
+         check_rev(b)?;
++        self.resolve_commit(a)?;
++        self.resolve_commit(b)?;
+         match self.run(&["merge-base", "--end-of-options", a, b]) {
+             Ok(out) => Ok(Some(String::from_utf8_lossy(&out).trim().to_string()).filter(|o| is_object_id(o))),
+             Err(GitError::Failed { .. }) => Ok(None),

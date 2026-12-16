@@ -1,0 +1,195 @@
+diff --git a/crates/rivet-index/src/extract/js.rs b/crates/rivet-index/src/extract/js.rs
+index f4fd6dc..db20dda 100644
+--- a/crates/rivet-index/src/extract/js.rs
++++ b/crates/rivet-index/src/extract/js.rs
+@@ -127,7 +127,9 @@ fn prev_is_dot(toks: &[Tok], i: usize) -> bool {
+ /// The `{` (or `;`) after a declaration header, skipping parameter lists.
+ fn body_start(toks: &[Tok], close: &[usize], start: usize) -> Option<usize> {
+     let mut k = start;
+-    while k < toks.len() {
++    let mut n = 0;
++    while k < toks.len() && n < 4000 {
++        n += 1;
+         match toks[k].kind {
+             Kind::Punct('{' | ';') => return Some(k),
+             Kind::Punct('(' | '[') => k = close[k],
+@@ -169,7 +171,9 @@ fn from_clause(toks: &[Tok], i: usize) -> Option<(String, u32)> {
+ /// top-level statement.
+ fn binding_end(toks: &[Tok], close: &[usize], depth: &[u32], start: usize) -> usize {
+     let mut k = start;
+-    while k < toks.len() {
++    let mut n = 0;
++    while k < toks.len() && n < 4000 {
++        n += 1;
+         let t = &toks[k];
+         match &t.kind {
+             Kind::Punct(';') => return k,
+diff --git a/crates/rivet-index/src/extract/lex.rs b/crates/rivet-index/src/extract/lex.rs
+index 95744b9..cb93ff0 100644
+--- a/crates/rivet-index/src/extract/lex.rs
++++ b/crates/rivet-index/src/extract/lex.rs
+@@ -94,8 +94,14 @@ impl Cursor<'_> {
+     /// Reads a quoted string body up to `quote` (already consumed),
+     /// honouring backslash escapes unless `raw`.
+     fn quoted(&mut self, quote: &str, raw: bool) -> String {
++        self.quoted_nl(quote, raw, false)
++    }
++    fn quoted_nl(&mut self, quote: &str, raw: bool, nl_ends: bool) -> String {
+         let mut out = String::new();
+         while self.peek(0).is_some() {
++            if nl_ends && self.peek(0) == Some('\n') {
++                return out;
++            }
+             if self.starts_with(quote) {
+                 for _ in 0..quote.chars().count() {
+                     self.bump();
+@@ -199,14 +205,14 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
+             push(&mut toks, Kind::Num);
+         } else if ch == '"' && syntax != Syntax::Python {
+             cur.bump();
+-            let s = cur.quoted("\"", false);
++            let s = cur.quoted_nl("\"", false, syntax == Syntax::Js);
+             push(&mut toks, Kind::Str(s));
+         } else if (ch == '"' || ch == '\'') && syntax == Syntax::Python {
+             let s = python_string(&mut cur, false);
+             push(&mut toks, Kind::Str(s));
+         } else if ch == '\'' && syntax == Syntax::Js {
+             cur.bump();
+-            let s = cur.quoted("'", false);
++            let s = cur.quoted_nl("'", false, true);
+             push(&mut toks, Kind::Str(s));
+         } else if ch == '`' && syntax == Syntax::Js {
+             cur.bump();
+@@ -249,7 +255,8 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
+     toks
+ }
+ 
+-fn python_string(cur: &mut Cursor<'_>, raw: bool) -> String {
++fn python_string(cur: &mut Cursor<'_>, _raw: bool) -> String {
++    let raw = false;
+     let q = cur.peek(0).unwrap_or('"');
+     let triple: String = std::iter::repeat_n(q, 3).collect();
+     if cur.starts_with(&triple) {
+diff --git a/crates/rivet-index/src/extract/python.rs b/crates/rivet-index/src/extract/python.rs
+index 63f5f51..6e12084 100644
+--- a/crates/rivet-index/src/extract/python.rs
++++ b/crates/rivet-index/src/extract/python.rs
+@@ -14,7 +14,7 @@ pub(super) fn extract(src: &str) -> Extraction {
+         let end = starts.get(n + 1).copied().unwrap_or(toks.len());
+         let line_toks = &toks[s..end];
+         let t = &toks[s];
+-        let prev_line = if s > 0 { toks[s - 1].line } else { t.line };
++        let prev_line = if s > 0 { end_line(&toks[s - 1]) } else { t.line };
+         while stack.last().is_some_and(|(indent, _, _)| t.col <= *indent) {
+             if let Some((_, _, idx)) = stack.pop() {
+                 out.symbols[idx].end = prev_line.max(out.symbols[idx].start);
+@@ -82,13 +82,17 @@ pub(super) fn extract(src: &str) -> Extraction {
+             }
+         }
+     }
+-    let last = toks.last().map(|t| t.line).unwrap_or(1);
++    let last = toks.last().map(end_line).unwrap_or(1);
+     for (_, _, idx) in stack {
+         out.symbols[idx].end = last.max(out.symbols[idx].start);
+     }
+     out
+ }
+ 
++fn end_line(t: &Tok) -> u32 {
++    t.line + t.str().map_or(0, |s| s.matches('\n').count() as u32)
++}
++
+ /// Token indices that begin a logical line: outside brackets, first on
+ /// their physical line, not after a `\` continuation.
+ fn logical_line_starts(toks: &[Tok]) -> Vec<usize> {
+diff --git a/crates/rivet-index/src/extract/rust.rs b/crates/rivet-index/src/extract/rust.rs
+index 5dea957..4da24df 100644
+--- a/crates/rivet-index/src/extract/rust.rs
++++ b/crates/rivet-index/src/extract/rust.rs
+@@ -15,6 +15,10 @@ pub(super) fn extract(src: &str) -> Extraction {
+     let mut scopes: Vec<(usize, String, bool)> = Vec::new();
+     let mut path_refs = BTreeSet::new();
+     let mut skip_until = 0usize;
++    let mut next_term = vec![usize::MAX; toks.len() + 1];
++    for j in (0..toks.len()).rev() {
++        next_term[j] = if toks[j].is_p('{') || toks[j].is_p(';') { j } else { next_term[j + 1] };
++    }
+     let mut i = 0;
+     while i < toks.len() {
+         while scopes.last().is_some_and(|(end, _, _)| i > *end) {
+@@ -39,9 +43,9 @@ pub(super) fn extract(src: &str) -> Extraction {
+                 continue;
+             }
+             Kind::Ident(kw) if kw == "use" && i >= skip_until => {
+-                let end = find(&toks, i, |x| x.is_p(';')).unwrap_or(toks.len() - 1);
++                let end = find(&toks, i, |x| x.is_p(';')).unwrap_or(toks.len());
+                 let mut paths = Vec::new();
+-                use_tree(&toks[i + 1..end], &mut String::new(), &mut paths);
++                use_tree(&toks[i + 1..end], &mut String::new(), &mut paths, 0);
+                 let depth = scopes.iter().filter(|s| s.2).count();
+                 for spec in paths.into_iter().filter_map(|p| outside_inline(&p, depth)) {
+                     out.imports.push(Import { spec, names: vec![], line: t.line, kind: ImportKind::Static });
+@@ -122,8 +126,11 @@ pub(super) fn extract(src: &str) -> Extraction {
+                     out.symbols.push(sym(qualify(name), "macro", t.line, &toks, end));
+                 }
+             }
+-            Kind::Ident(kw) if kw == "impl" => {
+-                if let Some(body) = find(&toks, i, |x| x.is_p('{') || x.is_p(';')).filter(|&b| toks[b].is_p('{'))
++            Kind::Ident(kw)
++                if kw == "impl"
++                    && !(i > 0 && matches!(toks[i - 1].kind, Kind::Punct(':' | '(' | ',' | '>' | '&' | '<' | '=' | '+'))) =>
++            {
++                if let Some(body) = Some(next_term[i]).filter(|&b| b != usize::MAX && toks[b].is_p('{'))
+                     && let Some(name) = impl_name(&toks[i + 1..body])
+                 {
+                     let end = close[body];
+@@ -195,13 +202,15 @@ fn sym(name: String, kind: &str, start: u32, toks: &[Tok], end: usize) -> Symbol
+ 
+ /// First token from `start` matching `pred`, skipping nothing.
+ fn find(toks: &[Tok], start: usize, pred: impl Fn(&Tok) -> bool) -> Option<usize> {
+-    (start..toks.len()).find(|&j| pred(&toks[j]))
++    (start..toks.len().min(start + 4000)).find(|&j| pred(&toks[j]))
+ }
+ 
+ /// The closing `}` of an item body, or its `;`, skipping `(...)` and `[...]`.
+ fn find_body(toks: &[Tok], close: &[usize], start: usize) -> Option<usize> {
+     let mut j = start;
+-    while j < toks.len() {
++    let mut n = 0;
++    while j < toks.len() && n < 4000 {
++        n += 1;
+         match toks[j].kind {
+             Kind::Punct('{') => return Some(close[j]),
+             Kind::Punct(';') => return Some(j),
+@@ -217,7 +226,9 @@ fn find_body(toks: &[Tok], close: &[usize], start: usize) -> Option<usize> {
+ /// The `;` ending a `const`/`static`/`type`, skipping every bracket.
+ fn find_statement_end(toks: &[Tok], close: &[usize], start: usize) -> usize {
+     let mut j = start;
+-    while j < toks.len() {
++    let mut n = 0;
++    while j < toks.len() && n < 4000 {
++        n += 1;
+         match toks[j].kind {
+             Kind::Punct(';') => return j,
+             Kind::Punct('{' | '(' | '[') => j = close[j],
+@@ -268,7 +279,10 @@ fn impl_name(header: &[Tok]) -> Option<String> {
+ }
+ 
+ /// Flattens a `use` tree: `a::{b, c::{d as e}, self}` -> `a::b`, `a::c::d`, `a`.
+-fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>) {
++fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>, nest: usize) {
++    if nest > 64 {
++        return;
++    }
+     let mut k = 0;
+     let base_len = prefix.len();
+     let push_seg = |p: &mut String, s: &str| {
+@@ -293,7 +307,7 @@ fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>) {
+                         Kind::Punct('}') if depth > 0 => depth -= 1,
+                         Kind::Punct(',' | '}') if depth == 0 => {
+                             let mut p = prefix.clone();
+-                            use_tree(&toks[item_start..j], &mut p, out);
++                            use_tree(&toks[item_start..j], &mut p, out, nest + 1);
+                             item_start = j + 1;
+                             if toks[j].is_p('}') {
+                                 break;

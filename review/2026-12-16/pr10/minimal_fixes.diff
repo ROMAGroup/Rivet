@@ -1,0 +1,62 @@
+diff --git a/crates/rivet-index/src/graph/mod.rs b/crates/rivet-index/src/graph/mod.rs
+index c48cd52..5e52802 100644
+--- a/crates/rivet-index/src/graph/mod.rs
++++ b/crates/rivet-index/src/graph/mod.rs
+@@ -201,7 +201,7 @@ impl ChangeGraph {
+                         }
+                     }
+                     Resolution::External(pkg) => {
+-                        if !external.iter().any(|(fi, p)| *fi == i && *p == pkg) {
++                        if !external.iter().rev().take_while(|(fi, _)| *fi == i).any(|(_, p)| *p == pkg) {
+                             external.push((i, pkg));
+                         }
+                     }
+diff --git a/crates/rivet-index/src/graph/resolve.rs b/crates/rivet-index/src/graph/resolve.rs
+index 8e9fdd3..edb5f41 100644
+--- a/crates/rivet-index/src/graph/resolve.rs
++++ b/crates/rivet-index/src/graph/resolve.rs
+@@ -116,7 +116,12 @@ impl<'g> Resolver<'g> {
+     fn rust(&self, file: usize, imp: &Import) -> Resolution {
+         let path = &self.g.files[file].path;
+         if imp.kind == crate::extract::ImportKind::ModDecl {
+-            let dir = rust_child_dir(path);
++            let dir = match self.rust.get(&file) {
++                Some(ctx) if !ctx.path.is_empty() && !path.ends_with("/mod.rs") => {
++                    prefixed(parent(path), path.rsplit('/').next().unwrap_or(path).trim_end_matches(".rs"))
++                }
++                _ => rust_child_dir(path),
++            };
+             let rel = imp.spec.replace("::", "/");
+             let found: Vec<usize> = [format!("{rel}.rs"), format!("{rel}/mod.rs")]
+                 .iter()
+@@ -245,6 +250,9 @@ impl<'g> Resolver<'g> {
+ 
+     fn js(&self, file: usize, imp: &Import) -> Resolution {
+         // Bundler queries (`./a.css?inline`, `./w.js?worker`) name the same file.
++        if imp.spec.starts_with('#') || imp.spec.starts_with("@/") || imp.spec.starts_with("~/") {
++            return Resolution::Unresolved;
++        }
+         let spec = imp.spec.split(['?', '#']).next().unwrap_or_default();
+         if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
+             let Some(target) = join(parent(&self.g.files[file].path), spec) else { return Resolution::Unresolved };
+@@ -292,7 +300,7 @@ impl<'g> Resolver<'g> {
+         let stem = [".js", ".jsx", ".mjs", ".cjs"].iter().find_map(|e| base.strip_suffix(e)).unwrap_or(base);
+         EXTS.iter()
+             .find_map(|e| self.g.file(&format!("{stem}.{e}")))
+-            .or_else(|| EXTS.iter().find_map(|e| self.g.file(&format!("{base}/index.{e}"))))
++            .or_else(|| EXTS.iter().find_map(|e| self.g.file(&prefixed(base, &format!("index.{e}")))))
+     }
+ }
+ 
+@@ -380,6 +388,11 @@ fn rust_ctx(g: &ChangeGraph, path: &str, crate_dir: Option<&str>) -> RustCtx {
+             return match sub.split_once('/') {
+                 None => RustCtx { base, path: vec![], root: me },
+                 Some((dir, "main.rs")) => RustCtx { base: format!("{base}/{dir}"), path: vec![], root: me },
++                Some((dir, inner)) if g.file(&format!("{base}/{dir}/main.rs")).is_some() => {
++                    let base = format!("{base}/{dir}");
++                    let root = g.file(&format!("{base}/main.rs"));
++                    RustCtx { base, path: module_path(inner), root }
++                }
+                 Some(_) => RustCtx { base, path: module_path(sub), root: None },
+             };
+         }
