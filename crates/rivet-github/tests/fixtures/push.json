@@ -1,0 +1,17 @@
+{
+  "ref": "refs/heads/main",
+  "before": "4444444444444444444444444444444444444444",
+  "after": "5555555555555555555555555555555555555555",
+  "created": false,
+  "deleted": false,
+  "forced": false,
+  "compare": "https://github.com/octo-org/widgets/compare/444444444444...555555555555",
+  "commits": [
+    { "id": "5555555555555555555555555555555555555555", "message": "Merge retry", "added": [], "removed": [], "modified": ["src/upload.rs"] }
+  ],
+  "head_commit": { "id": "5555555555555555555555555555555555555555" },
+  "repository": { "id": 42, "name": "widgets", "full_name": "octo-org/widgets", "default_branch": "main" },
+  "pusher": { "name": "octocat" },
+  "sender": { "login": "octocat", "id": 1 },
+  "installation": { "id": 987654 }
+}
