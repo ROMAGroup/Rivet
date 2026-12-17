@@ -1,0 +1,209 @@
+//! End-to-end: real Git repositories, indexed and diffed, then a passport.
+
+use rivet_core::cache::MemoryCache;
+use rivet_core::finding::Confidence;
+use rivet_core::passport::{ChangeKind, ChangePassport, SymbolChange};
+use rivet_core::repo::RepoKey;
+use rivet_index::git::{GitRepo, testrepo::TestRepo};
+use rivet_index::{IndexOptions, index_commit};
+use rivet_passport::{OpenChange, PassportInput, PassportOptions, compute, render_markdown};
+
+const BASE: &[(&str, &str)] = &[
+    ("Cargo.toml", "[workspace]\nmembers = [\"alpha\", \"beta\"]\n"),
+    ("alpha/Cargo.toml", "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n"),
+    ("alpha/src/lib.rs", "pub mod store;\nmod util;\n"),
+    ("alpha/src/store.rs", "use crate::util::helper;\n\npub fn open() {\n    helper();\n}\n"),
+    ("alpha/src/util/mod.rs", "pub fn helper() {\n}\n"),
+    ("alpha/tests/it.rs", "use alpha::store;\n\n#[test]\nfn opens() {\n    store::open();\n}\n"),
+    ("beta/Cargo.toml", "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n"),
+    ("beta/src/main.rs", "use alpha::store::open;\n\nfn main() {\n    open();\n}\n"),
+    ("py/pyproject.toml", "[project]\nname = \"pkg\"\n"),
+    ("py/pkg/__init__.py", ""),
+    ("py/pkg/core.py", "from .helpers import fmt\n\ndef run():\n    return fmt()\n"),
+    ("py/pkg/helpers.py", "def fmt():\n    return 1\n"),
+    ("py/app.py", "from pkg import core\n"),
+    ("py/tests/test_core.py", "from pkg.core import run\n\ndef test_run():\n    assert run() == 1\n"),
+    ("web/package.json", "{\"name\": \"web\"}"),
+    ("web/src/a.ts", "export const a = 1;\n"),
+    ("README.md", "# fixture\n"),
+];
+
+fn passport(t: &TestRepo, base: &str, head: &str, open: &[OpenChange]) -> ChangePassport {
+    let repo = GitRepo::new(t.path());
+    let cache = MemoryCache::default();
+    let (bg, _) = index_commit(&repo, base, &cache, &IndexOptions::default()).unwrap();
+    let (hg, stats) = index_commit(&repo, head, &cache, &IndexOptions::default()).unwrap();
+    let diff = repo.diff(base, head).unwrap();
+    let key = RepoKey::parse("github:roma/fixture").unwrap();
+    let input = PassportInput {
+        repo: &key,
+        number: Some(5),
+        base: &bg,
+        head: &hg,
+        diff: &diff,
+        open_changes: open,
+        stats: rivet_core::passport::PassportStats {
+            totals: Default::default(),
+            files_indexed: stats.files as u32,
+            cache_hits: stats.cache_hits as u32,
+            cache_misses: stats.cache_misses as u32,
+            duration_ms: stats.duration_ms,
+        },
+    };
+    compute(&input, &PassportOptions::default())
+}
+
+fn codes(p: &ChangePassport) -> Vec<&str> {
+    p.unknowns.iter().map(|u| u.code.as_str()).collect()
+}
+
+#[test]
+fn symbols_impact_validation_and_related_changes() {
+    let t = TestRepo::new("passport");
+    let base = t.commit(BASE, "base");
+    let head = t.commit(
+        &[
+            ("alpha/src/util/mod.rs", "pub fn helper() {\n    let _x = 1;\n}\n\npub fn extra() {}\n"),
+            ("py/pkg/helpers.py", "def fmt2():\n    return 2\n"),
+            ("README.md", "# fixture, edited\n"),
+            ("docs/config.yaml", "a: 1\n"),
+        ],
+        "change",
+    );
+    let open = [
+        OpenChange {
+            number: 7,
+            title: "Tidy util".into(),
+            paths: vec!["alpha/src/util/mod.rs".into()],
+            modules: vec!["alpha".into()],
+        },
+        OpenChange {
+            number: 8,
+            title: "Beta only".into(),
+            paths: vec!["beta/src/main.rs".into()],
+            modules: vec!["beta".into()],
+        },
+        OpenChange { number: 9, title: "Python".into(), paths: vec!["py/app.py".into()], modules: vec!["pkg".into()] },
+        OpenChange { number: 5, title: "This one".into(), paths: vec!["README.md".into()], modules: vec![] },
+    ];
+    let p = passport(&t, &base, &head, &open);
+
+    let files: Vec<(&str, ChangeKind, &str)> =
+        p.changed_files.iter().map(|f| (f.path.as_str(), f.kind, f.module.as_str())).collect();
+    assert_eq!(
+        files,
+        [
+            ("README.md", ChangeKind::Modified, "(root)"),
+            ("alpha/src/util/mod.rs", ChangeKind::Modified, "alpha"),
+            ("docs/config.yaml", ChangeKind::Added, "docs"),
+            ("py/pkg/helpers.py", ChangeKind::Modified, "pkg"),
+        ]
+    );
+
+    let mut syms: Vec<(&str, SymbolChange)> = p.changed_symbols.iter().map(|s| (s.name.as_str(), s.change)).collect();
+    syms.sort_by_key(|s| s.0);
+    assert_eq!(
+        syms,
+        [
+            ("extra", SymbolChange::Added),
+            ("fmt", SymbolChange::Removed),
+            ("fmt2", SymbolChange::Added),
+            ("helper", SymbolChange::Modified),
+        ]
+    );
+    assert!(p.changed_symbols.iter().all(|s| !s.evidence.is_empty()));
+
+    let down: Vec<(&str, u32, Confidence)> =
+        p.downstream_consumers.iter().map(|d| (d.name.as_str(), d.distance, d.confidence)).collect();
+    assert_eq!(
+        down,
+        [
+            ("alpha/src/lib.rs", 1, Confidence::High),
+            ("alpha/src/store.rs", 1, Confidence::High),
+            ("py/pkg/core.py", 1, Confidence::High),
+            ("alpha/tests/it.rs", 2, Confidence::Medium),
+            ("beta/src/main.rs", 2, Confidence::Medium),
+            ("py/app.py", 2, Confidence::Medium),
+            ("py/tests/test_core.py", 2, Confidence::Medium),
+        ]
+    );
+    // Two hops means two import edges of evidence, ending at the change.
+    let main = &p.downstream_consumers[4];
+    assert_eq!(main.evidence.len(), 2);
+    assert!(main.evidence[1].detail.ends_with("alpha/src/util/mod.rs"), "{:?}", main.evidence);
+
+    let beta = p.affected_modules.iter().find(|m| m.name == "beta").unwrap();
+    assert_eq!(beta.distance, 2);
+
+    let targets: Vec<&str> = p.required_validation.iter().map(|v| v.target.as_str()).collect();
+    assert_eq!(targets, ["alpha/tests/it.rs", "py/tests/test_core.py"]);
+
+    let related: Vec<(u64, Confidence)> = p.related_changes.iter().map(|r| (r.number, r.confidence)).collect();
+    assert_eq!(related, [(7, Confidence::High), (9, Confidence::Medium)]);
+
+    assert!(p.completed_validation.is_empty() && p.constraints.is_empty());
+    assert_eq!(codes(&p), ["unanalysed-files", "ci-not-ingested", "constraints-not-modelled"]);
+
+    let md = render_markdown(&p);
+    assert!(md.contains("### Changed symbols") && md.contains("`helper` fn modified"), "{md}");
+    let json = serde_json::to_value(&p).unwrap();
+    assert_eq!(json["schema"], "rivet.change-passport/1");
+}
+
+#[test]
+fn deletions_build_files_and_untested_code() {
+    let t = TestRepo::new("passport-del");
+    let base = t.commit(BASE, "base");
+    t.commit(
+        &[
+            ("alpha/Cargo.toml", "[package]\nname = \"alpha\"\nversion = \"0.2.0\"\n"),
+            ("web/src/a.ts", "export const a = 2;\n"),
+        ],
+        "bump",
+    );
+    let head = t.remove("alpha/src/util/mod.rs", "delete util");
+    let p = passport(&t, &base, &head, &[]);
+
+    // Dependents of the deleted file come from the base graph.
+    let down: Vec<(&str, u32)> = p.downstream_consumers.iter().map(|d| (d.name.as_str(), d.distance)).collect();
+    assert_eq!(
+        down,
+        [("alpha/src/lib.rs", 1), ("alpha/src/store.rs", 1), ("alpha/tests/it.rs", 2), ("beta/src/main.rs", 2)]
+    );
+    assert_eq!(p.required_validation[0].target, "full test suite");
+    assert!(p.required_validation[0].reason.contains("alpha/Cargo.toml"));
+    let no_test = p.unknowns.iter().find(|u| u.code == "no-test-found").unwrap();
+    assert!(no_test.summary.contains("web/src/a.ts"), "{}", no_test.summary);
+    let removed = p.changed_symbols.iter().find(|s| s.name == "helper").unwrap();
+    assert_eq!(removed.change, SymbolChange::Removed);
+}
+
+#[test]
+fn same_named_symbols_are_reported_once() {
+    let t = TestRepo::new("passport-same-name");
+    let class = |v: &str| {
+        format!(
+            "class C:\n    @property\n    def x(self):\n        return self._x\n\n    @x.setter\n    def x(self, v):\n        self._x = {v}\n"
+        )
+    };
+    let base = t.commit(&[("pyproject.toml", "[project]\nname = \"pkg\"\n"), ("pkg/c.py", &class("v"))], "base");
+    let head = t.commit(&[("pkg/c.py", &class("v * 2")), ("pkg/d.py", &class("v"))], "edit and add");
+    let p = passport(&t, &base, &head, &[]);
+    let mut syms: Vec<(&str, &str, SymbolChange)> =
+        p.changed_symbols.iter().map(|s| (s.path.as_str(), s.name.as_str(), s.change)).collect();
+    syms.sort_by_key(|s| (s.0, s.1));
+    assert_eq!(
+        syms,
+        [
+            ("pkg/c.py", "C", SymbolChange::Modified),
+            ("pkg/c.py", "C.x", SymbolChange::Modified),
+            ("pkg/d.py", "C", SymbolChange::Added),
+            ("pkg/d.py", "C.x", SymbolChange::Added),
+        ]
+    );
+    // The setter's lines are the evidence, not the getter's.
+    let modified = p.changed_symbols.iter().find(|s| s.name == "C.x" && s.change == SymbolChange::Modified).unwrap();
+    assert!(modified.evidence[0].detail.contains("lines 6-8"), "{:?}", modified.evidence);
+    assert_eq!(p.stats.totals.files_changed, 2);
+    assert_eq!(p.stats.totals.symbols_changed, 4);
+}

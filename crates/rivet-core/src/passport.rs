@@ -142,6 +142,43 @@ pub struct PassportStats {
     pub cache_misses: u32,
     /// Wall-clock time to compute, milliseconds.
     pub duration_ms: u64,
+    /// Whole-change totals, counted before lists are cut to size. Zero in
+    /// passports stored before they were recorded.
+    #[serde(default)]
+    pub totals: PassportTotals,
+}
+
+/// How big the change is, whatever the lists kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassportTotals {
+    /// Changed files.
+    pub files_changed: u32,
+    /// Lines added across all changed files.
+    pub lines_added: u32,
+    /// Lines removed across all changed files.
+    pub lines_removed: u32,
+    /// Changed symbols.
+    pub symbols_changed: u32,
+    /// Downstream consumers.
+    pub downstream_consumers: u32,
+    /// Validation targets.
+    pub validation_targets: u32,
+}
+
+impl ChangePassport {
+    /// Totals counted from the lists as they stand: the whole change
+    /// before the lists are cut, only what was kept after.
+    pub fn list_totals(&self) -> PassportTotals {
+        let n = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
+        PassportTotals {
+            files_changed: n(self.changed_files.len()),
+            lines_added: self.changed_files.iter().fold(0, |a, f| a.saturating_add(f.lines_added)),
+            lines_removed: self.changed_files.iter().fold(0, |a, f| a.saturating_add(f.lines_removed)),
+            symbols_changed: n(self.changed_symbols.len()),
+            downstream_consumers: n(self.downstream_consumers.len()),
+            validation_targets: n(self.required_validation.len()),
+        }
+    }
 }
 
 /// One change request's engineering impact record.
