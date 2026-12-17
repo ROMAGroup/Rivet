@@ -183,6 +183,7 @@ impl ChangeGraph {
         let mut seen: HashSet<(usize, usize)> = HashSet::new();
         let mut external: Vec<(usize, String)> = Vec::new();
         let mut unresolved = Vec::new();
+        let mut seen_external = HashSet::new();
         for (i, f) in g.files.iter().enumerate() {
             let (Some(lang), Some(a)) = (f.language, &f.analysis) else { continue };
             for imp in &a.imports {
@@ -201,7 +202,7 @@ impl ChangeGraph {
                         }
                     }
                     Resolution::External(pkg) => {
-                        if !external.iter().any(|(fi, p)| *fi == i && *p == pkg) {
+                        if seen_external.insert((i, pkg.clone())) {
                             external.push((i, pkg));
                         }
                     }
@@ -465,5 +466,84 @@ mod tests {
             ]
         );
         assert!(g.unresolved.is_empty(), "{:?}", g.unresolved);
+    }
+    fn edges_of(files: &[(&str, &str)], tag: &str) -> (Vec<(String, String)>, super::ChangeGraph) {
+        let t = TestRepo::new(tag);
+        let head = t.commit(files, "x");
+        let (g, _) =
+            index_commit(&GitRepo::new(t.path()), &head, &MemoryCache::default(), &IndexOptions::default()).unwrap();
+        let mut edges: Vec<(String, String)> =
+            g.edges.iter().map(|e| (g.files[e.from].path.clone(), g.files[e.to].path.clone())).collect();
+        edges.sort();
+        (edges, g)
+    }
+
+    #[test]
+    fn mod_children_follow_each_crate_kind() {
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let (edges, g) = edges_of(
+            &[
+                ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+                ("src/main.rs", "mod a;\n"),
+                ("src/a.rs", "mod b;\n"),
+                ("src/a/b.rs", "pub fn f() {}\n"),
+                ("src/bin/tool.rs", "mod util;\n"),
+                ("src/bin/util.rs", "pub fn u() {}\n"),
+                ("src/bin/multi/main.rs", "mod part;\n"),
+                ("src/bin/multi/part.rs", "mod deep;\n"),
+                ("src/bin/multi/part/deep.rs", "pub fn d() {}\n"),
+                ("tests/it.rs", "mod common;\nuse crate::common::util::c;\n"),
+                ("tests/common/mod.rs", "pub mod util;\n"),
+                ("tests/common/util.rs", "pub fn c() {}\n"),
+                ("examples/demo/main.rs", "mod part;\nmod other;\n"),
+                ("examples/demo/part.rs", "use crate::other::o;\n"),
+                ("examples/demo/other.rs", "pub fn o() {}\n"),
+            ],
+            "graph-mod-children",
+        );
+        assert_eq!(
+            edges,
+            [
+                s("examples/demo/main.rs", "examples/demo/other.rs"),
+                s("examples/demo/main.rs", "examples/demo/part.rs"),
+                s("examples/demo/part.rs", "examples/demo/other.rs"),
+                s("src/a.rs", "src/a/b.rs"),
+                s("src/bin/multi/main.rs", "src/bin/multi/part.rs"),
+                s("src/bin/multi/part.rs", "src/bin/multi/part/deep.rs"),
+                s("src/bin/tool.rs", "src/bin/util.rs"),
+                s("src/main.rs", "src/a.rs"),
+                s("tests/common/mod.rs", "tests/common/util.rs"),
+                s("tests/it.rs", "tests/common/mod.rs"),
+                s("tests/it.rs", "tests/common/util.rs"),
+            ]
+        );
+        assert!(g.unresolved.is_empty(), "{:?}", g.unresolved);
+    }
+
+    #[test]
+    fn js_specifiers_that_are_not_packages() {
+        let (edges, g) = edges_of(
+            &[
+                ("package.json", "{\"name\":\"site\"}"),
+                ("a.ts", "import '@scope/pkg';\nimport 'lodash/fp';\nimport '~';\nimport './b#frag';\nimport '..';\n"),
+                ("b.ts", "export {};\n"),
+            ],
+            "graph-js-specs",
+        );
+        assert_eq!(edges, [("a.ts".to_string(), "b.ts".to_string())]);
+        let ext: Vec<&str> = g.external.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(ext, ["@scope/pkg", "lodash"]);
+        let unres: Vec<&str> = g.unresolved.iter().map(|u| u.spec.as_str()).collect();
+        assert_eq!(unres, ["~", ".."]);
+    }
+
+    #[test]
+    fn external_packages_are_listed_once_per_file() {
+        let (_, g) = edges_of(
+            &[("a.ts", "import 'x';\nimport 'x/y';\nimport 'z';\n"), ("b.ts", "import 'x';\n")],
+            "graph-ext-dedup",
+        );
+        let ext: Vec<(&str, &str)> = g.external.iter().map(|(f, p)| (g.files[*f].path.as_str(), p.as_str())).collect();
+        assert_eq!(ext, [("a.ts", "x"), ("a.ts", "z"), ("b.ts", "x")]);
     }
 }
