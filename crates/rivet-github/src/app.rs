@@ -1,0 +1,444 @@
+//! RivetGA GitHub App access: configuration, App JWTs, installation tokens
+//! and the few REST calls Rivet makes.
+//!
+//! Secrets (the private key, the webhook secret, installation tokens) are
+//! read from files or the environment, held in memory only, and never
+//! printed: their `Debug` output is redacted.
+
+use crate::normalize::{PullRequest, pull_request_state};
+use rivet_core::event::ChangeRequestState;
+use rivet_core::repo::RepoKey;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Something went wrong talking to GitHub or reading configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum GithubError {
+    /// Configuration is missing or invalid.
+    #[error("configuration: {0}")]
+    Config(String),
+    /// The private key could not be used.
+    #[error("private key: {0}")]
+    Key(String),
+    /// GitHub answered with an error status.
+    #[error("GitHub returned {status} for {what}: {message}")]
+    Status {
+        /// HTTP status.
+        status: u16,
+        /// Which call.
+        what: String,
+        /// GitHub's message, shortened.
+        message: String,
+        /// Seconds GitHub asked us to wait, for rate limits.
+        retry_after: Option<u64>,
+    },
+    /// Network or protocol failure.
+    #[error("request to GitHub failed: {0}")]
+    Transport(String),
+    /// GitHub's answer did not have the expected shape.
+    #[error("unexpected response for {what}: {detail}")]
+    Decode {
+        /// Which call.
+        what: String,
+        /// What was wrong.
+        detail: String,
+    },
+}
+
+/// A secret value whose `Debug` output is redacted.
+#[derive(Clone)]
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    /// Wraps bytes.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Secret(bytes)
+    }
+    /// The bytes.
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(redacted)")
+    }
+}
+
+/// How Rivet identifies itself as the RivetGA App.
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    /// JWT issuer: the App's Client ID (preferred by GitHub) or App ID.
+    pub issuer: String,
+    /// PEM private key.
+    pub private_key: Secret,
+    /// Webhook secret.
+    pub webhook_secret: Secret,
+    /// REST API root, `https://api.github.com` unless GitHub Enterprise.
+    pub api_base: String,
+}
+
+/// Environment variable names, documented in `docs/rivetga-setup.md`.
+pub mod env {
+    /// The App's Client ID (`Iv23...`).
+    pub const CLIENT_ID: &str = "RIVET_GITHUB_CLIENT_ID";
+    /// The App's numeric ID, used when no Client ID is set.
+    pub const APP_ID: &str = "RIVET_GITHUB_APP_ID";
+    /// Path to the App's private key file (`.pem`).
+    pub const PRIVATE_KEY_FILE: &str = "RIVET_GITHUB_PRIVATE_KEY_FILE";
+    /// Path to a file holding the webhook secret.
+    pub const WEBHOOK_SECRET_FILE: &str = "RIVET_GITHUB_WEBHOOK_SECRET_FILE";
+    /// The webhook secret itself, when a file is not practical.
+    pub const WEBHOOK_SECRET: &str = "RIVET_GITHUB_WEBHOOK_SECRET";
+    /// Optional REST API root for GitHub Enterprise Server.
+    pub const API_BASE: &str = "RIVET_GITHUB_API_BASE";
+}
+
+impl AppConfig {
+    /// Reads configuration through `get` (normally `std::env::var`). Files
+    /// named by the configuration are read from disk.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<AppConfig, GithubError> {
+        let set = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+        let issuer = set(env::CLIENT_ID)
+            .or_else(|| set(env::APP_ID))
+            .ok_or_else(|| GithubError::Config(format!("set {} (or {})", env::CLIENT_ID, env::APP_ID)))?;
+        let issuer = issuer.trim().to_string();
+        if !issuer.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') {
+            return Err(GithubError::Config("the App ID or Client ID has unexpected characters".into()));
+        }
+        let key_path =
+            get(env::PRIVATE_KEY_FILE).ok_or_else(|| GithubError::Config(format!("set {}", env::PRIVATE_KEY_FILE)))?;
+        let private_key = std::fs::read(&key_path)
+            .map_err(|e| GithubError::Config(format!("cannot read {}: {e}", env::PRIVATE_KEY_FILE)))?;
+        let webhook_secret = webhook_secret_from_lookup(&get)?;
+        let api_base = get(env::API_BASE).unwrap_or_else(|| "https://api.github.com".into());
+        if !api_base.starts_with("https://") && !is_plain_loopback(&api_base) {
+            return Err(GithubError::Config("the API base must use https".into()));
+        }
+        Ok(AppConfig {
+            issuer,
+            private_key: Secret(private_key),
+            webhook_secret,
+            api_base: api_base.trim_end_matches('/').to_string(),
+        })
+    }
+
+    /// Reads configuration from the process environment.
+    pub fn from_env() -> Result<AppConfig, GithubError> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+}
+
+/// True for a plain-HTTP base on 127.0.0.1 itself, with or without a port:
+/// the one place a local test server may skip TLS. Anything else that only
+/// starts with those characters (another host, user info, another address)
+/// is not loopback.
+fn is_plain_loopback(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix("http://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    match authority.strip_prefix("127.0.0.1") {
+        Some("") => true,
+        Some(port) => port
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|c| c.is_ascii_digit())),
+        None => false,
+    }
+}
+
+/// Reads only the webhook secret. The webhook receiver needs nothing
+/// else, so it never holds the App's private key.
+pub fn webhook_secret_from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Secret, GithubError> {
+    let secret = match (get(env::WEBHOOK_SECRET_FILE), get(env::WEBHOOK_SECRET)) {
+        (Some(path), _) => std::fs::read(&path)
+            .map(|mut b| {
+                while b.last().is_some_and(|c| c.is_ascii_whitespace()) {
+                    b.pop();
+                }
+                b
+            })
+            .map_err(|e| GithubError::Config(format!("cannot read {}: {e}", env::WEBHOOK_SECRET_FILE)))?,
+        (None, Some(v)) => v.into_bytes(),
+        (None, None) => {
+            return Err(GithubError::Config(format!("set {} (or {})", env::WEBHOOK_SECRET_FILE, env::WEBHOOK_SECRET)));
+        }
+    };
+    if secret.len() < 16 {
+        return Err(GithubError::Config("the webhook secret must be at least 16 characters".into()));
+    }
+    Ok(Secret(secret))
+}
+
+/// An installation access token.
+#[derive(Clone)]
+pub struct InstallationToken {
+    token: Secret,
+    /// When GitHub expires it (Unix seconds).
+    pub expires_at: u64,
+}
+
+impl InstallationToken {
+    /// The token, for an `Authorization` header or Git's extra header.
+    pub fn expose(&self) -> &str {
+        std::str::from_utf8(self.token.expose()).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for InstallationToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "InstallationToken(redacted, expires_at: {})", self.expires_at)
+    }
+}
+
+/// Permissions Rivet asks for on each installation token: the least it
+/// needs, scoped to one repository. See `docs/rivetga-setup.md`.
+pub const TOKEN_PERMISSIONS: &[(&str, &str)] =
+    &[("contents", "read"), ("pull_requests", "read"), ("checks", "write"), ("metadata", "read")];
+
+/// A check run to publish.
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckRun {
+    /// Shown in the checks list.
+    pub name: String,
+    /// Commit it belongs to.
+    pub head_sha: String,
+    /// `success`, `neutral`, `failure`...
+    pub conclusion: String,
+    /// One-line title.
+    pub title: String,
+    /// Markdown summary (at most 65535 characters).
+    pub summary: String,
+}
+
+/// RivetGA App client. Caches installation tokens until shortly before
+/// they expire.
+pub struct AppClient {
+    config: AppConfig,
+    key: jsonwebtoken::EncodingKey,
+    agent: ureq::Agent,
+    tokens: Mutex<HashMap<(u64, String), InstallationToken>>,
+}
+
+impl std::fmt::Debug for AppClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppClient")
+            .field("issuer", &self.config.issuer)
+            .field("api_base", &self.config.api_base)
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
+struct Claims<'a> {
+    iat: u64,
+    exp: u64,
+    iss: &'a str,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    token: String,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    #[serde(default)]
+    message: String,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+impl AppClient {
+    /// Builds a client. `use_env_proxy` follows `HTTPS_PROXY`/`NO_PROXY`.
+    pub fn new(config: AppConfig, use_env_proxy: bool) -> Result<AppClient, GithubError> {
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(config.private_key.expose())
+            .map_err(|e| GithubError::Key(format!("not an RSA private key in PEM format ({e})")))?;
+        let builder = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .user_agent("rivet");
+        let builder = if use_env_proxy { builder } else { builder.proxy(None) };
+        Ok(AppClient { config, key, agent: builder.build().new_agent(), tokens: Mutex::new(HashMap::new()) })
+    }
+
+    /// The configuration in use.
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    /// A short-lived App JWT (backdated 60 s for clock drift, valid 9 min).
+    pub fn app_jwt(&self) -> Result<String, GithubError> {
+        let now = now_secs();
+        let claims = Claims { iat: now.saturating_sub(60), exp: now + 9 * 60, iss: &self.config.issuer };
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256), &claims, &self.key)
+            .map_err(|e| GithubError::Key(e.to_string()))
+    }
+
+    /// A token for one repository of one installation, with
+    /// [`TOKEN_PERMISSIONS`]. Reused until 5 minutes before expiry.
+    pub fn installation_token(&self, installation_id: u64, repo: &RepoKey) -> Result<InstallationToken, GithubError> {
+        let key = (installation_id, repo.name.clone());
+        {
+            let cache = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(t) = cache.get(&key).filter(|t| t.expires_at > now_secs() + 300) {
+                return Ok(t.clone());
+            }
+        }
+        let permissions: serde_json::Map<String, serde_json::Value> =
+            TOKEN_PERMISSIONS.iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(*v))).collect();
+        let body = serde_json::json!({ "repositories": [repo.name], "permissions": permissions });
+        let url = format!("{}/app/installations/{installation_id}/access_tokens", self.config.api_base);
+        let jwt = self.app_jwt()?;
+        let resp: TokenResponse = self.send("create installation token", "POST", &url, &jwt, Some(&body))?;
+        let expires_at = rivet_core::time::parse_rfc3339_ms(&resp.expires_at)
+            .and_then(|ms| u64::try_from(ms / 1000).ok())
+            .ok_or_else(|| GithubError::Decode {
+                what: "installation token".into(),
+                detail: "bad expires_at".into(),
+            })?;
+        let token = InstallationToken { token: Secret(resp.token.into_bytes()), expires_at };
+        self.tokens.lock().unwrap_or_else(|p| p.into_inner()).insert(key, token.clone());
+        Ok(token)
+    }
+
+    /// Publishes a completed check run on a commit.
+    pub fn create_check_run(
+        &self,
+        token: &InstallationToken,
+        repo: &RepoKey,
+        run: &CheckRun,
+    ) -> Result<u64, GithubError> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: u64,
+        }
+        let url = format!("{}/repos/{}/{}/check-runs", self.config.api_base, repo.owner, repo.name);
+        let body = serde_json::json!({
+            "name": run.name,
+            "head_sha": run.head_sha,
+            "status": "completed",
+            "conclusion": run.conclusion,
+            "output": { "title": run.title, "summary": run.summary },
+        });
+        let created: Created = self.send("create check run", "POST", &url, token.expose(), Some(&body))?;
+        Ok(created.id)
+    }
+
+    /// Every open pull request, for reconciliation after missed webhooks.
+    pub fn open_pull_requests(
+        &self,
+        token: &InstallationToken,
+        repo: &RepoKey,
+    ) -> Result<Vec<ChangeRequestState>, GithubError> {
+        let mut out = Vec::new();
+        for page in 1..=50 {
+            let url = format!(
+                "{}/repos/{}/{}/pulls?state=open&per_page=100&page={page}",
+                self.config.api_base, repo.owner, repo.name
+            );
+            let prs: Vec<PullRequest> = self.send("list pull requests", "GET", &url, token.expose(), None)?;
+            let n = prs.len();
+            for pr in prs {
+                let state = pull_request_state("pull_request", repo.clone(), pr)
+                    .map_err(|e| GithubError::Decode { what: "pull request".into(), detail: e.to_string() })?;
+                out.push(state);
+            }
+            if n < 100 {
+                return Ok(out);
+            }
+        }
+        Err(GithubError::Decode {
+            what: "list pull requests".into(),
+            detail: "more than 5000 open pull requests".into(),
+        })
+    }
+
+    fn send<T: for<'de> Deserialize<'de>>(
+        &self,
+        what: &str,
+        method: &str,
+        url: &str,
+        bearer: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<T, GithubError> {
+        let auth = format!("Bearer {bearer}");
+        let result = match (method, body) {
+            ("GET", _) => self
+                .agent
+                .get(url)
+                .header("Authorization", &auth)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .call(),
+            (_, body) => self
+                .agent
+                .post(url)
+                .header("Authorization", &auth)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send_json(body.cloned().unwrap_or(serde_json::Value::Null)),
+        };
+        let mut resp = result.map_err(|e| GithubError::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(String::from);
+        let retry_after = header("retry-after").and_then(|v| v.parse().ok()).or_else(|| {
+            (header("x-ratelimit-remaining").as_deref() == Some("0"))
+                .then(|| header("x-ratelimit-reset").and_then(|r| r.parse::<u64>().ok()))
+                .flatten()
+                .map(|reset| reset.saturating_sub(now_secs()))
+        });
+        let text = resp
+            .body_mut()
+            .with_config()
+            .limit(10 * 1024 * 1024)
+            .read_to_string()
+            .map_err(|e| GithubError::Transport(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            let message = serde_json::from_str::<ErrorBody>(&text).map(|b| b.message).unwrap_or_default();
+            return Err(GithubError::Status {
+                status,
+                what: what.into(),
+                message: message.chars().take(300).collect(),
+                retry_after,
+            });
+        }
+        serde_json::from_str(&text).map_err(|e| GithubError::Decode { what: what.into(), detail: e.to_string() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plain_loopback;
+
+    #[test]
+    fn only_127_0_0_1_itself_may_skip_tls() {
+        for ok in [
+            "http://127.0.0.1",
+            "http://127.0.0.1/",
+            "http://127.0.0.1:8080/api",
+            "http://127.0.0.1?x",
+            "http://127.0.0.1#x",
+        ] {
+            assert!(is_plain_loopback(ok), "{ok}");
+        }
+        for bad in [
+            "http://127.0.0.1:",
+            "http://127.0.0.1:123456",
+            "http://127.0.0.1:80x",
+            "http://127.0.0.1.example",
+            "http://127.0.0.1@example.com",
+            "http://127.0.0.12",
+            "http://localhost:8080",
+            "https://127.0.0.1",
+            "HTTP://127.0.0.1",
+            "",
+        ] {
+            assert!(!is_plain_loopback(bad), "{bad}");
+        }
+    }
+}
