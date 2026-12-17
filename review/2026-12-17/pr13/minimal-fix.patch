@@ -1,0 +1,18 @@
+diff --git a/crates/rivet-cli/src/serve.rs b/crates/rivet-cli/src/serve.rs
+index 14e4a17..223183e 100644
+--- a/crates/rivet-cli/src/serve.rs
++++ b/crates/rivet-cli/src/serve.rs
+@@ -422,8 +422,11 @@ fn read_request<W: Wire>(wire: &mut W, budget: &Budget, deadline: Instant) -> Re
+     let mut body = Vec::new();
+     match declared {
+         Some(n) => {
+-            held.grow(n)?;
+-            r.exact(n, &mut body)?;
++            while body.len() < n {
++                let k = (n - body.len()).min(64 * 1024);
++                held.grow(k)?;
++                r.exact(k, &mut body)?;
++            }
+         }
+         None => loop {
+             let line = r.line(1024)?;
