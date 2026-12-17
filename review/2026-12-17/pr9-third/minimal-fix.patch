@@ -1,0 +1,68 @@
+diff --git a/crates/rivet-index/src/extract/rust.rs b/crates/rivet-index/src/extract/rust.rs
+index c5ba482..5e192ad 100644
+--- a/crates/rivet-index/src/extract/rust.rs
++++ b/crates/rivet-index/src/extract/rust.rs
+@@ -126,7 +126,10 @@ pub(super) fn extract(src: &str) -> Extraction {
+                     }
+                 }
+             }
+-            Kind::Ident(kw) if matches!(kw.as_str(), "const" | "static" | "type") => {
++            Kind::Ident(kw)
++                if matches!(kw.as_str(), "const" | "static" | "type")
++                    && !(i > 0 && (toks[i - 1].is_p('<') || toks[i - 1].is_p(','))) =>
++            {
+                 let mut j = i + 1;
+                 if toks.get(j).is_some_and(|x| x.is("mut")) {
+                     j += 1;
+@@ -151,7 +154,7 @@ pub(super) fn extract(src: &str) -> Extraction {
+                 }
+             }
+             Kind::Ident(kw) if kw == "impl" && i >= impl_header_end && at_item_start(&toks, i) => {
+-                let body = stops.brace_or_semi[i].filter(|&b| toks[b].is_p('{'));
++                let body = stops.item_end[i].filter(|&b| toks[b].is_p('{'));
+                 // Nothing up to the body can start another impl, so each
+                 // header is read once even when it yields no name.
+                 if let Some(b) = body {
+@@ -254,8 +257,6 @@ fn at_item_start(toks: &[Tok], i: usize) -> bool {
+ struct Stops {
+     /// Next `;` at or after the token.
+     semi: Vec<Option<usize>>,
+-    /// Next `{` or `;` at or after the token.
+-    brace_or_semi: Vec<Option<usize>>,
+     /// Next `{`, `;` or `}`, skipping `(...)` and `[...]`.
+     item_end: Vec<Option<usize>>,
+     /// Next `;` or `}`, skipping every bracket pair.
+@@ -265,14 +266,13 @@ struct Stops {
+ impl Stops {
+     fn new(toks: &[Tok], close: &[usize]) -> Self {
+         let n = toks.len();
+-        let (mut semi, mut brace_or_semi) = (vec![None; n + 1], vec![None; n + 1]);
++        let mut semi = vec![None; n + 1];
+         let (mut item_end, mut statement) = (vec![None; n + 1], vec![None; n + 1]);
+         // A bracket's closer is always after it, so `close[j] + 1 > j` is
+         // already filled in when `j` is reached.
+         for j in (0..n).rev() {
+             let after_close = (close[j] != usize::MAX).then(|| close[j] + 1);
+             semi[j] = if toks[j].is_p(';') { Some(j) } else { semi[j + 1] };
+-            brace_or_semi[j] = if toks[j].is_p('{') || toks[j].is_p(';') { Some(j) } else { brace_or_semi[j + 1] };
+             item_end[j] = match toks[j].kind {
+                 Kind::Punct('{' | ';' | '}') => Some(j),
+                 Kind::Punct('(' | '[') => after_close.and_then(|a| item_end[a]),
+@@ -284,7 +284,7 @@ impl Stops {
+                 _ => statement[j + 1],
+             };
+         }
+-        Stops { semi, brace_or_semi, item_end, statement }
++        Stops { semi, item_end, statement }
+     }
+ 
+     /// The closing `}` of an item body, or its `;`, skipping `(...)` and
+@@ -553,8 +553,6 @@ mod tests {
+                 assert_eq!(stops.statement_end(&toks, j), naive_statement_end(&toks, &close, j), "{src:?} at {j}");
+                 let semi = (j..toks.len()).find(|&k| toks[k].is_p(';'));
+                 assert_eq!(stops.semi[j], semi);
+-                let brace = (j..toks.len()).find(|&k| toks[k].is_p('{') || toks[k].is_p(';'));
+-                assert_eq!(stops.brace_or_semi[j], brace);
+             }
+         }
+     }
