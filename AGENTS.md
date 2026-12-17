@@ -13,15 +13,16 @@ This file is the single source of truth for agent instructions in this repo.
 `CLAUDE.md` and `GEMINI.md` only import it. Edit this file, never those two.
 
 ## Status
-Milestone 1 (event intake, index, Change Graph, Change Passport, RivetGA
-hook-up) lands as a stack of PRs. Modules 3 to 7 are not built. Plan:
-`docs/design.md`. Not hosted: the studio lead decides (`docs/rivetga-setup.md`).
+Milestone 1 works: event intake, index, Change Graph, Change Passport as a
+check run, RivetGA client. Modules 3 to 7 are not built. Plan:
+[docs/design.md](docs/design.md). Not hosted: the studio lead decides
+([docs/rivetga-setup.md](docs/rivetga-setup.md)).
 
 ## Build and test
 ```sh
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
-Tests need `git` and `openssl` on PATH. Speed: `docs/performance.md`.
+Tests need `git` and `openssl` on PATH. Speed: [docs/performance.md](docs/performance.md).
 
 ## Layout
 | Path | What goes there |
@@ -37,7 +38,7 @@ Tests need `git` and `openssl` on PATH. Speed: `docs/performance.md`.
 ## Repo-specific rules
 - Never read, print, log or commit a RivetGA private key or webhook secret.
   Code reads them from files or env vars named in
-  `docs/rivetga-setup.md`. Reason: they control the App.
+  [docs/rivetga-setup.md](docs/rivetga-setup.md). Reason: they control the App.
 - Every finding carries evidence and a confidence. Say "unknown" rather than
   guess. Reason: the product's value is that findings can be trusted.
 - Acknowledge a webhook only after it is durably stored. Reason: GitHub does
