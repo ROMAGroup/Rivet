@@ -1,6 +1,6 @@
 //! Renders a passport as Markdown for a GitHub check run summary.
 
-use rivet_core::passport::{ChangePassport, SymbolChange};
+use rivet_core::passport::{ChangePassport, PassportTotals, SymbolChange};
 use std::fmt::Write;
 
 /// GitHub rejects check run summaries over 65535 characters.
@@ -11,14 +11,15 @@ const ROWS: usize = 15;
 /// Markdown summary of a passport.
 pub fn render_markdown(p: &ChangePassport) -> String {
     let mut s = String::new();
-    let added: u32 = p.changed_files.iter().map(|f| f.lines_added).sum();
-    let removed: u32 = p.changed_files.iter().map(|f| f.lines_removed).sum();
-    let tests = p.required_validation.len();
+    let t = headline_totals(p);
     let _ = writeln!(
         s,
-        "**{} file(s) changed** (+{added} / -{removed}), **{} downstream consumer(s)**, **{tests} validation target(s)**, **{} unknown(s)**.\n",
-        p.changed_files.len(),
-        p.downstream_consumers.len(),
+        "**{} file(s) changed** (+{} / -{}), **{} downstream consumer(s)**, **{} validation target(s)**, **{} unknown(s)**.\n",
+        t.files_changed,
+        t.lines_added,
+        t.lines_removed,
+        t.downstream_consumers,
+        t.validation_targets,
         p.unknowns.len()
     );
     if !p.affected_modules.is_empty() {
@@ -70,6 +71,12 @@ pub fn render_markdown(p: &ChangePassport) -> String {
         s.push_str("\n\n(Summary cut to fit GitHub's limit.)");
     }
     s
+}
+
+/// The whole change's totals. Passports stored before totals were
+/// recorded fall back to counting the (possibly cut) lists.
+fn headline_totals(p: &ChangePassport) -> PassportTotals {
+    if p.stats.totals == PassportTotals::default() { p.list_totals() } else { p.stats.totals.clone() }
 }
 
 fn section<T>(s: &mut String, title: &str, items: &[T], row: impl Fn(&T) -> String) {
@@ -137,10 +144,121 @@ fn md(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rivet_core::finding::Confidence;
+    use rivet_core::passport::{ChangeKind, ChangedFile, PASSPORT_SCHEMA, PassportStats, RelatedChange, Unknown};
+    use rivet_core::repo::RepoKey;
 
     #[test]
     fn escapes_repository_text() {
         assert_eq!(md("[x](http://e) <b>"), "\\[x\\]\\(http://e\\) &lt;b&gt;");
         assert_eq!(code("a`b\nc"), "a'b c");
+    }
+    fn passport() -> ChangePassport {
+        ChangePassport {
+            schema: PASSPORT_SCHEMA.into(),
+            repo: RepoKey::parse("github:roma/fixture").unwrap(),
+            number: Some(1),
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+            changed_files: vec![],
+            changed_symbols: vec![],
+            affected_modules: vec![],
+            downstream_consumers: vec![],
+            related_changes: vec![],
+            constraints: vec![],
+            required_validation: vec![],
+            completed_validation: vec![],
+            unknowns: vec![],
+            stats: PassportStats::default(),
+        }
+    }
+
+    fn file(path: &str, added: u32) -> ChangedFile {
+        ChangedFile {
+            path: path.into(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            language: None,
+            module: "m".into(),
+            is_test: false,
+            lines_added: added,
+            lines_removed: 1,
+        }
+    }
+
+    fn unknown(summary: &str) -> Unknown {
+        Unknown { code: "x".into(), summary: summary.into(), evidence: vec![] }
+    }
+
+    #[test]
+    fn escapes_pipes_and_line_breaks() {
+        assert_eq!(md("a|b\nc\rd"), "a\\|b c d");
+        assert_eq!(md("~*_#!&"), "\\~\\*\\_\\#\\!&amp;");
+        let mut p = passport();
+        p.related_changes.push(RelatedChange {
+            number: 7,
+            title: "x | y\n## z".into(),
+            shared_paths: vec!["a.rs".into()],
+            shared_modules: vec![],
+            confidence: Confidence::High,
+        });
+        let out = render_markdown(&p);
+        assert!(out.contains("- #7 x \\| y \\#\\# z: same file\\(s\\): a.rs\n"), "{out}");
+        assert!(!out.contains("\n## z"), "a title must not start a heading: {out}");
+    }
+
+    #[test]
+    fn sections_show_fifteen_rows_then_a_count() {
+        let mut p = passport();
+        p.unknowns = (0..20).map(|i| unknown(&format!("gap {i}"))).collect();
+        let out = render_markdown(&p);
+        assert!(out.contains("### What Rivet could not determine\n\n- gap 0\n"), "{out}");
+        assert!(out.contains("- gap 14\n- ...and 5 more\n"), "{out}");
+        assert!(!out.contains("gap 15"), "{out}");
+        p.unknowns.truncate(ROWS + 1);
+        assert!(render_markdown(&p).contains("- ...and 1 more\n"));
+        p.unknowns.truncate(ROWS);
+        assert!(!render_markdown(&p).contains("more"));
+        p.unknowns.clear();
+        assert!(!render_markdown(&p).contains("could not determine"), "an empty section is left out");
+    }
+
+    #[test]
+    fn long_summaries_are_cut_on_a_character_boundary() {
+        let mut p = passport();
+        p.unknowns = (0..ROWS).map(|_| unknown(&"é".repeat(LIMIT))).collect();
+        let out = render_markdown(&p);
+        assert!(out.ends_with("\n\n(Summary cut to fit GitHub's limit.)"), "{}", &out[out.len() - 80..]);
+        assert!(out.len() <= LIMIT + 64);
+        let mut short = passport();
+        short.unknowns = vec![unknown("fine")];
+        assert!(!render_markdown(&short).contains("cut to fit"));
+    }
+
+    #[test]
+    fn headline_uses_recorded_totals_or_counts_the_lists() {
+        let mut p = passport();
+        p.changed_files = vec![file("a.rs", 3), file("b.rs", 4)];
+        let head = |p: &ChangePassport| render_markdown(p).lines().next().unwrap().to_string();
+        assert!(head(&p).starts_with("**2 file(s) changed** (+7 / -2)"), "{}", head(&p));
+        p.stats.totals = PassportTotals {
+            files_changed: 300,
+            lines_added: 900,
+            lines_removed: 20,
+            symbols_changed: 0,
+            downstream_consumers: 250,
+            validation_targets: 210,
+        };
+        let h = head(&p);
+        assert!(
+            h.starts_with(
+                "**300 file(s) changed** (+900 / -20), **250 downstream consumer(s)**, **210 validation target(s)**"
+            ),
+            "{h}"
+        );
+        assert_eq!(hops(0), "changed");
+        assert_eq!(hops(1), "1 hop");
+        assert_eq!(hops(3), "3 hops");
+        assert_eq!(short("abc"), "abc");
     }
 }

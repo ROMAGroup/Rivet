@@ -118,13 +118,14 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
             }
         }
     }
-    // Deleted files are not consumers of anything.
-    let deleted: HashSet<&str> =
-        input.diff.iter().filter(|d| d.kind == ChangeKind::Deleted).map(|d| d.path.as_str()).collect();
+    // Files gone at head (deleted, or renamed away) are reached from the
+    // base graph but are not tests anyone can run.
+    let gone = |path: &str| input.head.file(path).is_none();
 
     let mut downstream: Vec<ImpactItem> = reached
         .iter()
-        .filter(|(p, (d, _, _))| *d > 0 && !deleted.contains(p.as_str()))
+        // A file gone at head is in the diff, so it is a start (distance 0).
+        .filter(|(_, (d, _, _))| *d > 0)
         .map(|(p, (d, ev, _))| ImpactItem {
             name: p.clone(),
             distance: *d,
@@ -136,7 +137,7 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
 
     let affected_modules = affected_modules(input, &changed_files, &downstream);
     let required_validation =
-        required_validation(input, &changed_files, &reached, &deleted, opts.max_depth, &mut unknowns);
+        required_validation(input, &changed_files, &reached, &gone, opts.max_depth, &mut unknowns);
     let related_changes = related_changes(input, &changed_files);
 
     graph_unknowns(input, &mut unknowns);
@@ -168,6 +169,7 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
         unknowns,
         stats: input.stats.clone(),
     };
+    p.stats.totals = p.list_totals();
     cap(&mut p, opts.max_items);
     p
 }
@@ -241,11 +243,15 @@ fn changed_symbols(input: &PassportInput<'_>, unknowns: &mut Vec<Unknown>) -> Ve
         let head_names: HashSet<&str> = head_syms.iter().map(|s| s.name.as_str()).collect();
         let mut reported: HashSet<(&str, &str)> = HashSet::new();
         for s in head_syms {
-            if !reported.insert((s.name.as_str(), s.kind.as_str())) {
+            // One entry per name and kind. Same-named symbols (a property's
+            // getter and setter, `#[cfg]` twins, overloads) are each checked
+            // until one of them is found changed.
+            if reported.contains(&(s.name.as_str(), s.kind.as_str())) {
                 continue;
             }
             let span = format!("`{}` (lines {}-{})", s.name, s.start, s.end);
             if !base_names.contains(s.name.as_str()) {
+                reported.insert((s.name.as_str(), s.kind.as_str()));
                 out.push(ChangedSymbol {
                     path: d.path.clone(),
                     name: s.name.clone(),
@@ -260,6 +266,7 @@ fn changed_symbols(input: &PassportInput<'_>, unknowns: &mut Vec<Unknown>) -> Ve
                     )],
                 });
             } else if let Some(h) = d.hunks.iter().find(|h| touches(h, s.start, s.end)) {
+                reported.insert((s.name.as_str(), s.kind.as_str()));
                 out.push(ChangedSymbol {
                     path: d.path.clone(),
                     name: s.name.clone(),
@@ -337,7 +344,7 @@ fn required_validation(
     input: &PassportInput<'_>,
     files: &[ChangedFile],
     reached: &BTreeMap<String, (u32, Vec<Evidence>, bool)>,
-    deleted: &HashSet<&str>,
+    gone: &dyn Fn(&str) -> bool,
     max_depth: u32,
     unknowns: &mut Vec<Unknown>,
 ) -> Vec<ValidationItem> {
@@ -358,7 +365,7 @@ fn required_validation(
         });
     }
     for (path, (d, ev, is_test)) in reached {
-        if !is_test || deleted.contains(path.as_str()) {
+        if !is_test || gone(path) {
             continue;
         }
         let reason = if *d == 0 {
@@ -383,10 +390,26 @@ fn required_validation(
     // A changed file is covered when some test reaches it. Checked per file,
     // because the shared walk above keeps only one route to each test.
     let g = input.head;
-    let untested: Vec<&ChangedFile> = files
+    let checkable: Vec<&ChangedFile> =
+        files.iter().filter(|f| f.language.is_some() && !f.is_test && f.kind != ChangeKind::Deleted).collect();
+    let (checked, unchecked) = checkable.split_at(checkable.len().min(MAX_COVERAGE_CHECKS));
+    if !unchecked.is_empty() {
+        unknowns.push(Unknown {
+            code: "coverage-not-checked".into(),
+            summary: format!(
+                "{} changed file(s) were not checked for a covering test: only the first {MAX_COVERAGE_CHECKS} are checked.",
+                unchecked.len()
+            ),
+            evidence: unchecked
+                .iter()
+                .take(MAX_COVERAGE_CHECKS)
+                .map(|f| Evidence::at(EvidenceKind::AnalysisLimit, &f.path, None, "not checked for a covering test"))
+                .collect(),
+        });
+    }
+    let untested: Vec<&ChangedFile> = checked
         .iter()
-        .filter(|f| f.language.is_some() && !f.is_test && f.kind != ChangeKind::Deleted)
-        .take(MAX_COVERAGE_CHECKS)
+        .copied()
         .filter(|f| {
             let Some(i) = g.file(&f.path) else { return false };
             let (reach, _) = g.dependents(&[i], max_depth);
@@ -528,5 +551,73 @@ fn cap(p: &mut ChangePassport, max: usize) {
             summary: format!("Lists were cut to {max} items: {} not shown.", cut.join(", ")),
             evidence: vec![],
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hunk(new_start: u32, new_len: u32) -> Hunk {
+        Hunk { old_start: new_start, old_len: 1, new_start, new_len }
+    }
+
+    #[test]
+    fn hunks_touch_spans_at_their_edges() {
+        // Lines 10-12 against a symbol on lines 12-20, and so on.
+        assert!(touches(&hunk(10, 3), 12, 20));
+        assert!(!touches(&hunk(10, 2), 12, 20));
+        assert!(touches(&hunk(20, 1), 12, 20));
+        assert!(!touches(&hunk(21, 1), 12, 20));
+        // A pure deletion sits after `new_start`: inside only before the end.
+        assert!(touches(&hunk(12, 0), 12, 20));
+        assert!(touches(&hunk(19, 0), 12, 20));
+        assert!(!touches(&hunk(20, 0), 12, 20));
+        assert!(!touches(&hunk(11, 0), 12, 20));
+    }
+
+    #[test]
+    fn cap_cuts_lists_and_says_what_it_cut() {
+        let file = |i: usize| ChangedFile {
+            path: format!("f{i}.rs"),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            language: None,
+            module: "m".into(),
+            is_test: false,
+            lines_added: 1,
+            lines_removed: 0,
+        };
+        let item = |i: usize| ImpactItem {
+            name: format!("d{i}"),
+            distance: 1,
+            confidence: Confidence::High,
+            evidence: vec![],
+        };
+        let mut p = ChangePassport {
+            schema: PASSPORT_SCHEMA.into(),
+            repo: RepoKey::parse("github:roma/fixture").unwrap(),
+            number: None,
+            base_sha: String::new(),
+            head_sha: String::new(),
+            changed_files: (0..5).map(file).collect(),
+            changed_symbols: vec![],
+            affected_modules: vec![],
+            downstream_consumers: (0..3).map(item).collect(),
+            related_changes: vec![],
+            constraints: vec![],
+            required_validation: vec![],
+            completed_validation: vec![],
+            unknowns: vec![],
+            stats: PassportStats::default(),
+        };
+        cap(&mut p, 3);
+        assert_eq!(p.changed_files.len(), 3);
+        assert_eq!(p.downstream_consumers.len(), 3);
+        assert_eq!(p.unknowns.len(), 1);
+        assert_eq!(p.unknowns[0].code, "list-truncated");
+        assert_eq!(p.unknowns[0].summary, "Lists were cut to 3 items: 2 of 5 changed files not shown.");
+        cap(&mut p, 3);
+        assert_eq!(p.unknowns.len(), 1, "nothing more to cut, nothing more said");
     }
 }
