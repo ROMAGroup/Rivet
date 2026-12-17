@@ -13,7 +13,7 @@ mod events;
 pub use changes::ApplyOutcome;
 pub use events::{Appended, ClaimedEvent, FailOutcome, NewEvent, QueueCounts, RetryPolicy};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
@@ -66,7 +66,7 @@ impl Store {
         // WAL lets readers work while a writer commits. FULL sync makes a
         // committed event survive power loss, which the webhook
         // acknowledgement promises.
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        set_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let mut store = Store { conn };
@@ -74,28 +74,53 @@ impl Store {
         Ok(store)
     }
 
+    /// Applies every migration newer than the file's version. `serve` and
+    /// `worker` are separate processes on one file, so the version is read
+    /// and the migrations applied under one write lock (an IMMEDIATE
+    /// transaction): a second opener waits, then sees them already done.
     fn migrate(&mut self) -> Result<()> {
-        self.conn.execute_batch(
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL)",
         )?;
-        let current: i64 =
-            self.conn.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0))?;
+        let current: i64 = tx.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0))?;
         let supported = MIGRATIONS.last().map(|m| m.0).unwrap_or(0);
         if current > supported {
             return Err(StoreError::TooNew { found: current, supported });
         }
         for (version, sql) in MIGRATIONS.iter().filter(|m| m.0 > current) {
-            let tx = self.conn.transaction()?;
             tx.execute_batch(sql)?;
             tx.execute("INSERT INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)", (version, now_ms()))?;
-            tx.commit()?;
         }
+        tx.commit()?;
         Ok(())
     }
 
     /// Current schema version.
     pub fn schema_version(&self) -> Result<i64> {
         Ok(self.conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?)
+    }
+}
+
+/// How long an opener keeps retrying the switch to WAL, matching the busy
+/// timeout.
+const WAL_RETRY: Duration = Duration::from_secs(10);
+
+/// Switches the file to WAL. The switch needs an exclusive lock and SQLite
+/// can report "database is locked" for it without calling the busy
+/// handler, so a second process opening the file at the same moment
+/// retries for up to `WAL_RETRY` instead of failing.
+fn set_wal(conn: &Connection) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && started.elapsed() < WAL_RETRY =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => return Ok(r?),
+        }
     }
 }
 
@@ -135,5 +160,20 @@ mod tests {
         store.conn.execute("INSERT INTO schema_migrations VALUES (99, 0)", []).unwrap();
         let Store { conn } = store;
         assert!(matches!(Store::setup(conn), Err(StoreError::TooNew { found: 99, .. })));
+    }
+
+    // synchronous = FULL is what makes a committed event survive power
+    // loss, which the webhook acknowledgement promises (review of #7, S35).
+    #[test]
+    fn file_store_is_wal_with_full_sync() {
+        let dir = std::env::temp_dir().join(format!("rivet-store-sync-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("rivet.db")).unwrap();
+        let sync: i64 = store.conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+        assert_eq!(sync, 2, "synchronous must be FULL");
+        let mode: String = store.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
