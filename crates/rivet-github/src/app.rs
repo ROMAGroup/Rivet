@@ -101,9 +101,9 @@ impl AppConfig {
     /// Reads configuration through `get` (normally `std::env::var`). Files
     /// named by the configuration are read from disk.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<AppConfig, GithubError> {
-        let issuer = get(env::CLIENT_ID)
-            .or_else(|| get(env::APP_ID))
-            .filter(|v| !v.trim().is_empty())
+        let set = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+        let issuer = set(env::CLIENT_ID)
+            .or_else(|| set(env::APP_ID))
             .ok_or_else(|| GithubError::Config(format!("set {} (or {})", env::CLIENT_ID, env::APP_ID)))?;
         let issuer = issuer.trim().to_string();
         if !issuer.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-') {
@@ -115,7 +115,7 @@ impl AppConfig {
             .map_err(|e| GithubError::Config(format!("cannot read {}: {e}", env::PRIVATE_KEY_FILE)))?;
         let webhook_secret = webhook_secret_from_lookup(&get)?;
         let api_base = get(env::API_BASE).unwrap_or_else(|| "https://api.github.com".into());
-        if !api_base.starts_with("https://") && !api_base.starts_with("http://127.0.0.1") {
+        if !api_base.starts_with("https://") && !is_plain_loopback(&api_base) {
             return Err(GithubError::Config("the API base must use https".into()));
         }
         Ok(AppConfig {
@@ -129,6 +129,22 @@ impl AppConfig {
     /// Reads configuration from the process environment.
     pub fn from_env() -> Result<AppConfig, GithubError> {
         Self::from_lookup(|k| std::env::var(k).ok())
+    }
+}
+
+/// True for a plain-HTTP base on 127.0.0.1 itself, with or without a port:
+/// the one place a local test server may skip TLS. Anything else that only
+/// starts with those characters (another host, user info, another address)
+/// is not loopback.
+fn is_plain_loopback(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix("http://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    match authority.strip_prefix("127.0.0.1") {
+        Some("") => true,
+        Some(port) => port
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|c| c.is_ascii_digit())),
+        None => false,
     }
 }
 
@@ -392,5 +408,37 @@ impl AppClient {
             });
         }
         serde_json::from_str(&text).map_err(|e| GithubError::Decode { what: what.into(), detail: e.to_string() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plain_loopback;
+
+    #[test]
+    fn only_127_0_0_1_itself_may_skip_tls() {
+        for ok in [
+            "http://127.0.0.1",
+            "http://127.0.0.1/",
+            "http://127.0.0.1:8080/api",
+            "http://127.0.0.1?x",
+            "http://127.0.0.1#x",
+        ] {
+            assert!(is_plain_loopback(ok), "{ok}");
+        }
+        for bad in [
+            "http://127.0.0.1:",
+            "http://127.0.0.1:123456",
+            "http://127.0.0.1:80x",
+            "http://127.0.0.1.example",
+            "http://127.0.0.1@example.com",
+            "http://127.0.0.12",
+            "http://localhost:8080",
+            "https://127.0.0.1",
+            "HTTP://127.0.0.1",
+            "",
+        ] {
+            assert!(!is_plain_loopback(bad), "{bad}");
+        }
     }
 }
