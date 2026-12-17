@@ -85,17 +85,33 @@ pub(crate) fn match_brackets(toks: &[lex::Tok]) -> Vec<usize> {
     let last = toks.len().saturating_sub(1);
     let mut out = vec![usize::MAX; toks.len()];
     let mut stack: Vec<(usize, char)> = Vec::new();
+    // Openers of each kind on the stack. A closer whose kind has none is
+    // skipped without a scan: every scan that finds its opener removes what
+    // it passed over, so the whole match stays linear.
+    let slot = |c: char| match c {
+        '{' => 0,
+        '(' => 1,
+        _ => 2,
+    };
+    let mut open = [0usize; 3];
     for (i, t) in toks.iter().enumerate() {
         match t.kind {
-            lex::Kind::Punct(c @ ('{' | '(' | '[')) => stack.push((i, c)),
+            lex::Kind::Punct(c @ ('{' | '(' | '[')) => {
+                open[slot(c)] += 1;
+                stack.push((i, c));
+            }
             lex::Kind::Punct(c @ ('}' | ')' | ']')) => {
-                let open = match c {
+                let want = match c {
                     '}' => '{',
                     ')' => '(',
                     _ => '[',
                 };
-                if let Some(pos) = stack.iter().rposition(|(_, o)| *o == open) {
-                    for (j, _) in stack.drain(pos..) {
+                if open[slot(want)] == 0 {
+                    continue;
+                }
+                if let Some(pos) = stack.iter().rposition(|(_, o)| *o == want) {
+                    for (j, o) in stack.drain(pos..) {
+                        open[slot(o)] -= 1;
                         out[j] = i;
                     }
                 }
@@ -107,4 +123,35 @@ pub(crate) fn match_brackets(toks: &[lex::Tok]) -> Vec<usize> {
         out[j] = last;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn closes(src: &str) -> Vec<usize> {
+        match_brackets(&lex::lex(src, lex::Syntax::Rust))
+    }
+
+    #[test]
+    fn brackets_match_by_kind_and_unclosed_ones_run_to_the_end() {
+        // ( [ { } ] )  and a stray ] that matches nothing
+        assert_eq!(closes("( [ { } ] ) ]"), vec![5, 4, 3, usize::MAX, usize::MAX, usize::MAX, usize::MAX]);
+        // A closer with an opener further down closes everything above it.
+        assert_eq!(closes("{ ( [ }"), vec![3, 3, 3, usize::MAX]);
+        assert_eq!(closes("( {"), vec![1, 1]);
+    }
+
+    #[test]
+    fn closers_whose_openers_were_used_up_are_not_searched_for() {
+        // A matched pair first, then many openers of another kind and
+        // closers of the first: each closer must not scan the stack.
+        let n = 64 * 1024;
+        let src = format!("{{}} {} {}", "( ".repeat(n), "} ".repeat(n));
+        let started = std::time::Instant::now();
+        let out = closes(&src);
+        assert_eq!(out[0], 1);
+        assert!(out[2..2 + n].iter().all(|&c| c == out.len() - 1), "unclosed ( run to the end");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+    }
 }

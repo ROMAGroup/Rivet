@@ -24,6 +24,7 @@ pub(super) fn extract(src: &str) -> Extraction {
     let mut path_refs = BTreeSet::new();
     let mut skip_until = 0usize;
     let mut too_deep: Option<u32> = None;
+    let mut impl_header_end = 0usize;
     let mut i = 0;
     while i < toks.len() {
         while scopes.last().is_some_and(|(end, _, _)| i > *end) {
@@ -149,8 +150,14 @@ pub(super) fn extract(src: &str) -> Extraction {
                     out.symbols.push(sym(qualify(name), "macro", t.line, &toks, end));
                 }
             }
-            Kind::Ident(kw) if kw == "impl" && at_item_start(&toks, i) => {
-                if let Some(body) = stops.brace_or_semi[i].filter(|&b| toks[b].is_p('{'))
+            Kind::Ident(kw) if kw == "impl" && i >= impl_header_end && at_item_start(&toks, i) => {
+                let body = stops.brace_or_semi[i].filter(|&b| toks[b].is_p('{'));
+                // Nothing up to the body can start another impl, so each
+                // header is read once even when it yields no name.
+                if let Some(b) = body {
+                    impl_header_end = b;
+                }
+                if let Some(body) = body
                     && let Some(name) = impl_name(&toks[i + 1..body])
                 {
                     let end = close[body];
