@@ -43,6 +43,7 @@ fn passport(t: &TestRepo, base: &str, head: &str, open: &[OpenChange]) -> Change
         diff: &diff,
         open_changes: open,
         stats: rivet_core::passport::PassportStats {
+            totals: Default::default(),
             files_indexed: stats.files as u32,
             cache_hits: stats.cache_hits as u32,
             cache_misses: stats.cache_misses as u32,
@@ -175,4 +176,34 @@ fn deletions_build_files_and_untested_code() {
     assert!(no_test.summary.contains("web/src/a.ts"), "{}", no_test.summary);
     let removed = p.changed_symbols.iter().find(|s| s.name == "helper").unwrap();
     assert_eq!(removed.change, SymbolChange::Removed);
+}
+
+#[test]
+fn same_named_symbols_are_reported_once() {
+    let t = TestRepo::new("passport-same-name");
+    let class = |v: &str| {
+        format!(
+            "class C:\n    @property\n    def x(self):\n        return self._x\n\n    @x.setter\n    def x(self, v):\n        self._x = {v}\n"
+        )
+    };
+    let base = t.commit(&[("pyproject.toml", "[project]\nname = \"pkg\"\n"), ("pkg/c.py", &class("v"))], "base");
+    let head = t.commit(&[("pkg/c.py", &class("v * 2")), ("pkg/d.py", &class("v"))], "edit and add");
+    let p = passport(&t, &base, &head, &[]);
+    let mut syms: Vec<(&str, &str, SymbolChange)> =
+        p.changed_symbols.iter().map(|s| (s.path.as_str(), s.name.as_str(), s.change)).collect();
+    syms.sort_by_key(|s| (s.0, s.1));
+    assert_eq!(
+        syms,
+        [
+            ("pkg/c.py", "C", SymbolChange::Modified),
+            ("pkg/c.py", "C.x", SymbolChange::Modified),
+            ("pkg/d.py", "C", SymbolChange::Added),
+            ("pkg/d.py", "C.x", SymbolChange::Added),
+        ]
+    );
+    // The setter's lines are the evidence, not the getter's.
+    let modified = p.changed_symbols.iter().find(|s| s.name == "C.x" && s.change == SymbolChange::Modified).unwrap();
+    assert!(modified.evidence[0].detail.contains("lines 6-8"), "{:?}", modified.evidence);
+    assert_eq!(p.stats.totals.files_changed, 2);
+    assert_eq!(p.stats.totals.symbols_changed, 4);
 }
