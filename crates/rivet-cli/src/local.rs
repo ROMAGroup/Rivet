@@ -110,6 +110,7 @@ pub fn passport(repo_dir: &Path, base: &str, head: &str, db: Option<&Path>) -> R
                 cache_hits: u32::try_from(stats.cache_hits).unwrap_or(u32::MAX),
                 cache_misses: u32::try_from(stats.cache_misses).unwrap_or(u32::MAX),
                 duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                totals: Default::default(), // counted by compute
             },
         };
         Ok(compute(&input, &PassportOptions::default()))
