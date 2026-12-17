@@ -1,0 +1,50 @@
+diff --git a/crates/rivet-index/src/extract/mod.rs b/crates/rivet-index/src/extract/mod.rs
+index 60d1c60..1238956 100644
+--- a/crates/rivet-index/src/extract/mod.rs
++++ b/crates/rivet-index/src/extract/mod.rs
+@@ -85,17 +85,29 @@ pub(crate) fn match_brackets(toks: &[lex::Tok]) -> Vec<usize> {
+     let last = toks.len().saturating_sub(1);
+     let mut out = vec![usize::MAX; toks.len()];
+     let mut stack: Vec<(usize, char)> = Vec::new();
++    let kind = |c: char| match c {
++        '{' => 0,
++        '(' => 1,
++        _ => 2,
++    };
++    let mut open_count = [0usize; 3];
+     for (i, t) in toks.iter().enumerate() {
+         match t.kind {
+-            lex::Kind::Punct(c @ ('{' | '(' | '[')) => stack.push((i, c)),
++            lex::Kind::Punct(c @ ('{' | '(' | '[')) => {
++                open_count[kind(c)] += 1;
++                stack.push((i, c));
++            }
+             lex::Kind::Punct(c @ ('}' | ')' | ']')) => {
+                 let open = match c {
+                     '}' => '{',
+                     ')' => '(',
+                     _ => '[',
+                 };
+-                if let Some(pos) = stack.iter().rposition(|(_, o)| *o == open) {
+-                    for (j, _) in stack.drain(pos..) {
++                if open_count[kind(open)] > 0
++                    && let Some(pos) = stack.iter().rposition(|(_, o)| *o == open)
++                {
++                    for (j, o) in stack.drain(pos..) {
++                        open_count[kind(o)] -= 1;
+                         out[j] = i;
+                     }
+                 }
+diff --git a/crates/rivet-index/src/extract/rust.rs b/crates/rivet-index/src/extract/rust.rs
+index 3fda1c5..ee9d27f 100644
+--- a/crates/rivet-index/src/extract/rust.rs
++++ b/crates/rivet-index/src/extract/rust.rs
+@@ -150,7 +150,7 @@ pub(super) fn extract(src: &str) -> Extraction {
+                 }
+             }
+             Kind::Ident(kw) if kw == "impl" && at_item_start(&toks, i) => {
+-                if let Some(body) = stops.brace_or_semi[i].filter(|&b| toks[b].is_p('{'))
++                if let Some(body) = stops.brace_or_semi[i].filter(|&b| toks[b].is_p('{') && b - i <= 256)
+                     && let Some(name) = impl_name(&toks[i + 1..body])
+                 {
+                     let end = close[body];
