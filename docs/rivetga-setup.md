@@ -81,6 +81,9 @@ To try the analysis without the App: `rivet passport --repo-dir <clone>
 --base main --markdown`.
 
 ## Hosting
+The studio lead chose Fly.io on 2026-12-14; follow [fly.md](fly.md). The
+comparison below is kept for reference.
+
 Rivet needs one always-on process pair, a small disk for SQLite and Git
 mirrors, and a public HTTPS URL. Prices were read from each provider's
 pricing page on 2026-12-13 and may change. The studio lead decides; nothing

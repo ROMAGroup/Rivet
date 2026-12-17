@@ -19,8 +19,13 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+  start-script:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo bash deploy/fly/start_test.sh deploy/fly/start.sh
   budget:
-    needs: [repo-standard, check]
+    needs: [repo-standard, check, start-script]
     if: ${{ !cancelled() }}
     permissions:
       actions: read
