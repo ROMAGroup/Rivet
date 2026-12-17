@@ -62,7 +62,9 @@ Commands are for PowerShell on Windows.
    `fly launch --copy-config --no-deploy --ha=false --name roma-rivet`
 5. Make a webhook secret and keep this PowerShell window open until
    step 8:
-   `$secret = -join (1..40 | % { [char]((48..57 + 97..122) | Get-Random) })`
+   ```powershell
+   $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); $secret = -join ($b | % { $_.ToString('x2') })
+   ```
 6. In RivetGA's settings, generate a private key (GitHub downloads a
    `.pem` once) and copy the Client ID. Then:
    ```powershell

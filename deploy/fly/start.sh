@@ -11,8 +11,8 @@ db="$data/rivet.db"
 as_rivet=(setpriv --reuid=rivet --regid=rivet --init-groups)
 
 mkdir -p "$data/repos"
-chown rivet:rivet "$data" "$data/repos"
-[ -e "$db" ] && chown rivet:rivet "$db"*
+chown -h rivet:rivet "$data" "$data/repos"
+[ -e "$db" ] && chown -h rivet:rivet "$db"*
 
 # The App's private key arrives as a Fly secret holding the .pem file,
 # base64-encoded. Write it to a file only the rivet user can read; Rivet
