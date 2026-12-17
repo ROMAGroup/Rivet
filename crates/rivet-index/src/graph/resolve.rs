@@ -19,6 +19,8 @@ struct RustCtx {
     path: Vec<String>,
     /// The crate root `crate::` refers to, when known.
     root: Option<usize>,
+    /// Directory where this file's `mod x;` children live.
+    children: String,
 }
 
 pub(super) struct Resolver<'g> {
@@ -116,7 +118,10 @@ impl<'g> Resolver<'g> {
     fn rust(&self, file: usize, imp: &Import) -> Resolution {
         let path = &self.g.files[file].path;
         if imp.kind == crate::extract::ImportKind::ModDecl {
-            let dir = rust_child_dir(path);
+            let dir = match self.rust.get(&file) {
+                Some(ctx) => ctx.children.clone(),
+                None => rust_child_dir(path),
+            };
             let rel = imp.spec.replace("::", "/");
             let found: Vec<usize> = [format!("{rel}.rs"), format!("{rel}/mod.rs")]
                 .iter()
@@ -244,6 +249,13 @@ impl<'g> Resolver<'g> {
     }
 
     fn js(&self, file: usize, imp: &Import) -> Resolution {
+        // `#x` is a package.json `imports` entry and `@/x`, `~/x` are
+        // bundler or tsconfig aliases. None is an npm package, and Rivet
+        // doesn't read the config that maps them, so they are unresolved.
+        let s = imp.spec.as_str();
+        if s.starts_with('#') || s.starts_with("@/") || s == "@" || s.starts_with("~/") || s == "~" {
+            return Resolution::Unresolved;
+        }
         // Bundler queries (`./a.css?inline`, `./w.js?worker`) name the same file.
         let spec = imp.spec.split(['?', '#']).next().unwrap_or_default();
         if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
@@ -292,7 +304,7 @@ impl<'g> Resolver<'g> {
         let stem = [".js", ".jsx", ".mjs", ".cjs"].iter().find_map(|e| base.strip_suffix(e)).unwrap_or(base);
         EXTS.iter()
             .find_map(|e| self.g.file(&format!("{stem}.{e}")))
-            .or_else(|| EXTS.iter().find_map(|e| self.g.file(&format!("{base}/index.{e}"))))
+            .or_else(|| EXTS.iter().find_map(|e| self.g.file(&prefixed(base, &format!("index.{e}")))))
     }
 }
 
@@ -346,23 +358,30 @@ fn module_path(sub: &str) -> Vec<String> {
 
 fn rust_ctx(g: &ChangeGraph, path: &str, crate_dir: Option<&str>) -> RustCtx {
     let me = g.file(path);
-    let lone = || RustCtx { base: parent(path).to_string(), path: vec![], root: me };
+    let dir = parent(path).to_string();
+    let file = path.rsplit('/').next().unwrap_or(path);
+    // A crate root's or a `mod.rs`'s children sit beside it; any other
+    // module file's children sit in a directory named after it.
+    let in_dir = || dir.clone();
+    let below = || prefixed(&dir, file.trim_end_matches(".rs"));
+    let module = |base: String, path: Vec<String>, root: Option<usize>| {
+        let children = if file == "mod.rs" || path.is_empty() { in_dir() } else { below() };
+        RustCtx { base, path, root, children }
+    };
+    // Outside a known crate the file's role is a guess.
+    let lone = || RustCtx { base: dir.clone(), path: vec![], root: me, children: rust_child_dir(path) };
     let Some(cd) = crate_dir else { return lone() };
     let rel = if cd.is_empty() { path } else { &path[cd.len() + 1..] };
     if rel == "build.rs" {
-        return lone();
+        return module(dir.clone(), vec![], me);
     }
     if let Some(sub) = rel.strip_prefix("src/bin/") {
         return match sub.split_once('/') {
-            None => lone(),
+            None => module(dir.clone(), vec![], me),
             Some((bin, inner)) => {
                 let base = prefixed(cd, &format!("src/bin/{bin}"));
                 let root = g.file(&format!("{base}/main.rs"));
-                if inner == "main.rs" {
-                    RustCtx { base, path: vec![], root }
-                } else {
-                    RustCtx { base, path: module_path(inner), root }
-                }
+                if inner == "main.rs" { module(base, vec![], root) } else { module(base, module_path(inner), root) }
             }
         };
     }
@@ -370,17 +389,26 @@ fn rust_ctx(g: &ChangeGraph, path: &str, crate_dir: Option<&str>) -> RustCtx {
         let base = prefixed(cd, "src");
         let root = g.file(&format!("{base}/lib.rs")).or_else(|| g.file(&format!("{base}/main.rs")));
         if sub == "lib.rs" || sub == "main.rs" {
-            return RustCtx { base, path: vec![], root: me };
+            return module(base, vec![], me);
         }
-        return RustCtx { base, path: module_path(sub), root };
+        return module(base, module_path(sub), root);
     }
     for d in ["tests", "examples", "benches"] {
         if let Some(sub) = rel.strip_prefix(&format!("{d}/")) {
             let base = prefixed(cd, d);
             return match sub.split_once('/') {
-                None => RustCtx { base, path: vec![], root: me },
-                Some((dir, "main.rs")) => RustCtx { base: format!("{base}/{dir}"), path: vec![], root: me },
-                Some(_) => RustCtx { base, path: module_path(sub), root: None },
+                // `tests/a.rs`: a crate of its own.
+                None => module(base, vec![], me),
+                // `tests/e2e/main.rs` and the module files it declares.
+                Some((dir, "main.rs")) => module(format!("{base}/{dir}"), vec![], me),
+                Some((dir, inner)) if g.file(&format!("{base}/{dir}/main.rs")).is_some() => {
+                    let base = format!("{base}/{dir}");
+                    let root = g.file(&format!("{base}/main.rs"));
+                    module(base, module_path(inner), root)
+                }
+                // `tests/common/mod.rs`: shared by several test crates, so
+                // `crate::` there has no single meaning.
+                Some(_) => module(base, module_path(sub), None),
             };
         }
     }
