@@ -26,15 +26,23 @@ pub struct ServeConfig {
 }
 
 /// Connections served at once. Over this, a connection gets 503 at once.
+/// Silent connections hold a slot until [`REQUEST_DEADLINE`], so whatever
+/// sits in front of the server should limit connections per client.
 pub const MAX_CONNECTIONS: usize = 64;
 /// The request line and headers. GitHub's are well under 4 KiB.
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// How long a client has to send its whole request.
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
-/// Bodies held in memory at once, across all connections. Past this, a
-/// request gets 503 and GitHub redelivers it later.
+/// Bodies held in memory at once, across all connections, counted as the
+/// bytes arrive and kept until the request is answered. Past this, a
+/// request gets 503. GitHub does not retry that by itself: the delivery
+/// stays in the App's delivery log to redeliver, and `rivet reconcile`
+/// catches up on open pull requests.
 pub const BODY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Body bytes charged to the budget at a time, just before they are read,
+/// so a client that declares a body and sends nothing holds almost none.
+const CHARGE_STEP: usize = 64 * 1024;
 
 /// What one request produced.
 #[derive(Debug, PartialEq, Eq)]
@@ -99,7 +107,8 @@ pub fn handle(
                     answer(202, "accepted")
                 }
                 Err(e) => {
-                    // Not stored: GitHub must see a failure so it can redeliver.
+                    // Not stored: answer with a failure so the delivery shows as
+                    // failed in the App's delivery log, where it can be redelivered.
                     tracing::error!(error = %e, "could not store webhook");
                     answer(503, "not stored")
                 }
@@ -318,6 +327,18 @@ impl<W: Wire> Reader<'_, W> {
         }
     }
 
+    /// Exactly `n` bytes appended to `out`, charged to `held` in steps of
+    /// [`CHARGE_STEP`] just before each step is read.
+    fn charged(&mut self, n: usize, held: &mut Held<'_>, out: &mut Vec<u8>) -> Result<(), Fail> {
+        let end = out.len() + n;
+        while out.len() < end {
+            let step = (end - out.len()).min(CHARGE_STEP);
+            held.grow(step)?;
+            self.exact(step, out)?;
+        }
+        Ok(())
+    }
+
     /// Exactly `n` bytes appended to `out`.
     fn exact(&mut self, n: usize, out: &mut Vec<u8>) -> Result<(), Fail> {
         let mut left = n;
@@ -336,8 +357,13 @@ impl<W: Wire> Reader<'_, W> {
 
 /// Reads one request. `Ok(None)` when the client closed before sending
 /// anything. Only `POST /webhooks/github` has its body read; other requests
-/// are answered without it.
-fn read_request<W: Wire>(wire: &mut W, budget: &Budget, deadline: Instant) -> Result<Option<Request>, Fail> {
+/// are answered without it. The returned [`Held`] keeps the body's bytes
+/// charged to `budget` until it is dropped.
+fn read_request<'b, W: Wire>(
+    wire: &mut W,
+    budget: &'b Budget,
+    deadline: Instant,
+) -> Result<Option<(Request, Held<'b>)>, Fail> {
     let mut r = Reader { wire, deadline, buf: Vec::new(), pos: 0 };
     let head_end = loop {
         if let Some(i) = r.buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -376,8 +402,9 @@ fn read_request<W: Wire>(wire: &mut W, budget: &Budget, deadline: Instant) -> Re
     let path = target.split('?').next().unwrap_or("").to_string();
     r.pos = head_end + 4;
     let mut request = Request { method, path, headers, body: Vec::new() };
+    let mut held = Held { budget, bytes: 0 };
     if !(request.method == "POST" && request.path == "/webhooks/github") {
-        return Ok(Some(request));
+        return Ok(Some((request, held)));
     }
     let values = |name: &str| request.headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.clone()).collect();
     let lengths: Vec<String> = values("content-length");
@@ -418,13 +445,9 @@ fn read_request<W: Wire>(wire: &mut W, budget: &Budget, deadline: Instant) -> Re
         }
         _ => return Err(bad(417, "unsupported Expect")),
     }
-    let mut held = Held { budget, bytes: 0 };
     let mut body = Vec::new();
     match declared {
-        Some(n) => {
-            held.grow(n)?;
-            r.exact(n, &mut body)?;
-        }
+        Some(n) => r.charged(n, &mut held, &mut body)?,
         None => loop {
             let line = r.line(1024)?;
             let line = std::str::from_utf8(&line).map_err(|_| bad(400, "bad chunk size"))?;
@@ -450,15 +473,27 @@ fn read_request<W: Wire>(wire: &mut W, budget: &Budget, deadline: Instant) -> Re
             if body.len() + size > MAX_PAYLOAD_BYTES {
                 return Err(bad(413, "payload too large"));
             }
-            held.grow(size)?;
-            r.exact(size, &mut body)?;
+            r.charged(size, &mut held, &mut body)?;
             if !r.line(0)?.is_empty() {
                 return Err(bad(400, "chunk longer than its size"));
             }
         },
     }
     request.body = body;
-    Ok(Some(request))
+    Ok(Some((request, held)))
+}
+
+/// Hands a request to a database thread and waits for its answer. 503 when
+/// no database thread takes it or answers. The body stays charged (`held`)
+/// until then, so bodies waiting for a database thread count too.
+fn dispatch(jobs: &mpsc::Sender<Job>, request: Request, held: Held<'_>) -> Answer {
+    let (reply, answered) = mpsc::channel();
+    let a = match jobs.send(Job { request, reply }) {
+        Ok(()) => answered.recv().unwrap_or_else(|_| answer(503, "not stored")),
+        Err(_) => answer(503, "not stored"),
+    };
+    drop(held);
+    a
 }
 
 fn serve_connection(mut sock: TcpStream, jobs: &mpsc::Sender<Job>, budget: &Budget) {
@@ -466,13 +501,7 @@ fn serve_connection(mut sock: TcpStream, jobs: &mpsc::Sender<Job>, budget: &Budg
     let _ = sock.set_write_timeout(Some(WRITE_TIMEOUT));
     let result = match read_request(&mut sock, budget, Instant::now() + REQUEST_DEADLINE) {
         Ok(None) | Err(Fail::Gone) => return,
-        Ok(Some(request)) => {
-            let (reply, answered) = mpsc::channel();
-            match jobs.send(Job { request, reply }) {
-                Ok(()) => answered.recv().unwrap_or_else(|_| answer(503, "not stored")),
-                Err(_) => answer(503, "not stored"),
-            }
-        }
+        Ok(Some((request, held))) => dispatch(jobs, request, held),
         Err(Fail::Answer(a)) => a,
     };
     let _ = sock.send(&encode(&result));
@@ -532,22 +561,30 @@ mod tests {
 
     /// A client that sends `input` a few bytes at a time, then either
     /// closes or stalls until the deadline.
-    struct Script {
+    struct Script<'a> {
         input: Vec<u8>,
         pos: usize,
         piece: usize,
         stall_at_end: bool,
         sent: Vec<u8>,
+        /// Runs when the client stalls, before the read times out.
+        on_stall: Option<Box<dyn FnMut() + 'a>>,
     }
 
-    fn client(input: &[u8]) -> Script {
-        Script { input: input.to_vec(), pos: 0, piece: 3, stall_at_end: false, sent: Vec::new() }
+    fn client(input: &[u8]) -> Script<'static> {
+        Script { input: input.to_vec(), pos: 0, piece: 3, stall_at_end: false, sent: Vec::new(), on_stall: None }
     }
 
-    impl Wire for Script {
+    impl Wire for Script<'_> {
         fn read_by(&mut self, buf: &mut [u8], _: Instant) -> std::io::Result<usize> {
             if self.pos == self.input.len() {
-                return if self.stall_at_end { Err(std::io::ErrorKind::TimedOut.into()) } else { Ok(0) };
+                if !self.stall_at_end {
+                    return Ok(0);
+                }
+                if let Some(f) = self.on_stall.as_mut() {
+                    f();
+                }
+                return Err(std::io::ErrorKind::TimedOut.into());
             }
             let n = self.piece.min(buf.len()).min(self.input.len() - self.pos);
             buf[..n].copy_from_slice(&self.input[self.pos..self.pos + n]);
@@ -561,8 +598,8 @@ mod tests {
         }
     }
 
-    fn read(c: &mut Script, budget: &Budget) -> Result<Option<Request>, Fail> {
-        read_request(c, budget, Instant::now() + Duration::from_secs(5))
+    fn read(c: &mut Script<'_>, budget: &Budget) -> Result<Option<Request>, Fail> {
+        read_request(c, budget, Instant::now() + Duration::from_secs(5)).map(|r| r.map(|(req, _)| req))
     }
 
     fn status(r: Result<Option<Request>, Fail>) -> u16 {
@@ -685,9 +722,78 @@ mod tests {
         assert_eq!(status(read(&mut client(&post("Transfer-Encoding: chunked\r\n", chunked)), &budget)), 503);
         assert!(budget.take(10), "a refused request gives back what it took");
         budget.give(10);
-        let held = read(&mut client(&post("Content-Length: 10\r\n", "0123456789")), &budget).unwrap().unwrap();
-        assert_eq!(held.body.len(), 10);
-        assert!(budget.take(10), "a read request gives its bytes back once the caller is done");
+        let mut c = client(&post("Content-Length: 10\r\n", "0123456789"));
+        let (req, held) = read_request(&mut c, &budget, Instant::now() + Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(req.body.len(), 10);
+        assert!(!budget.take(1), "the body stays charged while its request is handled");
+        drop(held);
+        assert!(budget.take(10), "and is given back once it is answered");
+    }
+
+    #[test]
+    fn bodies_are_charged_as_they_arrive() {
+        let budget = Budget::new(BODY_BUDGET_BYTES);
+        for extra in [format!("Content-Length: {MAX_PAYLOAD_BYTES}\r\n"), "Transfer-Encoding: chunked\r\n".to_string()]
+        {
+            let body = if extra.contains("chunked") { format!("{:x}\r\nabc", MAX_PAYLOAD_BYTES) } else { "abc".into() };
+            // A client that stalls after 3 body bytes holds at most one step.
+            let left = std::cell::Cell::new(0);
+            let mut c = client(&post(&extra, &body));
+            c.stall_at_end = true;
+            let (l, b) = (&left, &budget);
+            c.on_stall = Some(Box::new(move || l.set(b.0.load(Ordering::Acquire))));
+            assert_eq!(status(read(&mut c, &budget)), 408, "{extra:?}");
+            drop(c);
+            assert!(
+                BODY_BUDGET_BYTES - left.get() <= CHARGE_STEP,
+                "{extra:?}: {} bytes held",
+                BODY_BUDGET_BYTES - left.get()
+            );
+        }
+        assert!(budget.take(BODY_BUDGET_BYTES), "all given back");
+    }
+
+    #[test]
+    fn chunked_bodies_are_limited_in_total() {
+        let chunk = "x".repeat(MAX_PAYLOAD_BYTES);
+        let body = format!("{:x}\r\n{chunk}\r\n1\r\nx\r\n0\r\n\r\n", MAX_PAYLOAD_BYTES);
+        let mut c = client(&post("Transfer-Encoding: chunked\r\n", &body));
+        c.piece = 1 << 20;
+        assert_eq!(status(read(&mut c, &big())), 413);
+        let exact = format!("{:x}\r\n{chunk}\r\n0\r\n\r\n", MAX_PAYLOAD_BYTES);
+        let mut c = client(&post("Transfer-Encoding: chunked\r\n", &exact));
+        c.piece = 1 << 20;
+        assert_eq!(read(&mut c, &big()).unwrap().unwrap().body.len(), MAX_PAYLOAD_BYTES);
+    }
+
+    #[test]
+    fn a_request_no_database_thread_answers_gets_503() {
+        let budget = Budget::new(10);
+        let req = || Request { method: "GET".into(), path: "/healthz".into(), headers: vec![], body: vec![] };
+        let held = |n| {
+            let mut h = Held { budget: &budget, bytes: 0 };
+            h.grow(n).unwrap();
+            h
+        };
+        let (jobs, queue) = mpsc::channel::<Job>();
+        drop(queue);
+        assert_eq!(dispatch(&jobs, req(), held(4)).status, 503, "no database thread left");
+        let (jobs, queue) = mpsc::channel::<Job>();
+        std::thread::scope(|s| {
+            s.spawn(move || drop(queue.recv().unwrap()));
+            assert_eq!(dispatch(&jobs, req(), held(4)).status, 503, "taken, then dropped without an answer");
+        });
+        let (jobs, queue) = mpsc::channel::<Job>();
+        std::thread::scope(|s| {
+            let budget = &budget;
+            s.spawn(move || {
+                let job = queue.recv().unwrap();
+                let charged = !budget.take(7);
+                job.reply.send(answer(200, if charged { "charged" } else { "free" })).unwrap();
+            });
+            assert_eq!(dispatch(&jobs, req(), held(4)), answer(200, "charged"), "charged while the database works");
+        });
+        assert!(budget.take(10), "everything given back after the answers");
     }
 
     #[test]
