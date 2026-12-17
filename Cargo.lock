@@ -1042,6 +1042,7 @@ dependencies = [
  "rivet-index",
  "rivet-passport",
  "rivet-store",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
