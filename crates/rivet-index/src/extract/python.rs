@@ -14,7 +14,7 @@ pub(super) fn extract(src: &str) -> Extraction {
         let end = starts.get(n + 1).copied().unwrap_or(toks.len());
         let line_toks = &toks[s..end];
         let t = &toks[s];
-        let prev_line = if s > 0 { toks[s - 1].line } else { t.line };
+        let prev_line = if s > 0 { toks[s - 1].last_line() } else { t.line };
         while stack.last().is_some_and(|(indent, _, _)| t.col <= *indent) {
             if let Some((_, _, idx)) = stack.pop() {
                 out.symbols[idx].end = prev_line.max(out.symbols[idx].start);
@@ -82,7 +82,7 @@ pub(super) fn extract(src: &str) -> Extraction {
             }
         }
     }
-    let last = toks.last().map(|t| t.line).unwrap_or(1);
+    let last = toks.last().map(Tok::last_line).unwrap_or(1);
     for (_, _, idx) in stack {
         out.symbols[idx].end = last.max(out.symbols[idx].start);
     }

@@ -57,6 +57,12 @@ impl Tok {
         }
     }
 
+    /// The line the token ends on: later than [`Tok::line`] only for a
+    /// string that spans lines.
+    pub fn last_line(&self) -> u32 {
+        self.line + self.str().map_or(0, |s| s.matches('\n').count() as u32)
+    }
+
     /// The string contents, if it is a string.
     pub fn str(&self) -> Option<&str> {
         match &self.kind {
@@ -94,8 +100,17 @@ impl Cursor<'_> {
     /// Reads a quoted string body up to `quote` (already consumed),
     /// honouring backslash escapes unless `raw`.
     fn quoted(&mut self, quote: &str, raw: bool) -> String {
+        self.quoted_until(quote, raw, false)
+    }
+
+    /// As [`Cursor::quoted`]; with `line_ends`, an unescaped newline also
+    /// ends the string, as it does for JavaScript `'` and `"` strings.
+    fn quoted_until(&mut self, quote: &str, raw: bool, line_ends: bool) -> String {
         let mut out = String::new();
-        while self.peek(0).is_some() {
+        while let Some(ch) = self.peek(0) {
+            if line_ends && ch == '\n' {
+                return out;
+            }
             if self.starts_with(quote) {
                 for _ in 0..quote.chars().count() {
                     self.bump();
@@ -184,7 +199,7 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
                 && lower.chars().all(|c| "rbfu".contains(c))
                 && matches!(next, Some('"' | '\''))
             {
-                let s = python_string(&mut cur, lower.contains('r'));
+                let s = python_string(&mut cur);
                 push(&mut toks, Kind::Str(s));
                 continue;
             }
@@ -199,14 +214,16 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
             push(&mut toks, Kind::Num);
         } else if ch == '"' && syntax != Syntax::Python {
             cur.bump();
-            let s = cur.quoted("\"", false);
+            // A JS string can't run past its line; in JSX text a stray
+            // quote (`Don't`) would otherwise swallow the lines after it.
+            let s = cur.quoted_until("\"", false, syntax == Syntax::Js);
             push(&mut toks, Kind::Str(s));
         } else if (ch == '"' || ch == '\'') && syntax == Syntax::Python {
-            let s = python_string(&mut cur, false);
+            let s = python_string(&mut cur);
             push(&mut toks, Kind::Str(s));
         } else if ch == '\'' && syntax == Syntax::Js {
             cur.bump();
-            let s = cur.quoted("'", false);
+            let s = cur.quoted_until("'", false, true);
             push(&mut toks, Kind::Str(s));
         } else if ch == '`' && syntax == Syntax::Js {
             cur.bump();
@@ -249,17 +266,20 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
     toks
 }
 
-fn python_string(cur: &mut Cursor<'_>, raw: bool) -> String {
+/// A Python string. A backslash still escapes the quote inside a raw
+/// string (`r"\""` is one string; only the escape's meaning changes), so
+/// raw and plain strings end in the same place.
+fn python_string(cur: &mut Cursor<'_>) -> String {
     let q = cur.peek(0).unwrap_or('"');
     let triple: String = std::iter::repeat_n(q, 3).collect();
     if cur.starts_with(&triple) {
         for _ in 0..3 {
             cur.bump();
         }
-        cur.quoted(&triple, raw)
+        cur.quoted(&triple, false)
     } else {
         cur.bump();
-        cur.quoted(&q.to_string(), raw)
+        cur.quoted(&q.to_string(), false)
     }
 }
 
@@ -333,5 +353,22 @@ mod tests {
                 let _ = lex(&s, syn);
             }
         }
+    }
+    #[test]
+    fn js_quotes_end_at_the_line_but_continuations_and_templates_go_on() {
+        let toks = lex("a = 'x\\\ny'; b = \"open\nc = `t\nu`; d", Syntax::Js);
+        let strs: Vec<(&str, u32)> = toks.iter().filter_map(|t| t.str().map(|s| (s, t.line))).collect();
+        assert_eq!(strs, [("x\\\ny", 1), ("open", 2), ("t\nu", 3)]);
+        assert_eq!(idents("b = \"open\nc", Syntax::Js), ["b", "c"]);
+        assert_eq!(toks.last().map(|t| t.line), Some(4));
+        // Rust strings may span lines.
+        assert_eq!(idents("let s = \"a\nb\"; x", Syntax::Rust), ["let", "s", "x"]);
+    }
+
+    #[test]
+    fn last_line_counts_newlines_in_strings() {
+        let toks = lex("x = '''a\nb\nc'''", Syntax::Python);
+        assert_eq!((toks[2].line, toks[2].last_line()), (1, 3));
+        assert_eq!(toks[0].last_line(), 1);
     }
 }

@@ -6,21 +6,32 @@ use super::{Extraction, Import, ImportKind, Symbol, match_brackets};
 use std::collections::BTreeSet;
 
 const MAX_PATH_REFS: usize = 500;
+/// Deepest `use` tree followed; deeper groups are reported, not read, so
+/// hostile input can't exhaust the stack.
+const MAX_USE_NESTING: usize = 64;
+/// Deepest nesting of `mod`, `fn`, `trait` and `impl` bodies followed.
+/// Qualified names grow with depth, so without a limit a file of nested
+/// `mod a {` takes quadratic time and memory.
+const MAX_SCOPE_NESTING: usize = 64;
 
 pub(super) fn extract(src: &str) -> Extraction {
     let toks = lex(src, Syntax::Rust);
     let close = match_brackets(&toks);
+    let stops = Stops::new(&toks, &close);
     let mut out = Extraction::default();
     // (last token, name, is an inline `mod`)
     let mut scopes: Vec<(usize, String, bool)> = Vec::new();
     let mut path_refs = BTreeSet::new();
     let mut skip_until = 0usize;
+    let mut too_deep: Option<u32> = None;
     let mut i = 0;
     while i < toks.len() {
         while scopes.last().is_some_and(|(end, _, _)| i > *end) {
             scopes.pop();
         }
         let t = &toks[i];
+        // An item that would open one scope too many is skipped whole.
+        let opens_too_deep = scopes.len() >= MAX_SCOPE_NESTING;
         let qualify = |name: &str| -> String {
             let mut parts: Vec<&str> = scopes.iter().map(|(_, n, _)| n.as_str()).collect();
             parts.push(name);
@@ -39,9 +50,14 @@ pub(super) fn extract(src: &str) -> Extraction {
                 continue;
             }
             Kind::Ident(kw) if kw == "use" && i >= skip_until => {
-                let end = find(&toks, i, |x| x.is_p(';')).unwrap_or(toks.len() - 1);
+                let end = stops.semi[i].unwrap_or(toks.len());
                 let mut paths = Vec::new();
-                use_tree(&toks[i + 1..end], &mut String::new(), &mut paths);
+                if !use_tree(&toks[i + 1..end], &mut String::new(), &mut paths, 0) {
+                    out.notes.push(format!(
+                        "use on line {} nests deeper than {MAX_USE_NESTING} levels; the deeper paths were not read",
+                        t.line
+                    ));
+                }
                 let depth = scopes.iter().filter(|s| s.2).count();
                 for spec in paths.into_iter().filter_map(|p| outside_inline(&p, depth)) {
                     out.imports.push(Import { spec, names: vec![], line: t.line, kind: ImportKind::Static });
@@ -77,6 +93,11 @@ pub(super) fn extract(src: &str) -> Extraction {
                         }),
                         Some(Kind::Punct('{')) => {
                             let end = close[i + 2];
+                            if opens_too_deep {
+                                too_deep.get_or_insert(t.line);
+                                i = end + 1;
+                                continue;
+                            }
                             out.symbols.push(sym(qualify(name), "mod", t.line, &toks, end));
                             scopes.push((end, name.to_string(), true));
                         }
@@ -87,12 +108,18 @@ pub(super) fn extract(src: &str) -> Extraction {
             Kind::Ident(kw) if matches!(kw.as_str(), "fn" | "struct" | "enum" | "trait" | "union") => {
                 if let Some(name) = toks.get(i + 1).and_then(Tok::ident) {
                     // `union` is also a plain identifier; require a body or generics after it.
-                    let body = find_body(&toks, &close, i + 2);
+                    let body = stops.body(&toks, &close, i + 2);
                     if (kw != "union" || toks.get(i + 2).is_some_and(|x| x.is_p('{') || x.is_p('<')))
                         && let Some(end) = body
                     {
+                        let opens = toks[end].is_p('}') && matches!(kw.as_str(), "fn" | "trait");
+                        if opens && opens_too_deep {
+                            too_deep.get_or_insert(t.line);
+                            i = end + 1;
+                            continue;
+                        }
                         out.symbols.push(sym(qualify(name), kw, t.line, &toks, end));
-                        if toks[end].is_p('}') && matches!(kw.as_str(), "fn" | "trait") {
+                        if opens {
                             scopes.push((end, name.to_string(), false));
                         }
                     }
@@ -110,23 +137,28 @@ pub(super) fn extract(src: &str) -> Extraction {
                         next.is_p(':')
                     };
                     if fits && name != "_" && name != "fn" {
-                        let end = find_statement_end(&toks, &close, j + 1);
+                        let end = stops.statement_end(&toks, j + 1);
                         out.symbols.push(sym(qualify(name), kw, t.line, &toks, end));
                     }
                 }
             }
             Kind::Ident(kw) if kw == "macro_rules" && toks.get(i + 1).is_some_and(|x| x.is_p('!')) => {
                 if let Some(name) = toks.get(i + 2).and_then(Tok::ident)
-                    && let Some(end) = find_body(&toks, &close, i + 3)
+                    && let Some(end) = stops.body(&toks, &close, i + 3)
                 {
                     out.symbols.push(sym(qualify(name), "macro", t.line, &toks, end));
                 }
             }
-            Kind::Ident(kw) if kw == "impl" => {
-                if let Some(body) = find(&toks, i, |x| x.is_p('{') || x.is_p(';')).filter(|&b| toks[b].is_p('{'))
+            Kind::Ident(kw) if kw == "impl" && at_item_start(&toks, i) => {
+                if let Some(body) = stops.brace_or_semi[i].filter(|&b| toks[b].is_p('{'))
                     && let Some(name) = impl_name(&toks[i + 1..body])
                 {
                     let end = close[body];
+                    if opens_too_deep {
+                        too_deep.get_or_insert(t.line);
+                        i = end + 1;
+                        continue;
+                    }
                     out.symbols.push(sym(qualify(&name), "impl", t.line, &toks, end));
                     scopes.push((end, name, false));
                 }
@@ -159,6 +191,10 @@ pub(super) fn extract(src: &str) -> Extraction {
             _ => {}
         }
         i += 1;
+    }
+    if let Some(line) = too_deep {
+        out.notes
+            .push(format!("items nested deeper than {MAX_SCOPE_NESTING} levels (first on line {line}) were not read"));
     }
     if path_refs.len() >= MAX_PATH_REFS {
         out.notes.push(format!("more than {MAX_PATH_REFS} distinct path references; the rest were not recorded"));
@@ -193,40 +229,77 @@ fn sym(name: String, kind: &str, start: u32, toks: &[Tok], end: usize) -> Symbol
     Symbol { name, kind: kind.to_string(), start, end: end_line }
 }
 
-/// First token from `start` matching `pred`, skipping nothing.
-fn find(toks: &[Tok], start: usize, pred: impl Fn(&Tok) -> bool) -> Option<usize> {
-    (start..toks.len()).find(|&j| pred(&toks[j]))
+/// An `impl` block can only stand where an item starts: first in the
+/// file, after `{`, `}`, `;` or an attribute's `]`, or after `unsafe` or
+/// `default`. Anywhere else `impl` is `impl Trait` in a type.
+fn at_item_start(toks: &[Tok], i: usize) -> bool {
+    let Some(prev) = i.checked_sub(1).map(|p| &toks[p]) else { return true };
+    match &prev.kind {
+        Kind::Punct(c) => matches!(c, '{' | '}' | ';' | ']'),
+        Kind::Ident(w) => matches!(w.as_str(), "unsafe" | "default"),
+        _ => false,
+    }
 }
 
-/// The closing `}` of an item body, or its `;`, skipping `(...)` and `[...]`.
-fn find_body(toks: &[Tok], close: &[usize], start: usize) -> Option<usize> {
-    let mut j = start;
-    while j < toks.len() {
-        match toks[j].kind {
-            Kind::Punct('{') => return Some(close[j]),
-            Kind::Punct(';') => return Some(j),
-            Kind::Punct('(' | '[') => j = close[j],
-            Kind::Punct('}') => return None,
-            _ => {}
-        }
-        j += 1;
-    }
-    None
+/// Where each scan the extractor needs stops, for every start token,
+/// worked out once from the end so the whole file costs linear time
+/// however few terminators it has.
+struct Stops {
+    /// Next `;` at or after the token.
+    semi: Vec<Option<usize>>,
+    /// Next `{` or `;` at or after the token.
+    brace_or_semi: Vec<Option<usize>>,
+    /// Next `{`, `;` or `}`, skipping `(...)` and `[...]`.
+    item_end: Vec<Option<usize>>,
+    /// Next `;` or `}`, skipping every bracket pair.
+    statement: Vec<Option<usize>>,
 }
 
-/// The `;` ending a `const`/`static`/`type`, skipping every bracket.
-fn find_statement_end(toks: &[Tok], close: &[usize], start: usize) -> usize {
-    let mut j = start;
-    while j < toks.len() {
-        match toks[j].kind {
-            Kind::Punct(';') => return j,
-            Kind::Punct('{' | '(' | '[') => j = close[j],
-            Kind::Punct('}') => return j.saturating_sub(1),
-            _ => {}
+impl Stops {
+    fn new(toks: &[Tok], close: &[usize]) -> Self {
+        let n = toks.len();
+        let (mut semi, mut brace_or_semi) = (vec![None; n + 1], vec![None; n + 1]);
+        let (mut item_end, mut statement) = (vec![None; n + 1], vec![None; n + 1]);
+        // A bracket's closer is always after it, so `close[j] + 1 > j` is
+        // already filled in when `j` is reached.
+        for j in (0..n).rev() {
+            let after_close = (close[j] != usize::MAX).then(|| close[j] + 1);
+            semi[j] = if toks[j].is_p(';') { Some(j) } else { semi[j + 1] };
+            brace_or_semi[j] = if toks[j].is_p('{') || toks[j].is_p(';') { Some(j) } else { brace_or_semi[j + 1] };
+            item_end[j] = match toks[j].kind {
+                Kind::Punct('{' | ';' | '}') => Some(j),
+                Kind::Punct('(' | '[') => after_close.and_then(|a| item_end[a]),
+                _ => item_end[j + 1],
+            };
+            statement[j] = match toks[j].kind {
+                Kind::Punct(';' | '}') => Some(j),
+                Kind::Punct('{' | '(' | '[') => after_close.and_then(|a| statement[a]),
+                _ => statement[j + 1],
+            };
         }
-        j += 1;
+        Stops { semi, brace_or_semi, item_end, statement }
     }
-    toks.len().saturating_sub(1)
+
+    /// The closing `}` of an item body, or its `;`, skipping `(...)` and
+    /// `[...]`; none when the enclosing block ends first.
+    fn body(&self, toks: &[Tok], close: &[usize], start: usize) -> Option<usize> {
+        let j = self.item_end.get(start).copied().flatten()?;
+        match toks[j].kind {
+            Kind::Punct('{') => Some(close[j]),
+            Kind::Punct(';') => Some(j),
+            _ => None,
+        }
+    }
+
+    /// The `;` ending a `const`/`static`/`type`, skipping every bracket;
+    /// the token before an enclosing `}`, or the last token.
+    fn statement_end(&self, toks: &[Tok], start: usize) -> usize {
+        match self.statement.get(start).copied().flatten() {
+            Some(j) if toks[j].is_p(';') => j,
+            Some(j) => j.saturating_sub(1),
+            None => toks.len().saturating_sub(1),
+        }
+    }
 }
 
 /// `impl<T> Trait for Type<T> where ...` names `Type`.
@@ -268,7 +341,13 @@ fn impl_name(header: &[Tok]) -> Option<String> {
 }
 
 /// Flattens a `use` tree: `a::{b, c::{d as e}, self}` -> `a::b`, `a::c::d`, `a`.
-fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>) {
+/// Returns false when a group nested deeper than [`MAX_USE_NESTING`] was
+/// left out.
+fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>, nest: usize) -> bool {
+    if nest > MAX_USE_NESTING {
+        return false;
+    }
+    let mut complete = true;
     let mut k = 0;
     let base_len = prefix.len();
     let push_seg = |p: &mut String, s: &str| {
@@ -293,7 +372,7 @@ fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>) {
                         Kind::Punct('}') if depth > 0 => depth -= 1,
                         Kind::Punct(',' | '}') if depth == 0 => {
                             let mut p = prefix.clone();
-                            use_tree(&toks[item_start..j], &mut p, out);
+                            complete &= use_tree(&toks[item_start..j], &mut p, out, nest + 1);
                             item_start = j + 1;
                             if toks[j].is_p('}') {
                                 break;
@@ -303,7 +382,7 @@ fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>) {
                     }
                 }
                 prefix.truncate(base_len);
-                return;
+                return complete;
             }
             Kind::Punct(',') => {
                 // Top-level comma only appears in malformed input.
@@ -317,6 +396,7 @@ fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>) {
         out.push(prefix.clone());
     }
     prefix.truncate(base_len);
+    complete
 }
 
 #[cfg(test)]
@@ -390,5 +470,85 @@ mod tests {
     fn keywords_in_strings_and_comments_are_ignored() {
         let x = extract("// fn fake() {}\nlet s = \"struct Fake {}\"; /* mod hidden; */");
         assert!(x.symbols.is_empty() && x.imports.is_empty());
+    }
+    #[test]
+    fn impl_blocks_only_where_items_start() {
+        let src = "unsafe impl Send for A {}\n#[cfg(test)]\nimpl B {}\nfn f(x: &impl T, y: Box<impl U>) {\n    let a = 1;\n    impl C {}\n}\n";
+        let names: Vec<String> = extract(src).symbols.into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["A", "B", "f", "f::C"]);
+    }
+
+    #[test]
+    fn deep_nesting_is_reported_not_followed() {
+        let n = 200;
+        let src = format!("{}fn x() {{}}{}\nfn after() {{}}\n", "mod a { ".repeat(n), "}".repeat(n));
+        let x = extract(&src);
+        assert_eq!(x.symbols.len(), MAX_SCOPE_NESTING + 1, "the deep ones dropped, `after` kept");
+        assert_eq!(x.symbols.last().map(|s| s.name.as_str()), Some("after"));
+        assert_eq!(x.notes.len(), 1, "{:?}", x.notes);
+        let src = format!("use {}x{};\n", "a::{".repeat(100), "}".repeat(100));
+        let x = extract(&src);
+        assert!(x.imports.is_empty() && x.notes.len() == 1, "{x:?}");
+        let src = format!("use {}x{};\n", "a::{".repeat(MAX_USE_NESTING), "}".repeat(MAX_USE_NESTING));
+        let x = extract(&src);
+        assert_eq!(x.imports.len(), 1);
+        assert!(x.notes.is_empty(), "{:?}", x.notes);
+    }
+
+    // The scans `Stops` replaced, kept as the reference it must match.
+    fn naive_body(toks: &[Tok], close: &[usize], start: usize) -> Option<usize> {
+        let mut j = start;
+        while j < toks.len() {
+            match toks[j].kind {
+                Kind::Punct('{') => return Some(close[j]),
+                Kind::Punct(';') => return Some(j),
+                Kind::Punct('(' | '[') => j = close[j],
+                Kind::Punct('}') => return None,
+                _ => {}
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn naive_statement_end(toks: &[Tok], close: &[usize], start: usize) -> usize {
+        let mut j = start;
+        while j < toks.len() {
+            match toks[j].kind {
+                Kind::Punct(';') => return j,
+                Kind::Punct('{' | '(' | '[') => j = close[j],
+                Kind::Punct('}') => return j.saturating_sub(1),
+                _ => {}
+            }
+            j += 1;
+        }
+        toks.len().saturating_sub(1)
+    }
+
+    #[test]
+    fn stops_match_the_scans_they_replace() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let pieces = ["a ", "{ ", "} ", "( ", ") ", "[ ", "] ", "; ", "impl ", "fn "];
+        for _ in 0..400 {
+            let src: String = (0..40)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    pieces[(x % pieces.len() as u64) as usize]
+                })
+                .collect();
+            let toks = lex(&src, Syntax::Rust);
+            let close = match_brackets(&toks);
+            let stops = Stops::new(&toks, &close);
+            for j in 0..toks.len() {
+                assert_eq!(stops.body(&toks, &close, j), naive_body(&toks, &close, j), "{src:?} at {j}");
+                assert_eq!(stops.statement_end(&toks, j), naive_statement_end(&toks, &close, j), "{src:?} at {j}");
+                let semi = (j..toks.len()).find(|&k| toks[k].is_p(';'));
+                assert_eq!(stops.semi[j], semi);
+                let brace = (j..toks.len()).find(|&k| toks[k].is_p('{') || toks[k].is_p(';'));
+                assert_eq!(stops.brace_or_semi[j], brace);
+            }
+        }
     }
 }
