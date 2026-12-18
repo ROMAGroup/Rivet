@@ -21,6 +21,9 @@ impl std::fmt::Debug for FetchAuth {
     }
 }
 
+/// Where fetched commits are recorded in a mirror, one ref per commit.
+const FETCHED_REFS: &str = "refs/rivet/fetched/";
+
 impl GitRepo {
     /// Opens the bare repository at `dir`, creating it when missing.
     pub fn open_or_init_bare(dir: &Path) -> Result<GitRepo> {
@@ -59,7 +62,11 @@ impl GitRepo {
             "--end-of-options",
             url,
         ]);
-        cmd.args(&missing);
+        // Fetch each commit into a ref of its own. The refs are what Git
+        // offers the server as commits it already has, so the next fetch
+        // transfers only new objects instead of the whole history again;
+        // they also keep the commits reachable.
+        cmd.args(missing.iter().map(|c| format!("{c}:{FETCHED_REFS}{c}")));
         if let Some(a) = auth {
             cmd.envs(auth_env(a));
         }

@@ -2,10 +2,10 @@
 # Tests deploy/fly/start.sh without Docker or Fly: runs it as root against a
 # temporary data directory, with a stub `rivet` that only sleeps.
 # Needs root, `setpriv`, `useradd` and a `rivet` user (created if missing).
-# Usage: sudo review/2026-12-17/pr15/start_test.sh [path/to/start.sh]
+# Usage: sudo deploy/fly/start_test.sh [path/to/start.sh]
 # Review of Rivet PR #15. Claude-Session: https://claude.ai/code/session_01DUMY7qY2SKCd6R8J46eW9S
 set -uo pipefail
-start="$(realpath "${1:-$(dirname "$0")/../../../deploy/fly/start.sh}")"
+start="$(realpath "${1:-$(dirname "$0")/start.sh}")"
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
 id rivet >/dev/null 2>&1 || useradd --system --home-dir /data --shell /usr/sbin/nologin rivet
 
@@ -23,6 +23,12 @@ openssl genrsa -out "$work/key.pem" 2048 2>/dev/null
 
 fails=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
+# A Windows clone with core.autocrlf would give these scripts CRLF endings,
+# and the container then fails to start; .gitattributes forces LF.
+# Fails if git itself fails (no .git, as in an export), not only on CRLF.
+check "shell scripts are checked out with LF endings on every OS" \
+    'attrs="$(cd "$(dirname "$start")" && git check-attr eol -- *.sh)" && [ -n "$attrs" ] && ! grep -qv ": eol: lf$" <<<"$attrs"'
+check "start script has no carriage returns" '! grep -q $'"'"'\r'"'"' "$start"'
 boot() {
     rm -f /run/rivet/github-app.pem
     PATH="$work/bin:$PATH" RIVET_DATA="$work/data" \

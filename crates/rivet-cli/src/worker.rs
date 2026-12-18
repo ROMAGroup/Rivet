@@ -180,11 +180,19 @@ pub fn analyse(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, state: &Cha
     if current.as_ref().is_some_and(|c| c.head_sha != state.head_sha) {
         return Ok(format!("#{} head superseded", state.number));
     }
-    if store.passport(&state.repo, state.number, &state.head_sha)?.is_some() {
+    let installation = store.installation_for(&state.repo)?;
+    let done = store.passport(&state.repo, state.number, &state.head_sha)?;
+    // A passport for this head is reused only while it was computed
+    // against the same base: retargeting a change request to another
+    // branch keeps its head but changes what it changes.
+    if done.as_ref().is_some_and(|p| p.base_sha == state.base_sha) {
         return Ok(format!("#{} already analysed at {}", state.number, &state.head_sha[..12]));
     }
-    let installation = store.installation_for(&state.repo)?;
-    let passport = build_passport(store, forge, cfg, state, installation)?;
+    let (repo, base) = prepare_mirror(forge, cfg, state, installation)?;
+    if done.is_some_and(|p| p.base_sha == base) {
+        return Ok(format!("#{} already analysed at {}", state.number, &state.head_sha[..12]));
+    }
+    let passport = build_passport(store, cfg, state, &repo, &base)?;
     let run = CheckRun {
         name: CHECK_NAME.into(),
         head_sha: state.head_sha.clone(),
@@ -216,13 +224,16 @@ fn title(p: &ChangePassport) -> String {
     )
 }
 
-fn build_passport(
-    store: &Store,
+/// Opens the mirror, fetches the change request's commits if missing, and
+/// returns it with the commit to compare against: the merge base, so
+/// commits that landed on the base branch after the change request
+/// branched off are not counted.
+fn prepare_mirror(
     forge: &dyn Forge,
     cfg: &WorkerConfig,
     state: &ChangeRequestState,
     installation: Option<u64>,
-) -> Result<ChangePassport> {
+) -> Result<(GitRepo, String)> {
     let dir =
         cfg.data_dir.join("mirrors").join(state.repo.provider.as_str()).join(&state.repo.owner).join(&state.repo.name);
     let repo = GitRepo::open_or_init_bare(&dir).context("opening mirror")?;
@@ -230,12 +241,21 @@ fn build_passport(
     let auth = if needs_fetch { forge.fetch_auth(installation, &state.repo)? } else { None };
     repo.fetch_commits(&forge.clone_url(&state.repo), &[&state.base_sha, &state.head_sha], auth.as_ref())
         .context("fetching commits")?;
-    // Compare against the merge base, so commits that landed on the base
-    // branch after the change request branched off are not counted.
     let base = repo.merge_base(&state.base_sha, &state.head_sha)?.unwrap_or_else(|| state.base_sha.clone());
+    Ok((repo, base))
+}
+
+fn build_passport(
+    store: &Store,
+    cfg: &WorkerConfig,
+    state: &ChangeRequestState,
+    repo: &GitRepo,
+    base: &str,
+) -> Result<ChangePassport> {
+    let base = base.to_string();
     let started = std::time::Instant::now();
-    let (base_graph, _) = index_commit(&repo, &base, store, &cfg.index)?;
-    let (head_graph, stats) = index_commit(&repo, &state.head_sha, store, &cfg.index)?;
+    let (base_graph, _) = index_commit(repo, &base, store, &cfg.index)?;
+    let (head_graph, stats) = index_commit(repo, &state.head_sha, store, &cfg.index)?;
     let diff = repo.diff(&base, &state.head_sha)?;
     let mut open_changes = Vec::new();
     for other in store.open_change_requests(&state.repo)? {
