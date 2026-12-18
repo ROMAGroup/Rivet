@@ -29,9 +29,19 @@ Milestone 1 is built: Rivet receives RivetGA webhooks, stores them durably, inde
 - Hosting on Fly.io: [docs/fly.md](docs/fly.md)
 - Measured speed: [docs/performance.md](docs/performance.md)
 
-Try it on any local clone:
+## Use it today, without hosting
+
+The Change Passport runs on any local clone in well under a second, so
+ROMA agents use it before every pull request (DevelopmentHandbook
+`standards/rivet.md`):
 
 ```sh
-cargo build --release
-target/release/rivet passport --repo-dir <clone> --base main --markdown
+cargo install --git https://github.com/ROMAGroup/Rivet --locked rivet-cli   # about a minute, once
+git fetch origin main
+rivet passport --repo-dir . --base origin/main --markdown
 ```
+
+It lists the changed symbols, the code that depends on them, the tests to
+run and what it couldn't determine. Rust, Python, JavaScript and
+TypeScript are understood; other files are listed as changed. `rivet
+<command> --help` prints every command.

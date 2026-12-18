@@ -99,6 +99,12 @@ fn main() -> Result<()> {
         print!("{USAGE}");
         return Ok(());
     };
+    // `rivet <command> --help` prints the usage instead of reading `--help`
+    // as an option that needs a value.
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
     init_logging();
     match cmd.as_str() {
         "version" | "--version" => println!("rivet {}", env!("CARGO_PKG_VERSION")),

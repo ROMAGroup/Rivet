@@ -14,11 +14,13 @@ This file is the single source of truth for agent instructions in this repo.
 
 ## Status
 Milestone 1 works: event intake, index, Change Graph, Change Passport as a
-check run, RivetGA client. Modules 3 to 7 are not built. Plan:
-[docs/design.md](docs/design.md). Not hosted yet. Fly.io is the chosen host
-([docs/fly.md](docs/fly.md)). The first deploy and the deploy token,
-environment and kill switch are the studio lead's; after that,
-`.github/workflows/deploy.yml` deploys each green commit on `main`.
+check run, RivetGA client. The passport also runs locally on any clone
+(README, "Use it today"); ROMA agents use it that way until Rivet is
+hosted. Modules 3 to 7 are not built. Plan: [docs/design.md](docs/design.md).
+Not hosted yet. Fly.io is the chosen host ([docs/fly.md](docs/fly.md)).
+The first deploy and the deploy token, environment and kill switch are the
+studio lead's; after that, `.github/workflows/deploy.yml` deploys each
+green commit on `main`.
 
 ## Build and test
 ```sh
