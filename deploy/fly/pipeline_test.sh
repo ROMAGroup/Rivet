@@ -40,6 +40,7 @@ grep -qx "$l" "$S/refuse" 2>/dev/null && exit 1   # fails before touching the Ma
 grep -qx "$l" "$S/ignored" 2>/dev/null && exit 0  # says it worked, changed nothing
 echo "$img" > "$S/image"
 echo 0 > "$S/probes"
+grep -qx "$l" "$S/doubles" 2>/dev/null && echo 2 > "$S/count"   # left a second Machine
 grep -qx "$l" "$S/broken" 2>/dev/null && exit 1     # switched, then failed its checks
 exit 0
 STUB
@@ -52,6 +53,7 @@ p=$(( $(cat "$S/probes") + 1 )); echo "$p" > "$S/probes"
 grep -qx "$l" "$S/unhealthy" 2>/dev/null && exit 22
 grep -qx "$l" "$S/crashes" 2>/dev/null && [ "$p" -gt 1 ] && exit 22
 grep -qx "$l" "$S/flaky" 2>/dev/null && [ "$p" -eq 2 ] && exit 22   # down once, after starting well
+grep -qx "$l" "$S/slow" 2>/dev/null && [ "$p" -eq 1 ] && exit 22    # not up at the first answer
 echo ok
 STUB
 chmod 755 "$work/bin/fly" "$work/bin/curl"
@@ -80,6 +82,12 @@ git add -A; git commit -qm c5; c5="$(git rev-parse HEAD)"
 # c6: the store no longer has a MIGRATIONS list this script can read.
 sed -i 's/const MIGRATIONS/const SCHEMA_STEPS/' $lib
 git add -A; git commit -qm c6; c6="$(git rev-parse HEAD)"
+# c7, on a side branch from c4: an existing migration edited in place, the
+# MIGRATIONS list unchanged.
+git checkout -q -b side "$c4"
+echo "create table a2;" > crates/rivet-store/src/migrations/0001_initial.sql
+git add -A; git commit -qm c7; c7="$(git rev-parse HEAD)"
+git checkout -q main
 
 fails=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
@@ -144,6 +152,8 @@ reset "$c4"; run "$c5" "$c5"
 check "inline schema change outside migrations/: refused without migrations=yes" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
 reset "$c5"; run "$c6" "$c6"
 check "MIGRATIONS list not found: treated as a schema change" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
+reset "$c4"; run "$c7" "$c7"
+check "migration file edited, MIGRATIONS list unchanged: refused without migrations=yes" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
 
 reset "$c1"; echo "$c2" > "$S/unhealthy"; run "$c2"
 check "unhealthy: rolled back to the running image" '[ $code = 1 ] && [ "$(running)" = "$c1" ] && [ "$(deploys)" = 2 ]'
@@ -167,6 +177,11 @@ check "rollback unhealthy too: fails loudly" '[ $code = 1 ] && grep -q "rollback
 
 reset "$c2"; echo "$c3" > "$S/unhealthy"; run "$c3" "$c3" ALLOW_MIGRATIONS=yes
 check "unhealthy after a schema change: not rolled back" '[ $code = 1 ] && [ "$(deploys)" = 1 ] && grep -q "not rolled back" "$work/out"'
+
+reset "$c1"; echo "$c2" > "$S/slow"; run "$c2"
+check "slow to start, then healthy: deployed" '[ $code = 0 ] && [ "$(running)" = "$c2" ] && [ "$(deploys)" = 1 ]'
+reset "$c1"; echo "$c2" > "$S/doubles"; run "$c2"
+check "two Machines after deploy: counted as unhealthy" '[ $code = 1 ] && [ "$(deploys)" = 2 ]'
 
 reset "$c1" 1 stopped; run "$c2"
 # The stub keeps the Machine stopped whatever is deployed, so the rollback fails too.
