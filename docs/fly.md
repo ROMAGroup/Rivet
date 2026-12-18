@@ -73,7 +73,9 @@ Commands are for PowerShell on Windows.
    ```
    Delete the `.pem` from Downloads afterwards, or move it somewhere only
    you can read.
-7. Deploy: `fly deploy --ha=false`. The first deploy also creates the
+7. Deploy, labelling the image with the commit so the automated
+   pipeline knows what runs: `fly deploy --ha=false --image-label (git rev-parse HEAD)`.
+   The first deploy also creates the
    3 GB volume from `fly.toml`; `fly volumes list` should show exactly one.
    Then open `https://<app name>.fly.dev/healthz`; it should say `ok`.
 8. In RivetGA's settings: Webhook active, URL
@@ -85,6 +87,70 @@ Commands are for PowerShell on Windows.
    repositories").
 10. Optional, for pull requests opened before step 9:
     `fly ssh console -C "rivet-cmd reconcile --db /data/rivet.db --data /data/repos --repo github:ROMAGroup/<repo>"`
+
+## Automated deploys
+After the first deploy, `.github/workflows/deploy.yml` deploys every
+commit that lands on `main` once CI passes on it. The logic is
+[`deploy/fly/pipeline.sh`](../deploy/fly/pipeline.sh), tested in CI by
+`pipeline_test.sh` with a pretend Fly. Agents never run it or `fly deploy`
+by hand.
+
+What a run does, in order:
+- Stops at once unless the kill switch is on (below), without reading the token.
+- Checks that CI passed on the commit after it landed on `main`.
+- Deploys only the newest commit on `main`, never one older than what runs.
+- Refuses unless exactly one Machine runs (the first deploy is by hand).
+- Refuses a schema change: any change to the store's `MIGRATIONS` list
+  or `crates/rivet-store/src/migrations/` (see below).
+- Runs `fly deploy --ha=false`, labelling the image with the commit id.
+- Waits up to a minute for `/healthz` to answer `ok`, then after 30
+  seconds needs `ok` three times in a row with no retries, and the Machine
+  started on the new image.
+- If any check fails: deploys the previous image with the previous
+  commit's `fly.toml`, checks it the same way, and marks the run failed.
+
+### Setup (studio lead)
+These create a credential and change repository settings, so the studio
+lead does them. Until all three exist, the workflow does nothing.
+1. Create a token that can deploy only this app, valid for a year:
+   `fly tokens create deploy --app roma-rivet --expiry 8760h --name github-actions`
+2. In Rivet's GitHub settings, Environments, create `production`. Under
+   deployment branches allow only `main`. Add the secret `FLY_API_TOKEN`
+   with the token from step 1. Optional: add yourself as a required
+   reviewer to approve each deploy. Without it, anyone with write access,
+   the agents' account included, could start a deploy by hand; agents
+   don't, by rule ([AGENTS.md](../AGENTS.md)).
+3. Under Settings, Secrets and variables, Actions, Variables, add the
+   repository variable `RIVET_DEPLOY` with the value `on`.
+
+To renew the token, repeat step 1 and replace the secret. `fly tokens list`
+and `fly tokens revoke` show and revoke tokens.
+
+### Kill switch
+Set `RIVET_DEPLOY` to `off` (or delete it) and no new deploy starts. A
+deploy already running finishes or rolls back; cancel it in the Actions
+tab to stop it sooner. Turn it back to `on` to resume; the next commit on
+`main` deploys, or start the workflow by hand.
+
+### Schema changes
+A build refuses a database newer than it knows, so a deploy that adds a
+migration cannot be undone by deploying the old image. The pipeline
+refuses such a commit, and any commit when the running one is unknown (an
+image not labelled with a commit id, such as a first deploy without
+`--image-label`). To deploy it, open Actions, **deploy**, **Run workflow**
+on `main` and type `yes` for migrations. Fly snapshots the volume daily;
+`fly volumes snapshots create <volume id>` takes one now. If that deploy
+is unhealthy it is not rolled back.
+
+### Rolling back by hand
+1. Turn the kill switch off.
+2. `fly releases --image` lists past images; `fly deploy --ha=false --image <image>`
+   puts one back. After a schema change, an older image refuses the newer
+   database; restore the volume from the snapshot taken before it instead
+   (`fly volumes snapshots list <volume id>`, then
+   `fly volumes create rivet_data --snapshot-id <id> --region iad`, and
+   move the Machine to it), or fix forward.
+3. Turn the kill switch on when `main` is good again.
 
 ## Running it
 - Logs: `fly logs`. State: `fly status`.

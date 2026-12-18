@@ -24,8 +24,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: sudo bash deploy/fly/start_test.sh deploy/fly/start.sh
+  deploy-script:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash deploy/fly/pipeline_test.sh
   budget:
-    needs: [repo-standard, check, start-script]
+    needs: [repo-standard, check, start-script, deploy-script]
     if: ${{ !cancelled() }}
     permissions:
       actions: read
