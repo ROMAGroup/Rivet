@@ -1,0 +1,4 @@
+# Shell scripts run in the Linux container. A Windows clone with
+# core.autocrlf would give them CRLF endings and the container would fail
+# to start ("$'\r': command not found"), so always check them out with LF.
+*.sh text eol=lf
