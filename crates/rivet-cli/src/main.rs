@@ -100,8 +100,10 @@ fn main() -> Result<()> {
         return Ok(());
     };
     // `rivet <command> --help` prints the usage instead of reading `--help`
-    // as an option that needs a value.
-    if rest.iter().any(|a| a == "--help" || a == "-h") {
+    // as an option that needs a value. A mistyped command still fails below.
+    const COMMANDS: &[&str] =
+        &["serve", "worker", "reconcile", "status", "requeue-dead", "index", "passport", "version"];
+    if COMMANDS.contains(&cmd.as_str()) && rest.iter().any(|a| a == "--help" || a == "-h") {
         print!("{USAGE}");
         return Ok(());
     }

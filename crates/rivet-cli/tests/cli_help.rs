@@ -51,3 +51,10 @@ fn a_missing_value_is_still_an_error() {
     assert!(!ok);
     assert!(err.contains("--base needs a value"), "{err}");
 }
+
+#[test]
+fn an_unknown_command_with_help_is_still_an_error() {
+    let (ok, _, err) = run(&["pasport", "--help"]);
+    assert!(!ok, "a mistyped command with --help must not succeed");
+    assert!(err.contains("unknown command \"pasport\""), "{err}");
+}

@@ -32,8 +32,7 @@ Milestone 1 is built: Rivet receives RivetGA webhooks, stores them durably, inde
 ## Use it today, without hosting
 
 The Change Passport runs on any local clone in well under a second, so
-ROMA agents use it before every pull request (DevelopmentHandbook
-`standards/rivet.md`):
+an agent or person can run it before opening a pull request:
 
 ```sh
 cargo install --git https://github.com/ROMAGroup/Rivet --locked rivet-cli   # about a minute, once
