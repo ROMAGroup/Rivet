@@ -99,6 +99,14 @@ fn main() -> Result<()> {
         print!("{USAGE}");
         return Ok(());
     };
+    // `rivet <command> --help` prints the usage instead of reading `--help`
+    // as an option that needs a value. A mistyped command still fails below.
+    const COMMANDS: &[&str] =
+        &["serve", "worker", "reconcile", "status", "requeue-dead", "index", "passport", "version"];
+    if COMMANDS.contains(&cmd.as_str()) && rest.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
     init_logging();
     match cmd.as_str() {
         "version" | "--version" => println!("rivet {}", env!("CARGO_PKG_VERSION")),
