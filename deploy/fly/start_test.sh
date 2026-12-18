@@ -23,6 +23,11 @@ openssl genrsa -out "$work/key.pem" 2048 2>/dev/null
 
 fails=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
+# A Windows clone with core.autocrlf would give these scripts CRLF endings,
+# and the container then fails to start; .gitattributes forces LF.
+check "shell scripts are checked out with LF endings on every OS" \
+    '[ -z "$(cd "$(dirname "$start")" && git check-attr eol -- *.sh | grep -v ": eol: lf$")" ]'
+check "start script has no carriage returns" '! grep -q $'"'"'\r'"'"' "$start"'
 boot() {
     rm -f /run/rivet/github-app.pem
     PATH="$work/bin:$PATH" RIVET_DATA="$work/data" \
