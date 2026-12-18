@@ -82,6 +82,10 @@ fn base_branch_moving_on_reuses_the_passport() {
     deliver(&store, "d3", &pr_event("labeled", "main", &later, &head, "2026-12-13T12:00:00Z"));
     drain(&mut store, &forge, &cfg).unwrap();
     let _ = std::fs::remove_dir_all(&data);
+    // The later events must complete as reuses, not fail and wait for a
+    // retry: a failure would also leave one check run and the old passport.
+    let counts = store.queue_counts().unwrap();
+    assert_eq!((counts.done, counts.dead, counts.pending), (3, 0, 0), "every delivery was processed");
     let p = store.passport(&repo, 3, &head).unwrap().expect("passport");
     assert_eq!(p.base_sha, main, "the passport still compares against the merge base");
     assert_eq!(forge.published.borrow().len(), 1, "a check run was published again though nothing changed");
