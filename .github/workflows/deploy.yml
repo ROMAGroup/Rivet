@@ -1,0 +1,68 @@
+# Deploys Rivet to Fly after CI passes on main, then checks it and rolls it
+# back if it is not healthy. All logic is in deploy/fly/pipeline.sh (tested
+# by deploy/fly/pipeline_test.sh in CI). Setup and the kill switch:
+# docs/fly.md, "Automated deploys".
+name: deploy
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      migrations:
+        description: Type "yes" to allow a deploy that may change the database schema. It is not rolled back automatically.
+        required: false
+        default: "no"
+permissions:
+  contents: read
+jobs:
+  deploy:
+    # Kill switch: nothing runs, and no secret is read, unless the
+    # repository variable RIVET_DEPLOY is "on".
+    if: >-
+      vars.RIVET_DEPLOY == 'on' && (
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    environment: production
+    # One deploy at a time, set on the job so that runs whose job is skipped
+    # (a fork's CI on a branch named main, the kill switch off) never queue
+    # here and cancel a waiting deploy. A deploy in progress is never cancelled.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # A hand-started run gets here without CI; both kinds check that CI
+      # passed on this exact commit after it landed on main.
+      - name: CI passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          n="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=main&status=success&per_page=1" --jq .total_count)"
+          if [ "$n" -lt 1 ]; then echo "::error::CI has not passed on $SHA on main; not deploying"; exit 1; fi
+      # Fly's own action, pinned to the commit of tag 1.6.
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1
+        with:
+          version: 0.5.38
+      - name: Deploy, check, roll back if unhealthy
+        run: bash deploy/fly/pipeline.sh
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          RIVET_DEPLOY: ${{ vars.RIVET_DEPLOY }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ALLOW_MIGRATIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.migrations == 'yes' && 'yes' || 'no' }}
