@@ -24,8 +24,8 @@ per request.
 Subscribe to **Pull request**, **Push**, **Check run** and **Status**. GitHub sends `installation` and
 `installation_repositories` to every App without a subscription; Rivet uses
 them to know which repositories it may read. Check run and status
-events carry CI results into each passport. Push events are stored but
-don't trigger analysis yet.
+events carry CI results into each passport. A push to a branch that
+open pull requests target is indexed at once, to keep passports fast.
 
 ## Steps **(studio lead)**
 1. Have a public HTTPS host for Rivet (see Hosting below). Rivet doesn't

@@ -7,7 +7,7 @@
 //! on the webhook request path.
 
 use anyhow::{Context, Result};
-use rivet_core::event::{ChangeRequestState, ChangeRequestStatus, CiResult, DomainEvent};
+use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiResult, DomainEvent};
 use rivet_core::passport::{ChangePassport, PassportStats};
 use rivet_core::repo::RepoKey;
 use rivet_github::app::{AppClient, CheckRun};
@@ -155,7 +155,7 @@ fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEve
                 if let Some(id) = installation_id {
                     store.note_repository(&push.repo, id, ev.seq)?;
                 }
-                format!("push to {} recorded", push.git_ref)
+                branch_pushed(store, forge, cfg, &push, ev.seq)?
             }
             DomainEvent::CiReported { installation_id, result } => {
                 ci_reported(store, forge, cfg, installation_id, &result, ev.seq)?
@@ -174,6 +174,41 @@ fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEve
         outcomes.push(outcome);
     }
     Ok(outcomes.join("; "))
+}
+
+/// Records a push. When the branch is the base of an open change request,
+/// its new commit is indexed right away, so the next passport against it
+/// reads its files from the cache instead of analysing them then.
+fn branch_pushed(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, push: &BranchPush, seq: i64) -> Result<String> {
+    store.record_push(push, rivet_store::now_ms(), seq)?;
+    if push.after.bytes().all(|b| b == b'0') {
+        return Ok(format!("{} deleted", push.git_ref));
+    }
+    let Some(branch) = push.git_ref.strip_prefix("refs/heads/") else {
+        return Ok(format!("push to {} recorded", push.git_ref));
+    };
+    let is_base = store.open_change_requests(&push.repo)?.iter().any(|c| c.base_ref == branch);
+    if !is_base {
+        return Ok(format!("push to {branch} recorded"));
+    }
+    let installation = store.installation_for(&push.repo)?;
+    let repo = open_mirror(cfg, &push.repo)?;
+    let auth = if repo.has_commit(&push.after) { None } else { forge.fetch_auth(installation, &push.repo)? };
+    repo.fetch_commits(&forge.clone_url(&push.repo), &[&push.after], auth.as_ref())
+        .context("fetching pushed commit")?;
+    let (_, stats) = index_commit(&repo, &push.after, store, &cfg.index)?;
+    Ok(format!(
+        "base branch {branch} indexed at {}: {} files, {} analysed, {} cached",
+        &push.after[..12],
+        stats.files,
+        stats.cache_misses,
+        stats.cache_hits
+    ))
+}
+
+fn open_mirror(cfg: &WorkerConfig, repo: &RepoKey) -> Result<GitRepo> {
+    let dir = cfg.data_dir.join("mirrors").join(repo.provider.as_str()).join(&repo.owner).join(&repo.name);
+    GitRepo::open_or_init_bare(&dir).context("opening mirror")
 }
 
 /// CI results for a commit, without Rivet's own check run.
@@ -305,9 +340,7 @@ fn prepare_mirror(
     state: &ChangeRequestState,
     installation: Option<u64>,
 ) -> Result<(GitRepo, String)> {
-    let dir =
-        cfg.data_dir.join("mirrors").join(state.repo.provider.as_str()).join(&state.repo.owner).join(&state.repo.name);
-    let repo = GitRepo::open_or_init_bare(&dir).context("opening mirror")?;
+    let repo = open_mirror(cfg, &state.repo)?;
     let needs_fetch = !repo.has_commit(&state.base_sha) || !repo.has_commit(&state.head_sha);
     let auth = if needs_fetch { forge.fetch_auth(installation, &state.repo)? } else { None };
     repo.fetch_commits(&forge.clone_url(&state.repo), &[&state.base_sha, &state.head_sha], auth.as_ref())

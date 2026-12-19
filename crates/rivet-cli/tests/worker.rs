@@ -268,3 +268,79 @@ fn ci_that_finished_before_analysis_is_in_the_first_passport() {
         runs[0].summary
     );
 }
+
+fn push_event(git_ref: &str, before: &str, after: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "ref": git_ref, "before": before, "after": after,
+        "installation": { "id": 42 },
+        "repository": { "full_name": "roma/fixture" },
+    }))
+    .unwrap()
+}
+
+#[test]
+fn pushes_are_recorded_and_a_base_branch_push_warms_the_index() {
+    let s = Setup::new("push");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    deliver(&store, "d1", "pull_request", &pr_event(10, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+
+    // main moves on: a new file nobody has analysed yet.
+    s.remote.git(&["checkout", "-q", "main"]);
+    let main2 = s.remote.commit(&[("src/extra.rs", "pub fn extra() {}\n")], "main moves");
+    deliver(&store, "p1", "push", &push_event("refs/heads/main", &s.base, &main2));
+    // A push to a branch nothing targets is only recorded.
+    deliver(&store, "p2", "push", &push_event("refs/heads/topic", &s.base, &s.head));
+    // A deleted branch is recorded too.
+    deliver(&store, "p3", "push", &push_event("refs/heads/old", &s.head, &"0".repeat(40)));
+    assert_eq!(drain(&mut store, &forge, &cfg).unwrap(), 3);
+    assert_eq!(forge.published.borrow().len(), 1, "a push publishes nothing");
+
+    let pushes = store.pushes(&repo, "refs/heads/main", 10).unwrap();
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0].push.after, main2);
+    assert_eq!(store.pushes(&repo, "refs/heads/old", 10).unwrap().len(), 1);
+
+    // The mirror has the pushed commit and every file of it is cached.
+    let mirror = rivet_index::git::GitRepo::open_or_init_bare(&s.data.join("mirrors/github/roma/fixture")).unwrap();
+    assert!(mirror.has_commit(&main2));
+    let (_, stats) = rivet_index::index_commit(&mirror, &main2, &store, &cfg.index).unwrap();
+    assert_eq!(stats.cache_misses, 0, "the push already analysed every file");
+    assert_eq!(store.queue_counts().unwrap().dead, 0);
+}
+
+#[test]
+fn review_r29_deleting_a_base_branch_is_only_recorded() {
+    let s = Setup::new("push-del-base");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    deliver(&store, "d1", "pull_request", &pr_event(10, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    // The branch an open pull request targets is deleted.
+    deliver(&store, "p1", "push", &push_event("refs/heads/main", &s.base, &"0".repeat(40)));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let q = store.queue_counts().unwrap();
+    assert_eq!((q.pending, q.processing, q.dead), (0, 0, 0), "deleting a base branch must not fail: {q:?}");
+    assert_eq!(store.pushes(&repo, "refs/heads/main", 10).unwrap().len(), 1);
+}
+
+#[test]
+fn review_r29_a_push_nothing_targets_fetches_nothing() {
+    let s = Setup::new("push-untargeted");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    deliver(&store, "d1", "pull_request", &pr_event(10, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    s.remote.git(&["checkout", "-q", "-b", "side"]);
+    let side = s.remote.commit(&[("src/side.rs", "pub fn side() {}\n")], "side work");
+    deliver(&store, "p1", "push", &push_event("refs/heads/side", &s.head, &side));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let mirror = rivet_index::git::GitRepo::open_or_init_bare(&s.data.join("mirrors/github/roma/fixture")).unwrap();
+    assert!(!mirror.has_commit(&side), "a push to a branch no open pull request targets is only recorded");
+}
