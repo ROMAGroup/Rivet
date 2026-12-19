@@ -106,6 +106,23 @@ pub struct RelatedChange {
     pub confidence: Confidence,
 }
 
+/// Another open change request whose edits may clash with this one's in
+/// meaning, without touching the same file: one changes code the other
+/// depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Collision {
+    /// Its number.
+    pub number: u64,
+    /// Its title.
+    pub title: String,
+    /// What may clash, in plain words.
+    pub summary: String,
+    /// How sure Rivet is.
+    pub confidence: Confidence,
+    /// Why.
+    pub evidence: Vec<Evidence>,
+}
+
 /// A validation step the change needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationItem {
@@ -219,6 +236,11 @@ pub struct ChangePassport {
     /// can tell: flaky, already failing on the base, or likely this change.
     #[serde(default)]
     pub ci_failures: Vec<ValidationItem>,
+    /// Open change requests that may clash in meaning: one changes a symbol
+    /// in a file the other's changed files import. Empty in passports
+    /// stored before it was recorded.
+    #[serde(default)]
+    pub collisions: Vec<Collision>,
     /// What Rivet could not establish.
     pub unknowns: Vec<Unknown>,
     /// How it was computed.

@@ -22,13 +22,15 @@ fn review_r31_passports_stored_before_ci_risk_still_read() {
         completed_validation: vec![],
         ci_risk: vec![],
         ci_failures: vec![],
+        collisions: vec![],
         unknowns: vec![],
         stats: PassportStats::default(),
     };
     let mut v = serde_json::to_value(&p).unwrap();
-    // Neither list existed before 1.2.0.
-    v.as_object_mut().unwrap().remove("ci_risk");
-    v.as_object_mut().unwrap().remove("ci_failures");
+    // None of these lists existed before 1.2.0.
+    for k in ["ci_risk", "ci_failures", "collisions"] {
+        v.as_object_mut().unwrap().remove(k);
+    }
     let back: ChangePassport = serde_json::from_value(v).expect("a 1.1.0 passport still reads");
     assert_eq!(back, p);
 }

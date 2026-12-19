@@ -76,15 +76,29 @@ fn symbols_impact_validation_and_related_changes() {
             title: "Tidy util".into(),
             paths: vec!["alpha/src/util/mod.rs".into()],
             modules: vec!["alpha".into()],
+            ..Default::default()
         },
         OpenChange {
             number: 8,
             title: "Beta only".into(),
             paths: vec!["beta/src/main.rs".into()],
             modules: vec!["beta".into()],
+            ..Default::default()
         },
-        OpenChange { number: 9, title: "Python".into(), paths: vec!["py/app.py".into()], modules: vec!["pkg".into()] },
-        OpenChange { number: 5, title: "This one".into(), paths: vec!["README.md".into()], modules: vec![] },
+        OpenChange {
+            number: 9,
+            title: "Python".into(),
+            paths: vec!["py/app.py".into()],
+            modules: vec!["pkg".into()],
+            ..Default::default()
+        },
+        OpenChange {
+            number: 5,
+            title: "This one".into(),
+            paths: vec!["README.md".into()],
+            modules: vec![],
+            ..Default::default()
+        },
     ];
     let p = passport(&t, &base, &head, &open);
 
@@ -206,4 +220,107 @@ fn same_named_symbols_are_reported_once() {
     assert!(modified.evidence[0].detail.contains("lines 6-8"), "{:?}", modified.evidence);
     assert_eq!(p.stats.totals.files_changed, 2);
     assert_eq!(p.stats.totals.symbols_changed, 4);
+}
+
+#[test]
+fn collisions_between_open_changes_that_share_no_file() {
+    use rivet_core::finding::Evidence;
+    use rivet_core::passport::ChangedSymbol;
+    let t = TestRepo::new("collide");
+    let base = t.commit(BASE, "base");
+    // This change edits `open`, which beta/src/main.rs uses.
+    let head = t.commit(
+        &[("alpha/src/store.rs", "use crate::util::helper;\n\npub fn open() {\n    helper();\n    helper();\n}\n")],
+        "edit open",
+    );
+    let removes_helper = ChangedSymbol {
+        path: "alpha/src/util/mod.rs".into(),
+        name: "helper".into(),
+        kind: "fn".into(),
+        change: SymbolChange::Removed,
+        confidence: Confidence::Certain,
+        evidence: vec![],
+    };
+    let open = [
+        // Edits beta/src/main.rs, which imports the `open` this change edits.
+        OpenChange {
+            number: 20,
+            title: "Beta main".into(),
+            paths: vec!["beta/src/main.rs".into()],
+            modules: vec!["beta".into()],
+            ..Default::default()
+        },
+        // Removes `helper`, which this change's file imports.
+        OpenChange {
+            number: 21,
+            title: "Drop helper".into(),
+            paths: vec!["alpha/src/util/mod.rs".into()],
+            modules: vec!["alpha".into()],
+            symbols: vec![removes_helper],
+        },
+        // Unrelated.
+        OpenChange { number: 22, title: "Python".into(), paths: vec!["py/app.py".into()], ..Default::default() },
+    ];
+    let p = passport(&t, &base, &head, &open);
+    let got: Vec<(u64, Confidence)> = p.collisions.iter().map(|c| (c.number, c.confidence)).collect();
+    assert_eq!(got, [(21, Confidence::High), (20, Confidence::Medium)], "{:#?}", p.collisions);
+    assert!(
+        p.collisions[0].summary.contains("#21 removes `helper` in `alpha/src/util/mod.rs`"),
+        "{}",
+        p.collisions[0].summary
+    );
+    assert!(p.collisions[1].summary.contains("`beta/src/main.rs` (changed in #20)"), "{}", p.collisions[1].summary);
+    let e: &Evidence = &p.collisions[0].evidence[0];
+    assert_eq!(e.path.as_deref(), Some("alpha/src/store.rs"));
+    assert!(render_markdown(&p).contains("### Possible collisions with open changes"));
+}
+
+#[test]
+fn collisions_skip_added_symbols_this_change_itself_and_shared_files() {
+    use rivet_core::passport::ChangedSymbol;
+    let t = TestRepo::new("collide-guards");
+    let base = t.commit(BASE, "base");
+    // This change edits only alpha/src/store.rs; nothing imports it but
+    // beta/src/main.rs and alpha/tests/it.rs, which no open change touches.
+    let head = t.commit(
+        &[("alpha/src/store.rs", "use crate::util::helper;\n\npub fn open() {\n    helper();\n    helper();\n}\n")],
+        "edit open",
+    );
+    let sym = |path: &str, change| ChangedSymbol {
+        path: path.into(),
+        name: "helper".into(),
+        kind: "fn".into(),
+        change,
+        confidence: Confidence::Certain,
+        evidence: vec![],
+    };
+    let open = [
+        // Adds a symbol in a file this change imports: nothing it uses changed.
+        OpenChange {
+            number: 30,
+            title: "Add a helper".into(),
+            paths: vec!["alpha/src/util/mod.rs".into()],
+            symbols: vec![sym("alpha/src/util/mod.rs", SymbolChange::Added)],
+            ..Default::default()
+        },
+        // This change itself, as stored from an earlier head: never a collision.
+        OpenChange {
+            number: 5,
+            title: "Itself".into(),
+            paths: vec!["alpha/src/util/mod.rs".into()],
+            symbols: vec![sym("alpha/src/util/mod.rs", SymbolChange::Removed)],
+            ..Default::default()
+        },
+        // Changes a symbol in the same file this change edits: that is a
+        // shared file (related changes), not a collision.
+        OpenChange {
+            number: 31,
+            title: "Same file".into(),
+            paths: vec!["alpha/src/store.rs".into()],
+            symbols: vec![sym("alpha/src/store.rs", SymbolChange::Removed)],
+            ..Default::default()
+        },
+    ];
+    let p = passport(&t, &base, &head, &open);
+    assert!(p.collisions.is_empty(), "{:#?}", p.collisions);
 }

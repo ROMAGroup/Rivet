@@ -19,7 +19,7 @@ use rivet_index::lang::is_build_file;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Another open change request, as recorded by its latest passport.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OpenChange {
     /// Its number.
     pub number: u64,
@@ -29,6 +29,8 @@ pub struct OpenChange {
     pub paths: Vec<String>,
     /// Modules it changes.
     pub modules: Vec<String>,
+    /// Symbols it changes.
+    pub symbols: Vec<ChangedSymbol>,
 }
 
 /// Everything a passport is computed from.
@@ -379,6 +381,7 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
     let required_validation =
         required_validation(input, &changed_files, &reached, &gone, opts.max_depth, &mut unknowns);
     let related_changes = related_changes(input, &changed_files);
+    let collisions = collisions(input, &changed_files, &changed_symbols, opts);
 
     graph_unknowns(input, &mut unknowns);
     unknowns.push(Unknown {
@@ -408,6 +411,7 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
         completed_validation: vec![],
         ci_risk: vec![],
         ci_failures: vec![],
+        collisions,
         unknowns,
         stats: input.stats.clone(),
     };
@@ -701,6 +705,99 @@ fn related_changes(input: &PassportInput<'_>, files: &[ChangedFile]) -> Vec<Rela
     out
 }
 
+/// Open change requests that may clash in meaning with this one without
+/// sharing a file: either one changes a symbol in a file that the other's
+/// changed files import. Read from this change's head graph, so imports
+/// the other change adds are not seen.
+fn collisions(
+    input: &PassportInput<'_>,
+    files: &[ChangedFile],
+    symbols: &[ChangedSymbol],
+    opts: &PassportOptions,
+) -> Vec<Collision> {
+    let g = input.head;
+    let mine: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    // Files in `paths` that import `target`, with the line.
+    let importers = |target: &str, paths: &BTreeSet<&str>| -> Vec<(String, u32)> {
+        let Some(t) = g.file(target) else { return vec![] };
+        let mut v: Vec<(String, u32)> = g
+            .incoming(t)
+            .filter(|e| paths.contains(g.files[e.from].path.as_str()))
+            .map(|e| (g.files[e.from].path.clone(), e.line))
+            .collect();
+        v.sort();
+        v.dedup_by(|a, b| a.0 == b.0);
+        v
+    };
+    let verb = |c: SymbolChange| match c {
+        SymbolChange::Removed => "removes",
+        SymbolChange::Modified => "changes",
+        SymbolChange::Added => "adds",
+    };
+    let confidence = |c: SymbolChange| if c == SymbolChange::Removed { Confidence::High } else { Confidence::Medium };
+    let mut out = Vec::new();
+    for oc in input.open_changes {
+        if Some(oc.number) == input.number {
+            continue;
+        }
+        let theirs: BTreeSet<&str> = oc.paths.iter().map(String::as_str).collect();
+        let mut found: Vec<(Confidence, String, Evidence)> = Vec::new();
+        // They change something this change's files use.
+        for s in oc.symbols.iter().filter(|s| s.change != SymbolChange::Added && !mine.contains(s.path.as_str())) {
+            for (file, line) in importers(&s.path, &mine) {
+                found.push((
+                    confidence(s.change),
+                    format!(
+                        "#{} {} `{}` in `{}`, which `{file}` (changed here) imports",
+                        oc.number,
+                        verb(s.change),
+                        s.name,
+                        s.path
+                    ),
+                    Evidence::at(EvidenceKind::ImportEdge, &file, Some(line), format!("{file} imports {}", s.path)),
+                ));
+            }
+        }
+        // This change changes something their files use.
+        for s in symbols.iter().filter(|s| s.change != SymbolChange::Added && !theirs.contains(s.path.as_str())) {
+            for (file, line) in importers(&s.path, &theirs) {
+                found.push((
+                    confidence(s.change),
+                    format!(
+                        "This change {} `{}` in `{}`, which `{file}` (changed in #{}) imports",
+                        verb(s.change),
+                        s.name,
+                        s.path,
+                        oc.number
+                    ),
+                    Evidence::at(EvidenceKind::ImportEdge, &file, Some(line), format!("{file} imports {}", s.path)),
+                ));
+            }
+        }
+        if found.is_empty() {
+            continue;
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        found.dedup_by(|a, b| a.1 == b.1);
+        let n = found.len();
+        let confidence = found[0].0;
+        let mut summary = found[0].1.clone();
+        if n > 1 {
+            summary.push_str(&format!(", and {} more", n - 1));
+        }
+        out.push(Collision {
+            number: oc.number,
+            title: oc.title.clone(),
+            summary,
+            confidence,
+            evidence: found.into_iter().take(5).map(|f| f.2).collect(),
+        });
+    }
+    out.sort_by(|a, b| b.confidence.cmp(&a.confidence).then(a.number.cmp(&b.number)));
+    out.truncate(opts.max_items);
+    out
+}
+
 const NOT_CODE: &[&str] = &["md", "txt", "rst", "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "pdf"];
 
 fn graph_unknowns(input: &PassportInput<'_>, unknowns: &mut Vec<Unknown>) {
@@ -819,6 +916,7 @@ mod ci_tests {
             completed_validation: vec![],
             ci_risk: vec![],
             ci_failures: vec![],
+            collisions: vec![],
             unknowns: vec![Unknown { code: "ci-not-ingested".into(), summary: "x".into(), evidence: vec![] }],
             stats: PassportStats::default(),
         }
@@ -1119,6 +1217,7 @@ mod tests {
             completed_validation: vec![],
             ci_risk: vec![],
             ci_failures: vec![],
+            collisions: vec![],
             unknowns: vec![],
             stats: PassportStats::default(),
         };

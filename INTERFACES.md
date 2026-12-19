@@ -4,7 +4,7 @@ What this repo produces that other ROMA repos read. Rules:
 https://github.com/ROMAGroup/About/blob/main/working-across-repos.md
 
 ## Change Passport
-- Version: 1.3.0 (schema id `rivet.change-passport/1`)
+- Version: 1.4.0 (schema id `rivet.change-passport/1`)
 - What: JSON describing one change request's impact, with evidence and
   confidence on every item. Fields are in [docs/design.md](docs/design.md).
 - Where: `rivet passport --repo-dir DIR --base REV` prints it; the worker
@@ -48,3 +48,6 @@ Example (trimmed):
 - 1.3.0: new list `ci_failures`: each failed CI check with its likely
   cause (flaky, already failing on the base, likely this change, or
   unknown). Additive.
+- 1.4.0: new list `collisions`: open changes that may clash in meaning
+  without sharing a file (number, title, summary, confidence, evidence).
+  Additive.
