@@ -209,8 +209,12 @@ pub struct ChangePassport {
     pub constraints: Vec<String>,
     /// Validation the change needs.
     pub required_validation: Vec<ValidationItem>,
-    /// Validation already done (CI results). Not ingested yet.
+    /// Finished CI checks on the head commit, failures first.
     pub completed_validation: Vec<ValidationItem>,
+    /// CI checks that failed on earlier changes to the same modules, most
+    /// at risk first. Empty in passports stored before it was recorded.
+    #[serde(default)]
+    pub ci_risk: Vec<ValidationItem>,
     /// What Rivet could not establish.
     pub unknowns: Vec<Unknown>,
     /// How it was computed.

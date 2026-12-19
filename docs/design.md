@@ -12,7 +12,7 @@ How Rivet is built, why, and what is built so far. For setup see
 | Change Passport, published as a Check run | Milestone 1 |
 | CI result ingestion (check runs, commit statuses) | Milestone 2 |
 | Push recording and base-branch indexing | Milestone 2 |
-| Adaptive Validation | Not built |
+| Adaptive Validation | Milestone 3: CI checks ranked by history |
 | Failure Forensics | Not built |
 | Collision Radar | Not built (passport lists related open changes only) |
 | Flow Autopsy | Not built |
@@ -124,12 +124,24 @@ base, so unrelated base-branch changes are excluded). Schema
 | `required_validation` | Tests that reach the change, and a full suite when build files change |
 | `related_changes` | Other open change requests sharing files or modules |
 | `completed_validation` | Finished CI checks on the head commit, failures first, with their conclusion |
+| `ci_risk` | CI checks that failed on earlier changes to the same modules, highest failure rate first |
 | `constraints` | Always empty; the matching unknown says why |
 | `unknowns` | What Rivet could not determine, and why |
 
 Confidence by distance: the changed file is certain, a direct dependent
 high, distance 2 medium, further low. Depth is capped (default 3) and lists
 at 200 items; hitting either adds an unknown.
+
+### Adaptive Validation
+`required_validation` comes from the graph: tests that reach the change.
+`ci_risk` adds history. For the latest analysed head of up to 300 recent
+change requests, Rivet looks at those that changed a module this change
+changes, and counts how often each CI check finished and failed there. A
+check that never failed is not listed. Ranked by failure rate, then
+failures. Confidence is low below 5 comparable runs and medium from 5:
+history is a lead, never proof. CI reports name checks (jobs), not
+tests, so ranking single tests needs test reports, which Rivet doesn't
+read.
 
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and
@@ -155,7 +167,7 @@ mirrors are not locked against a second worker.
 |-----------|-------|-------|
 | 1 | GitHub App, intake, index, Change Graph, Change Passport | Built |
 | 2 | CI status and check ingestion; push and base-branch re-indexing | Built |
-| 3 | Adaptive Validation: test selection from graph plus history | Planned |
+| 3 | Adaptive Validation: test selection from graph plus history | Built (history is per CI check; per-test history needs test reports) |
 | 4 | Failure Forensics: correlate failures with changes and flakiness | Planned |
 | 5 | Collision Radar: semantic conflicts between open changes | Planned |
 | 6 | Flow Autopsy: review and CI wait analysis | Planned |
