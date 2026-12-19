@@ -4,7 +4,7 @@
 //! must be hex, names must be valid repository names. A payload that fails
 //! validation is an error, never a partly filled event.
 
-use rivet_core::event::{BranchPush, InstallationChange, is_object_id};
+use rivet_core::event::{BranchPush, CiConclusion, CiResult, CiSource, InstallationChange, is_object_id};
 use rivet_core::time::parse_rfc3339_ms;
 use rivet_core::{ChangeRequestState, ChangeRequestStatus, DomainEvent, Provider, RepoKey};
 use serde::Deserialize;
@@ -80,6 +80,39 @@ struct PushEvent {
 }
 
 #[derive(Deserialize)]
+struct App {
+    slug: String,
+}
+
+#[derive(Deserialize)]
+struct CheckRunBody {
+    name: String,
+    head_sha: String,
+    status: String,
+    conclusion: Option<String>,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    app: Option<App>,
+}
+
+#[derive(Deserialize)]
+struct CheckRunEvent {
+    check_run: CheckRunBody,
+    repository: Repo,
+    installation: Option<Installation>,
+}
+
+#[derive(Deserialize)]
+struct StatusEvent {
+    sha: String,
+    context: String,
+    state: String,
+    updated_at: String,
+    repository: Repo,
+    installation: Option<Installation>,
+}
+
+#[derive(Deserialize)]
 struct InstallationEvent {
     action: String,
     installation: Installation,
@@ -147,6 +180,71 @@ pub(crate) fn pull_request_state(
     })
 }
 
+/// Longest check name kept, in characters.
+const MAX_CHECK_NAME: usize = 200;
+
+fn check_name(event: &str, name: &str) -> Result<String, NormalizeError> {
+    let name: String = name.chars().take(MAX_CHECK_NAME).collect();
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        return Err(NormalizeError::Invalid { event: event.into(), field: "name" });
+    }
+    Ok(name)
+}
+
+fn check_run_result(event: &str, p: CheckRunEvent) -> Result<CiResult, NormalizeError> {
+    let run = p.check_run;
+    check_oid(event, "check_run.head_sha", &run.head_sha)?;
+    let conclusion = match run.status.as_str() {
+        "completed" => {
+            let c = run.conclusion.as_deref().unwrap_or_default();
+            Some(
+                CiConclusion::parse(c)
+                    .ok_or(NormalizeError::Invalid { event: event.into(), field: "check_run.conclusion" })?,
+            )
+        }
+        "queued" | "in_progress" | "requested" | "waiting" | "pending" => None,
+        _ => return Err(NormalizeError::Invalid { event: event.into(), field: "check_run.status" }),
+    };
+    // The latest time the run reports orders its states; a run that has not
+    // started yet sorts before any that has.
+    let time = if conclusion.is_some() { run.completed_at.or(run.started_at) } else { run.started_at };
+    let updated_at_ms = match time {
+        Some(t) => parse_rfc3339_ms(&t)
+            .ok_or(NormalizeError::Invalid { event: event.into(), field: "check_run.completed_at" })?,
+        None => 0,
+    };
+    Ok(CiResult {
+        repo: repo_key(event, &p.repository.full_name)?,
+        head_sha: run.head_sha,
+        name: check_name(event, &run.name)?,
+        source: CiSource::CheckRun,
+        app: run.app.map(|a| a.slug.chars().take(100).collect()),
+        conclusion,
+        updated_at_ms,
+    })
+}
+
+fn status_result(event: &str, p: StatusEvent) -> Result<CiResult, NormalizeError> {
+    check_oid(event, "sha", &p.sha)?;
+    let conclusion = match p.state.as_str() {
+        "pending" => None,
+        "success" => Some(CiConclusion::Success),
+        "failure" | "error" => Some(CiConclusion::Failure),
+        _ => return Err(NormalizeError::Invalid { event: event.into(), field: "state" }),
+    };
+    let updated_at_ms =
+        parse_rfc3339_ms(&p.updated_at).ok_or(NormalizeError::Invalid { event: event.into(), field: "updated_at" })?;
+    Ok(CiResult {
+        repo: repo_key(event, &p.repository.full_name)?,
+        head_sha: p.sha,
+        name: check_name(event, &p.context)?,
+        source: CiSource::CommitStatus,
+        app: None,
+        conclusion,
+        updated_at_ms,
+    })
+}
+
 /// Normalizes one delivery. `event` is the `X-GitHub-Event` header.
 /// Event types Rivet does not use yet become [`DomainEvent::Ignored`].
 pub fn normalize(event: &str, body: &[u8]) -> Result<Vec<DomainEvent>, NormalizeError> {
@@ -168,6 +266,16 @@ pub fn normalize(event: &str, body: &[u8]) -> Result<Vec<DomainEvent>, Normalize
                 after: p.after,
             };
             Ok(vec![DomainEvent::BranchPushed { installation_id: p.installation.map(|i| i.id), push }])
+        }
+        "check_run" => {
+            let p: CheckRunEvent = parse(event, body)?;
+            let installation_id = p.installation.as_ref().map(|i| i.id);
+            Ok(vec![DomainEvent::CiReported { installation_id, result: check_run_result(event, p)? }])
+        }
+        "status" => {
+            let p: StatusEvent = parse(event, body)?;
+            let installation_id = p.installation.as_ref().map(|i| i.id);
+            Ok(vec![DomainEvent::CiReported { installation_id, result: status_result(event, p)? }])
         }
         "installation" | "installation_repositories" => {
             let p: InstallationEvent = parse(event, body)?;
@@ -201,6 +309,99 @@ mod tests {
     fn unknown_events_are_ignored_not_errors() {
         let out = normalize("ping", b"{\"zen\":\"x\"}").unwrap();
         assert!(matches!(&out[0], DomainEvent::Ignored { reason } if reason.contains("ping")));
+    }
+
+    fn check_run(status: &str, conclusion: Option<&str>, completed: Option<&str>) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "action": "completed",
+            "installation": { "id": 7 },
+            "repository": { "full_name": "roma/fixture" },
+            "check_run": {
+                "name": "test (ubuntu)", "head_sha": "a".repeat(40), "status": status,
+                "conclusion": conclusion, "started_at": "2026-12-19T10:00:00Z", "completed_at": completed,
+                "app": { "slug": "github-actions" },
+            },
+        }))
+        .unwrap()
+    }
+
+    fn only_ci(out: Vec<DomainEvent>) -> CiResult {
+        match out.into_iter().next() {
+            Some(DomainEvent::CiReported { installation_id: Some(7), result }) => result,
+            other => panic!("expected a CI result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_runs_become_ci_results() {
+        let done = only_ci(
+            normalize("check_run", &check_run("completed", Some("failure"), Some("2026-12-19T10:05:00Z"))).unwrap(),
+        );
+        assert_eq!(done.name, "test (ubuntu)");
+        assert_eq!(done.source, CiSource::CheckRun);
+        assert_eq!(done.app.as_deref(), Some("github-actions"));
+        assert_eq!(done.conclusion, Some(CiConclusion::Failure));
+        let running = only_ci(normalize("check_run", &check_run("in_progress", None, None)).unwrap());
+        assert_eq!(running.conclusion, None);
+        assert!(running.updated_at_ms < done.updated_at_ms, "a finished run orders after its running state");
+    }
+
+    #[test]
+    fn bad_check_runs_are_rejected() {
+        for body in [
+            check_run("completed", None, Some("2026-12-19T10:05:00Z")),
+            check_run("completed", Some("exploded"), Some("2026-12-19T10:05:00Z")),
+            check_run("teleported", None, None),
+            check_run("completed", Some("success"), Some("yesterday")),
+        ] {
+            assert!(normalize("check_run", &body).is_err());
+        }
+        let mut v: serde_json::Value = serde_json::from_slice(&check_run("queued", None, None)).unwrap();
+        v["check_run"]["head_sha"] = "--upload-pack=x".into();
+        assert!(normalize("check_run", &serde_json::to_vec(&v).unwrap()).is_err());
+        v["check_run"]["head_sha"] = "a".repeat(40).into();
+        v["check_run"]["name"] = "line\nbreak".into();
+        assert!(normalize("check_run", &serde_json::to_vec(&v).unwrap()).is_err());
+        v["check_run"]["name"] = "x".repeat(500).into();
+        assert_eq!(
+            only_ci(normalize("check_run", &serde_json::to_vec(&v).unwrap()).unwrap()).name.len(),
+            MAX_CHECK_NAME
+        );
+    }
+
+    #[test]
+    fn commit_statuses_become_ci_results() {
+        let status = |state: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "installation": { "id": 7 },
+                "repository": { "full_name": "roma/fixture" },
+                "sha": "b".repeat(40), "context": "ci/legacy", "state": state,
+                "updated_at": "2026-12-19T10:00:00Z",
+            }))
+            .unwrap()
+        };
+        let r = only_ci(normalize("status", &status("error")).unwrap());
+        assert_eq!(
+            (r.source, r.conclusion, r.name.as_str()),
+            (CiSource::CommitStatus, Some(CiConclusion::Failure), "ci/legacy")
+        );
+        assert_eq!(only_ci(normalize("status", &status("pending")).unwrap()).conclusion, None);
+        assert_eq!(only_ci(normalize("status", &status("success")).unwrap()).conclusion, Some(CiConclusion::Success));
+        assert!(normalize("status", &status("weird")).is_err());
+    }
+
+    #[test]
+    fn commit_statuses_with_bad_commit_ids_are_rejected() {
+        for sha in ["--upload-pack=x".to_string(), "a".repeat(11), "\u{e9}".repeat(20)] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "installation": { "id": 7 },
+                "repository": { "full_name": "roma/fixture" },
+                "sha": sha, "context": "ci/legacy", "state": "success",
+                "updated_at": "2026-12-19T10:00:00Z",
+            }))
+            .unwrap();
+            assert!(normalize("status", &body).is_err(), "{sha}");
+        }
     }
 
     #[test]

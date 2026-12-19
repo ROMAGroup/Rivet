@@ -39,6 +39,8 @@ pub enum EvidenceKind {
     /// A limit of the analysis itself (size cap, depth cap, unsupported
     /// language).
     AnalysisLimit,
+    /// A CI check result reported by the provider.
+    CiResult,
 }
 
 /// One observation, with where it was seen.

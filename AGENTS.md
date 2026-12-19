@@ -14,12 +14,15 @@ This file is the single source of truth for agent instructions in this repo.
 
 ## Status
 Milestone 1 works: event intake, index, Change Graph, Change Passport as a
-check run, RivetGA client. The passport also runs locally on any clone
-(README, "Use it today"). Modules 3 to 7 are not built. Plan: [docs/design.md](docs/design.md).
-Not hosted yet. Fly.io is the chosen host ([docs/fly.md](docs/fly.md)).
-The first deploy and the deploy token, environment and kill switch are the
-studio lead's; after that, `.github/workflows/deploy.yml` deploys each
-green commit on `main`.
+check run, RivetGA client. Milestone 2 so far: CI results (check runs,
+commit statuses) fill the passport. The passport also runs locally on any
+clone (README, "Use it today"). Milestones 3 to 7 are not built. Plan:
+[docs/design.md](docs/design.md).
+RivetGA is live and posts passports on installed repos. Host: Fly.io
+([docs/fly.md](docs/fly.md)). The deploy token, `production` environment
+and `RIVET_DEPLOY` kill switch are set (studio lead, 2026-12-18), so
+`.github/workflows/deploy.yml` deploys each green commit on `main`; a
+schema change waits for the studio lead to run it with migrations=yes.
 
 ## Build and test
 ```sh

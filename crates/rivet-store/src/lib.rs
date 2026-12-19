@@ -8,6 +8,7 @@
 
 mod cache;
 mod changes;
+mod ci;
 mod events;
 
 pub use changes::ApplyOutcome;
@@ -42,7 +43,8 @@ pub enum StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Numbered schema migrations. Append only.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("migrations/0001_initial.sql"))];
+const MIGRATIONS: &[(i64, &str)] =
+    &[(1, include_str!("migrations/0001_initial.sql")), (2, include_str!("migrations/0002_ci_results.sql"))];
 
 /// A connection to the Rivet database. Not shared between threads: open
 /// one per thread; SQLite's WAL mode lets them work side by side.
@@ -149,8 +151,33 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rivet-store-{}-{}", std::process::id(), now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rivet.db");
-        assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 1);
-        assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), 1);
+        let latest = MIGRATIONS.last().unwrap().0;
+        assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), latest);
+        assert_eq!(Store::open(&path).unwrap().schema_version().unwrap(), latest);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A database written by the milestone 1 build (schema 1) upgrades in
+    /// place and keeps its data.
+    #[test]
+    fn upgrades_a_version_1_database_without_losing_data() {
+        let dir = std::env::temp_dir().join(format!("rivet-store-up-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rivet.db");
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .conn
+                .execute_batch("DROP TABLE ci_results; DELETE FROM schema_migrations WHERE version > 1;")
+                .unwrap();
+            store.conn.execute("INSERT INTO repositories VALUES ('github:roma/fixture', 42, 1, 1)", []).unwrap();
+            assert_eq!(store.schema_version().unwrap(), 1);
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.last().unwrap().0);
+        let key = rivet_core::RepoKey::parse("github:roma/fixture").unwrap();
+        assert_eq!(store.installation_for(&key).unwrap(), Some(42));
+        assert!(store.ci_results(&key, &"a".repeat(40)).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

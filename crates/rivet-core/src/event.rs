@@ -93,6 +93,115 @@ pub struct InstallationChange {
     pub uninstalled: bool,
 }
 
+/// Where a CI result came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiSource {
+    /// A check run (GitHub Actions and other Checks API apps).
+    CheckRun,
+    /// A commit status (older CI integrations).
+    CommitStatus,
+}
+
+impl CiSource {
+    /// The stable wire and storage value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CiSource::CheckRun => "check_run",
+            CiSource::CommitStatus => "commit_status",
+        }
+    }
+
+    /// Parses a wire value.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "check_run" => Some(Self::CheckRun),
+            "commit_status" => Some(Self::CommitStatus),
+            _ => None,
+        }
+    }
+}
+
+/// How a finished CI check ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiConclusion {
+    /// Passed.
+    Success,
+    /// Failed (a commit status `error` counts as a failure).
+    Failure,
+    /// Finished without a verdict.
+    Neutral,
+    /// Stopped before it finished.
+    Cancelled,
+    /// Not run.
+    Skipped,
+    /// Ran out of time.
+    TimedOut,
+    /// Waits for someone to act.
+    ActionRequired,
+    /// Marked stale by the provider.
+    Stale,
+}
+
+impl CiConclusion {
+    /// The stable wire and storage value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CiConclusion::Success => "success",
+            CiConclusion::Failure => "failure",
+            CiConclusion::Neutral => "neutral",
+            CiConclusion::Cancelled => "cancelled",
+            CiConclusion::Skipped => "skipped",
+            CiConclusion::TimedOut => "timed_out",
+            CiConclusion::ActionRequired => "action_required",
+            CiConclusion::Stale => "stale",
+        }
+    }
+
+    /// Parses a wire value.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "success" => Self::Success,
+            "failure" => Self::Failure,
+            "neutral" => Self::Neutral,
+            "cancelled" => Self::Cancelled,
+            "skipped" => Self::Skipped,
+            "timed_out" => Self::TimedOut,
+            "action_required" => Self::ActionRequired,
+            "stale" => Self::Stale,
+            _ => return None,
+        })
+    }
+
+    /// True when the check did not fail: `success`, `neutral` or `skipped`.
+    /// Conditional jobs conclude `skipped` on most changes; that is not a
+    /// failure.
+    pub fn passed(self) -> bool {
+        matches!(self, CiConclusion::Success | CiConclusion::Neutral | CiConclusion::Skipped)
+    }
+}
+
+/// The latest state of one CI check on one commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiResult {
+    /// Repository.
+    pub repo: RepoKey,
+    /// Commit the check ran on.
+    pub head_sha: String,
+    /// Check run name or commit status context.
+    pub name: String,
+    /// Kind of report.
+    pub source: CiSource,
+    /// Slug of the App that reported a check run, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// How it ended; `None` while it is queued or running.
+    pub conclusion: Option<CiConclusion>,
+    /// Provider's time for this state, Unix milliseconds. Orders reports.
+    pub updated_at_ms: i64,
+}
+
 /// A provider event after normalization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -110,6 +219,13 @@ pub enum DomainEvent {
         installation_id: Option<u64>,
         /// What moved.
         push: BranchPush,
+    },
+    /// A CI check started, changed or finished on a commit.
+    CiReported {
+        /// Installation that delivered it.
+        installation_id: Option<u64>,
+        /// The check's state.
+        result: CiResult,
     },
     /// Repositories were added to or removed from an installation.
     InstallationChanged(InstallationChange),
@@ -137,6 +253,39 @@ mod tests {
         assert!(!is_object_id(&"A".repeat(40)));
         assert!(!is_object_id(&"a".repeat(39)));
         assert!(!is_object_id("--upload-pack=x"));
+    }
+
+    #[test]
+    fn ci_values_round_trip() {
+        for c in [
+            CiConclusion::Success,
+            CiConclusion::Failure,
+            CiConclusion::Neutral,
+            CiConclusion::Cancelled,
+            CiConclusion::Skipped,
+            CiConclusion::TimedOut,
+            CiConclusion::ActionRequired,
+            CiConclusion::Stale,
+        ] {
+            assert_eq!(CiConclusion::parse(c.as_str()), Some(c));
+            assert_eq!(serde_json::to_value(c).unwrap(), c.as_str());
+        }
+        for s in [CiSource::CheckRun, CiSource::CommitStatus] {
+            assert_eq!(CiSource::parse(s.as_str()), Some(s));
+        }
+        for c in [CiConclusion::Success, CiConclusion::Neutral, CiConclusion::Skipped] {
+            assert!(c.passed(), "{c:?}");
+        }
+        for c in [
+            CiConclusion::Failure,
+            CiConclusion::Cancelled,
+            CiConclusion::TimedOut,
+            CiConclusion::ActionRequired,
+            CiConclusion::Stale,
+        ] {
+            assert!(!c.passed(), "{c:?}");
+        }
+        assert_eq!(CiConclusion::parse("error"), None);
     }
 
     #[test]
