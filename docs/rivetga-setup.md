@@ -21,10 +21,12 @@ or pull requests. Installation tokens are narrowed further to one repository
 per request.
 
 ## Webhook events
-Subscribe to **Pull request**, **Push**, **Check run** and **Status**. GitHub sends `installation` and
+Subscribe to **Pull request**, **Pull request review**, **Push**, **Check
+run** and **Status**. GitHub sends `installation` and
 `installation_repositories` to every App without a subscription; Rivet uses
 them to know which repositories it may read. Check run and status
-events carry CI results into each passport. A push to a branch that
+events carry CI results into each passport. Pull request review events
+time reviews for `rivet flow`. A push to a branch that
 open pull requests target is indexed at once, to keep passports fast.
 
 ## Steps **(studio lead)**

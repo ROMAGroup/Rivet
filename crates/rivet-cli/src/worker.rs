@@ -163,6 +163,10 @@ fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEve
             DomainEvent::CiReported { installation_id, result } => {
                 ci_reported(store, forge, cfg, installation_id, &result, ev.seq)?
             }
+            DomainEvent::FlowMarked(mark) => {
+                store.record_flow(&mark, ev.seq)?;
+                format!("#{} {}", mark.number, mark.step.as_str())
+            }
             DomainEvent::InstallationChanged(change) => {
                 store.apply_installation(&change, ev.seq)?;
                 format!(

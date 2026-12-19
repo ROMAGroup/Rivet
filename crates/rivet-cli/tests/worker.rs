@@ -620,3 +620,57 @@ fn review_r33_the_worker_compares_with_an_open_changes_stored_symbols() {
     assert_eq!(got, [(6, rivet_core::finding::Confidence::High)], "{:#?}", p.collisions);
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[test]
+fn flow_autopsy_times_a_merged_change() {
+    let s = Setup::new("flow-autopsy");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    let pr = |action: &str, state: &str, merged_at: Option<&str>, updated: &str| {
+        let mut v: serde_json::Value = serde_json::from_slice(&pr_event(14, state, &s.base, &s.head, updated)).unwrap();
+        v["action"] = action.into();
+        v["pull_request"]["created_at"] = "2026-12-13T10:00:00Z".into();
+        v["pull_request"]["merged"] = merged_at.is_some().into();
+        v["pull_request"]["merged_at"] = merged_at.into();
+        serde_json::to_vec(&v).unwrap()
+    };
+    deliver(&store, "f1", "pull_request", &pr("opened", "open", None, "2026-12-13T10:00:00Z"));
+    deliver(
+        &store,
+        "f2",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("success"), "2026-12-13T10:20:00Z"),
+    );
+    let review = serde_json::to_vec(&serde_json::json!({
+        "action": "submitted", "review": { "submitted_at": "2026-12-13T11:00:00Z" },
+        "pull_request": { "number": 14 }, "repository": { "full_name": "roma/fixture" },
+    }))
+    .unwrap();
+    deliver(&store, "f3", "pull_request_review", &review);
+    deliver(
+        &store,
+        "f4",
+        "pull_request",
+        &pr("closed", "closed", Some("2026-12-13T13:00:00Z"), "2026-12-13T13:00:00Z"),
+    );
+    // A re-run on the merged head after the merge says nothing about how
+    // long CI held the merge up.
+    deliver(
+        &store,
+        "f5",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("success"), "2026-12-13T15:00:00Z"),
+    );
+    drain(&mut store, &forge, &cfg).unwrap();
+    assert_eq!(store.queue_counts().unwrap().dead, 0);
+
+    let r = rivet_cli::flow::report(&store, &repo).unwrap();
+    assert_eq!(r.changes.len(), 1, "{r:?}");
+    let c = &r.changes[0];
+    let min = 60_000;
+    assert_eq!((c.review_wait_ms, c.ci_time_ms, c.merge_wait_ms), (Some(60 * min), Some(20 * min), Some(120 * min)));
+    assert_eq!(c.slowest.as_deref(), Some("merge_wait"));
+    assert!(rivet_cli::flow::render_markdown(&r).contains("wait to merge **2.0 h**"));
+}
