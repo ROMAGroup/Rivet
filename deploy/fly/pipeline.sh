@@ -47,6 +47,12 @@ app="$(sed -n 's/^app *= *"\([a-z0-9-]*\)".*/\1/p' "$config" | head -n 1)"
 [ -n "$app" ] || refuse "no app name in $config"
 health_url="${HEALTH_URL:-https://$app.fly.dev/healthz}"
 
+# GitHub's setup-flyctl puts only `flyctl` on PATH; a desktop install also
+# has `fly`. Call whichever is there, by its full path.
+fly_cli="$(command -v flyctl || command -v fly || true)"
+[ -n "$fly_cli" ] || refuse "neither flyctl nor fly is on PATH"
+fly() { "$fly_cli" "$@"; }
+
 # Rivet must run on exactly one Machine (one SQLite store on one volume).
 machines() { fly machine list --app "$app" --json; }
 list="$(machines)" || fail "could not list Machines"
