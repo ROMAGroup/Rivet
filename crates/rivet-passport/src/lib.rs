@@ -223,6 +223,76 @@ pub fn apply_ci_history(p: &mut ChangePassport, samples: &[CiSample], opts: &Pas
     p.ci_risk = risk.into_iter().map(|(_, _, v)| v).collect();
 }
 
+/// What Rivet knows about one failed CI check on a change request's head,
+/// gathered from stored CI reports by the caller.
+#[derive(Debug, Clone)]
+pub struct FailureFacts {
+    /// Check name.
+    pub name: String,
+    /// How it ended on the head.
+    pub conclusion: CiConclusion,
+    /// Latest result of the same check on the base commit, if reported.
+    pub base: Option<CiConclusion>,
+    /// Passing reports of the same check on the head (re-runs).
+    pub passed_here: u32,
+    /// Other commits where the same check both passed and failed.
+    pub flaky_elsewhere: u32,
+}
+
+/// Commits with mixed results before a check counts as possibly flaky.
+const FLAKY_COMMITS: u32 = 2;
+
+/// Fills `ci_failures`: for each failed check, the most likely reason, in
+/// this order. It also passed on this commit: flaky. It fails on the base
+/// commit too: not this change. It flipped on other commits: possibly
+/// flaky. It passed on the base: likely this change. Otherwise unknown.
+pub fn explain_failures(p: &mut ChangePassport, facts: &[FailureFacts]) {
+    let base = &p.base_sha[..p.base_sha.len().min(12)];
+    p.ci_failures = facts
+        .iter()
+        .map(|f| {
+            let mut evidence = vec![];
+            let on_base = match f.base {
+                Some(c) => format!("`{}` on the base commit {base}: {}", f.name, c.as_str()),
+                None => format!("no `{}` result was reported on the base commit {base}", f.name),
+            };
+            evidence.push(Evidence::note(EvidenceKind::CiResult, on_base));
+            if f.passed_here > 0 {
+                evidence.push(Evidence::note(
+                    EvidenceKind::CiResult,
+                    format!("`{}` also passed {} time(s) on this commit", f.name, f.passed_here),
+                ));
+            }
+            if f.flaky_elsewhere > 0 {
+                evidence.push(Evidence::note(
+                    EvidenceKind::CiResult,
+                    format!("`{}` both passed and failed on {} other commit(s)", f.name, f.flaky_elsewhere),
+                ));
+            }
+            let (reason, confidence) = if f.passed_here > 0 {
+                ("Flaky: it both passed and failed on this commit.".to_string(), Confidence::High)
+            } else if f.base.is_some_and(|c| !c.passed()) {
+                ("Already failing on the base commit, so not caused by this change.".to_string(), Confidence::High)
+            } else if f.flaky_elsewhere >= FLAKY_COMMITS {
+                (
+                    format!("Possibly flaky: it both passed and failed on {} other commit(s).", f.flaky_elsewhere),
+                    Confidence::Medium,
+                )
+            } else if f.base.is_some() {
+                ("Passed on the base commit, so this change likely broke it.".to_string(), Confidence::Medium)
+            } else {
+                ("Cause unknown: no result on the base commit to compare with.".to_string(), Confidence::Low)
+            };
+            ValidationItem {
+                target: f.name.clone(),
+                reason: format!("{} ({})", reason, f.conclusion.as_str()),
+                confidence,
+                evidence,
+            }
+        })
+        .collect();
+}
+
 /// How many CI results in `completed_validation` did not pass. Reads the
 /// wording [`apply_ci`] writes, so the two stay together here.
 pub fn ci_not_passed(p: &ChangePassport) -> usize {
@@ -329,6 +399,7 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
         required_validation,
         completed_validation: vec![],
         ci_risk: vec![],
+        ci_failures: vec![],
         unknowns,
         stats: input.stats.clone(),
     };
@@ -739,6 +810,7 @@ mod ci_tests {
             required_validation: vec![],
             completed_validation: vec![],
             ci_risk: vec![],
+            ci_failures: vec![],
             unknowns: vec![Unknown { code: "ci-not-ingested".into(), summary: "x".into(), evidence: vec![] }],
             stats: PassportStats::default(),
         }
@@ -824,6 +896,30 @@ mod ci_tests {
         apply_ci_history(&mut p, &samples, &PassportOptions::default());
         assert_eq!(p.ci_risk[0].confidence, Confidence::Medium);
         assert_eq!(p.ci_risk[0].evidence.len(), 3, "a few examples, not all");
+    }
+
+    fn facts(base: Option<CiConclusion>, passed_here: u32, flaky_elsewhere: u32) -> FailureFacts {
+        FailureFacts { name: "test".into(), conclusion: CiConclusion::Failure, base, passed_here, flaky_elsewhere }
+    }
+
+    #[test]
+    fn failures_are_explained_in_order() {
+        let cases = [
+            (facts(Some(CiConclusion::Success), 1, 0), "Flaky: it both passed", Confidence::High),
+            (facts(Some(CiConclusion::Failure), 0, 5), "Already failing on the base", Confidence::High),
+            (facts(Some(CiConclusion::Success), 0, 2), "Possibly flaky", Confidence::Medium),
+            (facts(Some(CiConclusion::Success), 0, 1), "Passed on the base commit", Confidence::Medium),
+            (facts(None, 0, 0), "Cause unknown", Confidence::Low),
+        ];
+        for (f, want, confidence) in cases {
+            let mut p = passport();
+            explain_failures(&mut p, &[f]);
+            let got = &p.ci_failures[0];
+            assert!(got.reason.starts_with(want), "{}", got.reason);
+            assert!(got.reason.ends_with("(failure)"), "{}", got.reason);
+            assert_eq!(got.confidence, confidence, "{}", got.reason);
+            assert!(got.evidence[0].detail.contains("base commit"), "{:?}", got.evidence);
+        }
     }
 
     #[test]
@@ -1005,6 +1101,7 @@ mod tests {
             required_validation: vec![],
             completed_validation: vec![],
             ci_risk: vec![],
+            ci_failures: vec![],
             unknowns: vec![],
             stats: PassportStats::default(),
         };

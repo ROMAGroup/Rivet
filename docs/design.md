@@ -13,7 +13,7 @@ How Rivet is built, why, and what is built so far. For setup see
 | CI result ingestion (check runs, commit statuses) | Milestone 2 |
 | Push recording and base-branch indexing | Milestone 2 |
 | Adaptive Validation | Milestone 3: CI checks ranked by history |
-| Failure Forensics | Not built |
+| Failure Forensics | Milestone 4 |
 | Collision Radar | Not built (passport lists related open changes only) |
 | Flow Autopsy | Not built |
 | Agent-Aware Integration (MCP) | Not built |
@@ -125,6 +125,7 @@ base, so unrelated base-branch changes are excluded). Schema
 | `related_changes` | Other open change requests sharing files or modules |
 | `completed_validation` | Finished CI checks on the head commit, failures first, with their conclusion |
 | `ci_risk` | CI checks that failed on earlier changes to the same modules, highest failure rate first |
+| `ci_failures` | Each failed CI check with its likely cause: flaky, already failing on the base, or likely this change |
 | `constraints` | Always empty; the matching unknown says why |
 | `unknowns` | What Rivet could not determine, and why |
 
@@ -143,10 +144,24 @@ history is a lead, never proof. CI reports name checks (jobs), not
 tests, so ranking single tests needs test reports, which Rivet doesn't
 read.
 
+### Failure Forensics
+Every finished CI report is also logged in `ci_runs`, so a re-run that
+replaces a result in `ci_results` is not forgotten. For each failed check
+on a change request's head, the first that applies:
+1. It also passed on this commit: flaky (high confidence).
+2. It fails on the base commit too: not this change (high).
+3. It both passed and failed on 2 or more other commits: possibly flaky
+   (medium).
+4. It passed on the base commit: likely this change (medium).
+5. Otherwise the cause is unknown (low).
+The base is the merge base the passport compares against; its result is
+known when CI also runs on the base branch. A base result that arrives
+after the passport was published is used at the next refresh.
+
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and
 queue), `repositories`, `change_requests`, `analysis_cache`, `passports`,
-`ci_results`, `pushes`.
+`ci_results`, `ci_runs`, `pushes`.
 One database per deployment. One worker process per data directory: Git
 mirrors are not locked against a second worker.
 
@@ -168,7 +183,7 @@ mirrors are not locked against a second worker.
 | 1 | GitHub App, intake, index, Change Graph, Change Passport | Built |
 | 2 | CI status and check ingestion; push and base-branch re-indexing | Built |
 | 3 | Adaptive Validation: test selection from graph plus history | Built (history is per CI check; per-test history needs test reports) |
-| 4 | Failure Forensics: correlate failures with changes and flakiness | Planned |
+| 4 | Failure Forensics: correlate failures with changes and flakiness | Built |
 | 5 | Collision Radar: semantic conflicts between open changes | Planned |
 | 6 | Flow Autopsy: review and CI wait analysis | Planned |
 | 7 | MCP tools: `get_change_context`, `get_validation_plan`, `explain_finding`, `report_work_result` | Planned |

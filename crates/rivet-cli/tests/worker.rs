@@ -383,3 +383,67 @@ fn a_new_change_learns_which_checks_failed_on_earlier_ones() {
     // The earlier change's own passport does not list itself.
     assert!(store.passport(&repo, 11, &s.head).unwrap().unwrap().ci_risk.is_empty());
 }
+
+#[test]
+fn failed_checks_are_explained_against_the_base_and_reruns() {
+    let s = Setup::new("forensics");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    // main's CI: `test` passed, `lint` was already failing.
+    deliver(
+        &store,
+        "b1",
+        "check_run",
+        &check_run_event("test", &s.base, "completed", Some("success"), "2026-12-13T09:00:00Z"),
+    );
+    deliver(
+        &store,
+        "b2",
+        "check_run",
+        &check_run_event("lint", &s.base, "completed", Some("failure"), "2026-12-13T09:00:00Z"),
+    );
+    deliver(&store, "d1", "pull_request", &pr_event(13, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    // On the change: `test` fails, `lint` fails, `docs` fails, passes on a re-run, then fails again.
+    deliver(
+        &store,
+        "c1",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
+    deliver(
+        &store,
+        "c2",
+        "check_run",
+        &check_run_event("lint", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
+    deliver(
+        &store,
+        "c3",
+        "check_run",
+        &check_run_event("docs", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
+    deliver(
+        &store,
+        "c4",
+        "check_run",
+        &check_run_event("docs", &s.head, "completed", Some("success"), "2026-12-13T10:06:00Z"),
+    );
+    deliver(
+        &store,
+        "c5",
+        "check_run",
+        &check_run_event("docs", &s.head, "completed", Some("failure"), "2026-12-13T10:07:00Z"),
+    );
+    drain(&mut store, &forge, &cfg).unwrap();
+
+    let p = store.passport(&repo, 13, &s.head).unwrap().unwrap();
+    let why: std::collections::BTreeMap<&str, &str> =
+        p.ci_failures.iter().map(|v| (v.target.as_str(), v.reason.as_str())).collect();
+    assert!(why["test"].starts_with("Passed on the base commit"), "{why:?}");
+    assert!(why["lint"].starts_with("Already failing on the base commit"), "{why:?}");
+    assert!(why["docs"].starts_with("Flaky: it both passed and failed on this commit"), "{why:?}");
+    let last = forge.published.borrow().last().unwrap().summary.clone();
+    assert!(last.contains("### Why CI failed"), "{last}");
+}

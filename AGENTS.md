@@ -19,8 +19,10 @@ check run, RivetGA client. The passport also runs locally on any clone
 - Milestone 2: CI results (check runs, commit statuses) fill the passport;
   pushes are recorded and base branches indexed.
 - Milestone 3: CI checks ranked by their history on the same modules.
+- Milestone 4: each failed CI check explained: flaky, already failing on
+  the base, or likely this change.
 
-Milestones 4 to 7 are not built. Plan: [docs/design.md](docs/design.md).
+Milestones 5 to 7 are not built. Plan: [docs/design.md](docs/design.md).
 RivetGA is live and posts passports on installed repos. Host: Fly.io
 ([docs/fly.md](docs/fly.md)). The deploy token, `production` environment
 and `RIVET_DEPLOY` kill switch are set (studio lead, 2026-12-18), so

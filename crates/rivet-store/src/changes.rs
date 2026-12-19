@@ -334,6 +334,7 @@ mod tests {
             required_validation: vec![],
             completed_validation: vec![],
             ci_risk: vec![],
+            ci_failures: vec![],
             unknowns: vec![],
             stats: Default::default(),
         };
