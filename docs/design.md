@@ -11,6 +11,7 @@ How Rivet is built, why, and what is built so far. For setup see
 | Repository indexing and the Change Graph | Milestone 1 |
 | Change Passport, published as a Check run | Milestone 1 |
 | CI result ingestion (check runs, commit statuses) | Milestone 2 |
+| Push recording and base-branch indexing | Milestone 2 |
 | Adaptive Validation | Not built |
 | Failure Forensics | Not built |
 | Collision Radar | Not built (passport lists related open changes only) |
@@ -84,7 +85,12 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    running, its passport is refreshed with the results and published
    again: one update per round of CI. While checks run, or before any
    report arrives, the passport lists that as an unknown.
-9. `rivet reconcile` lists open pull requests through the API and applies
+9. A `push` is recorded in `pushes`. When the branch is the base of an
+   open change request, its new commit is fetched and indexed at once, so
+   the next passport against that branch reads every file from the cache.
+   A push to a change request's own branch needs nothing more: GitHub also
+   sends `pull_request` `synchronize`, which re-analyses it.
+10. `rivet reconcile` lists open pull requests through the API and applies
    them, to recover from deliveries missed while Rivet was down.
 
 ### Change Graph
@@ -128,7 +134,7 @@ at 200 items; hitting either adds an unknown.
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and
 queue), `repositories`, `change_requests`, `analysis_cache`, `passports`,
-`ci_results`.
+`ci_results`, `pushes`.
 One database per deployment. One worker process per data directory: Git
 mirrors are not locked against a second worker.
 
@@ -148,7 +154,7 @@ mirrors are not locked against a second worker.
 | Milestone | Scope | State |
 |-----------|-------|-------|
 | 1 | GitHub App, intake, index, Change Graph, Change Passport | Built |
-| 2 | CI status and check ingestion; push and base-branch re-indexing | CI ingestion built; pushes next |
+| 2 | CI status and check ingestion; push and base-branch re-indexing | Built |
 | 3 | Adaptive Validation: test selection from graph plus history | Planned |
 | 4 | Failure Forensics: correlate failures with changes and flakiness | Planned |
 | 5 | Collision Radar: semantic conflicts between open changes | Planned |
@@ -156,7 +162,6 @@ mirrors are not locked against a second worker.
 | 7 | MCP tools: `get_change_context`, `get_validation_plan`, `explain_finding`, `report_work_result` | Planned |
 
 Known gaps in milestone 1:
-- Push events are stored but don't trigger re-analysis.
 - Workspace packages whose `package.json` entry points at unbuilt output
   (`dist/`) stay unresolved.
 - Macro-generated modules and items aren't seen.

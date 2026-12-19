@@ -10,9 +10,11 @@ mod cache;
 mod changes;
 mod ci;
 mod events;
+mod pushes;
 
 pub use changes::ApplyOutcome;
 pub use events::{Appended, ClaimedEvent, FailOutcome, NewEvent, QueueCounts, RetryPolicy};
+pub use pushes::StoredPush;
 
 use rusqlite::{Connection, TransactionBehavior};
 use std::path::Path;
@@ -43,8 +45,11 @@ pub enum StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Numbered schema migrations. Append only.
-const MIGRATIONS: &[(i64, &str)] =
-    &[(1, include_str!("migrations/0001_initial.sql")), (2, include_str!("migrations/0002_ci_results.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("migrations/0001_initial.sql")),
+    (2, include_str!("migrations/0002_ci_results.sql")),
+    (3, include_str!("migrations/0003_pushes.sql")),
+];
 
 /// A connection to the Rivet database. Not shared between threads: open
 /// one per thread; SQLite's WAL mode lets them work side by side.
@@ -168,7 +173,9 @@ mod tests {
             let store = Store::open(&path).unwrap();
             store
                 .conn
-                .execute_batch("DROP TABLE ci_results; DELETE FROM schema_migrations WHERE version > 1;")
+                .execute_batch(
+                    "DROP TABLE ci_results; DROP TABLE pushes; DELETE FROM schema_migrations WHERE version > 1;",
+                )
                 .unwrap();
             store.conn.execute("INSERT INTO repositories VALUES ('github:roma/fixture', 42, 1, 1)", []).unwrap();
             assert_eq!(store.schema_version().unwrap(), 1);

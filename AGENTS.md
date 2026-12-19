@@ -14,8 +14,8 @@ This file is the single source of truth for agent instructions in this repo.
 
 ## Status
 Milestone 1 works: event intake, index, Change Graph, Change Passport as a
-check run, RivetGA client. Milestone 2 so far: CI results (check runs,
-commit statuses) fill the passport. The passport also runs locally on any
+check run, RivetGA client. Milestone 2: CI results (check runs, commit
+statuses) fill the passport; pushes are recorded and base branches indexed. The passport also runs locally on any
 clone (README, "Use it today"). Milestones 3 to 7 are not built. Plan:
 [docs/design.md](docs/design.md).
 RivetGA is live and posts passports on installed repos. Host: Fly.io
