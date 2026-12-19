@@ -9,7 +9,7 @@ mod markdown;
 
 pub use markdown::render_markdown;
 
-use rivet_core::event::{CiResult, CiSource};
+use rivet_core::event::{CiConclusion, CiResult, CiSource};
 use rivet_core::finding::{Confidence, Evidence, EvidenceKind};
 use rivet_core::passport::*;
 use rivet_core::repo::RepoKey;
@@ -141,7 +141,10 @@ pub fn ci_not_passed(p: &ChangePassport) -> usize {
     p.completed_validation
         .iter()
         .filter(|v| v.evidence.iter().any(|e| e.kind == EvidenceKind::CiResult))
-        .filter(|v| !v.reason.ends_with(" concluded success"))
+        .filter(|v| {
+            let conclusion = v.reason.rsplit(" concluded ").next().and_then(CiConclusion::parse);
+            !conclusion.is_some_and(CiConclusion::passed)
+        })
         .count()
 }
 
@@ -665,6 +668,23 @@ mod ci_tests {
 
     fn codes(p: &ChangePassport) -> Vec<&str> {
         p.unknowns.iter().map(|u| u.code.as_str()).collect()
+    }
+
+    #[test]
+    fn skipped_and_neutral_checks_are_not_counted_as_failures() {
+        // Conditional CI jobs (Dashboard's server/web/guide jobs) conclude
+        // `skipped` on most PRs. They did not fail, so the title must not
+        // say they "did not pass" and they must not sort with failures.
+        let mut p = passport();
+        let results = [
+            ci("a-skipped", Some(CiConclusion::Skipped)),
+            ci("b-neutral", Some(CiConclusion::Neutral)),
+            ci("c-success", Some(CiConclusion::Success)),
+            ci("z-failure", Some(CiConclusion::Failure)),
+        ];
+        apply_ci(&mut p, &results, &PassportOptions::default());
+        assert_eq!(ci_not_passed(&p), 1, "only the failure did not pass");
+        assert_eq!(p.completed_validation[0].target, "z-failure", "the one failure is listed first");
     }
 
     #[test]

@@ -174,9 +174,11 @@ impl CiConclusion {
         })
     }
 
-    /// True when the check counts as passed: only `success`.
+    /// True when the check did not fail: `success`, `neutral` or `skipped`.
+    /// Conditional jobs conclude `skipped` on most changes; that is not a
+    /// failure.
     pub fn passed(self) -> bool {
-        self == CiConclusion::Success
+        matches!(self, CiConclusion::Success | CiConclusion::Neutral | CiConclusion::Skipped)
     }
 }
 
@@ -271,7 +273,18 @@ mod tests {
         for s in [CiSource::CheckRun, CiSource::CommitStatus] {
             assert_eq!(CiSource::parse(s.as_str()), Some(s));
         }
-        assert!(CiConclusion::Success.passed() && !CiConclusion::Neutral.passed());
+        for c in [CiConclusion::Success, CiConclusion::Neutral, CiConclusion::Skipped] {
+            assert!(c.passed(), "{c:?}");
+        }
+        for c in [
+            CiConclusion::Failure,
+            CiConclusion::Cancelled,
+            CiConclusion::TimedOut,
+            CiConclusion::ActionRequired,
+            CiConclusion::Stale,
+        ] {
+            assert!(!c.passed(), "{c:?}");
+        }
         assert_eq!(CiConclusion::parse("error"), None);
     }
 

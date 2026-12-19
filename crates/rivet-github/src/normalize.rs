@@ -391,6 +391,20 @@ mod tests {
     }
 
     #[test]
+    fn commit_statuses_with_bad_commit_ids_are_rejected() {
+        for sha in ["--upload-pack=x".to_string(), "a".repeat(11), "\u{e9}".repeat(20)] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "installation": { "id": 7 },
+                "repository": { "full_name": "roma/fixture" },
+                "sha": sha, "context": "ci/legacy", "state": "success",
+                "updated_at": "2026-12-19T10:00:00Z",
+            }))
+            .unwrap();
+            assert!(normalize("status", &body).is_err(), "{sha}");
+        }
+    }
+
+    #[test]
     fn ref_names_are_checked() {
         for bad in ["", "-x", "a..b", "a b", "a~1", "a:b", "x\u{7}"] {
             assert!(check_ref("push", "ref", bad).is_err(), "{bad:?}");
