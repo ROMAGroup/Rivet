@@ -14,7 +14,10 @@ use rivet_github::app::{AppClient, CheckRun};
 use rivet_index::git::GitRepo;
 use rivet_index::mirror::FetchAuth;
 use rivet_index::{IndexOptions, index_commit};
-use rivet_passport::{OpenChange, PassportInput, PassportOptions, apply_ci, ci_not_passed, compute, render_markdown};
+use rivet_passport::{
+    CiSample, OpenChange, PassportInput, PassportOptions, apply_ci, apply_ci_history, ci_not_passed, compute,
+    render_markdown,
+};
 use rivet_store::Store;
 use rivet_store::{ApplyOutcome, ClaimedEvent, FailOutcome, RetryPolicy};
 use std::path::PathBuf;
@@ -211,6 +214,24 @@ fn open_mirror(cfg: &WorkerConfig, repo: &RepoKey) -> Result<GitRepo> {
     GitRepo::open_or_init_bare(&dir).context("opening mirror")
 }
 
+/// Earlier change requests Adaptive Validation learns from.
+const HISTORY_CHANGES: usize = 300;
+
+/// The latest analysed head of recent change requests, with how CI ended
+/// on it.
+fn ci_samples(store: &Store, repo: &RepoKey) -> Result<Vec<CiSample>> {
+    let mut out = Vec::new();
+    for p in store.recent_passports(repo, HISTORY_CHANGES)? {
+        let Some(number) = p.number else { continue };
+        let results = ci_for(store, repo, &p.head_sha)?;
+        if results.is_empty() {
+            continue;
+        }
+        out.push(CiSample { number, modules: p.changed_files.iter().map(|f| f.module.clone()).collect(), results });
+    }
+    Ok(out)
+}
+
 /// CI results for a commit, without Rivet's own check run.
 fn ci_for(store: &Store, repo: &RepoKey, head_sha: &str) -> Result<Vec<CiResult>> {
     Ok(store.ci_results(repo, head_sha)?.into_iter().filter(|r| r.name != CHECK_NAME).collect())
@@ -303,6 +324,7 @@ pub fn analyse(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, state: &Cha
     }
     let mut passport = build_passport(store, cfg, state, &repo, &base)?;
     apply_ci(&mut passport, &ci_for(store, &state.repo, &state.head_sha)?, &cfg.passport);
+    apply_ci_history(&mut passport, &ci_samples(store, &state.repo)?, &cfg.passport);
     let run = check_run(&passport);
     // Publish first, then save: the saved passport is what marks this head
     // as done, so a failed publish is retried (recomputing is cheap, the

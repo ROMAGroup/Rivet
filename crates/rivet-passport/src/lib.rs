@@ -135,6 +135,94 @@ pub fn apply_ci(p: &mut ChangePassport, results: &[CiResult], opts: &PassportOpt
     }
 }
 
+/// An earlier change request and how CI ended on its analysed head.
+#[derive(Debug, Clone)]
+pub struct CiSample {
+    /// Its number.
+    pub number: u64,
+    /// Modules it changed.
+    pub modules: BTreeSet<String>,
+    /// CI results on its head, without Rivet's own check run.
+    pub results: Vec<CiResult>,
+}
+
+/// Earlier changes needed before a check's history counts as more than a
+/// hint.
+const HISTORY_FOR_MEDIUM: u32 = 5;
+
+/// Fills `ci_risk`: CI checks that failed on earlier change requests that
+/// touched the same modules as this one, ranked by how often. A check that
+/// never failed there is not listed. This is history, not proof: the
+/// confidence is low until a check has run on enough comparable changes.
+pub fn apply_ci_history(p: &mut ChangePassport, samples: &[CiSample], opts: &PassportOptions) {
+    let mine: BTreeSet<&str> = p.changed_files.iter().map(|f| f.module.as_str()).collect();
+    #[derive(Default)]
+    struct Tally {
+        runs: u32,
+        fails: u32,
+        examples: Vec<Evidence>,
+    }
+    let mut by_check: BTreeMap<&str, Tally> = BTreeMap::new();
+    for sample in samples.iter().filter(|s| Some(s.number) != p.number) {
+        let shared: Vec<&str> = sample.modules.iter().map(String::as_str).filter(|m| mine.contains(m)).collect();
+        if shared.is_empty() {
+            continue;
+        }
+        // One verdict per check per change: a check run and a commit status
+        // can share a name, and a change counts once. Any finished failure
+        // wins; a check still running there is not a run.
+        let mut verdicts: BTreeMap<&str, CiConclusion> = BTreeMap::new();
+        for r in &sample.results {
+            let Some(c) = r.conclusion else { continue };
+            verdicts
+                .entry(r.name.as_str())
+                .and_modify(|v| {
+                    if v.passed() && !c.passed() {
+                        *v = c;
+                    }
+                })
+                .or_insert(c);
+        }
+        for (name, c) in verdicts {
+            let t = by_check.entry(name).or_default();
+            t.runs += 1;
+            if !c.passed() {
+                t.fails += 1;
+                if t.examples.len() < 3 {
+                    t.examples.push(Evidence::note(
+                        EvidenceKind::ChangeRequest,
+                        format!("#{} changed {}; `{name}` concluded {}", sample.number, shared.join(", "), c.as_str()),
+                    ));
+                }
+            }
+        }
+    }
+    let mut risk: Vec<(u32, u32, ValidationItem)> = by_check
+        .into_iter()
+        .filter(|(_, t)| t.fails > 0)
+        .map(|(name, t)| {
+            let confidence = if t.runs >= HISTORY_FOR_MEDIUM { Confidence::Medium } else { Confidence::Low };
+            let item = ValidationItem {
+                target: name.to_string(),
+                reason: format!("failed on {} of {} earlier change(s) to the same module(s)", t.fails, t.runs),
+                confidence,
+                evidence: t.examples,
+            };
+            (t.fails, t.runs, item)
+        })
+        .collect();
+    // Highest failure rate first (compared without division), then most
+    // failures, then name.
+    risk.sort_by(|a, b| {
+        (u64::from(b.0) * u64::from(a.1))
+            .cmp(&(u64::from(a.0) * u64::from(b.1)))
+            .then(b.0.cmp(&a.0))
+            .then(a.2.target.cmp(&b.2.target))
+    });
+    risk.truncate(opts.max_items);
+    p.ci_risk = risk.into_iter().map(|(_, _, v)| v).collect();
+}
+
 /// How many CI results in `completed_validation` did not pass. Reads the
 /// wording [`apply_ci`] writes, so the two stay together here.
 pub fn ci_not_passed(p: &ChangePassport) -> usize {
@@ -240,6 +328,7 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
         constraints: vec![],
         required_validation,
         completed_validation: vec![],
+        ci_risk: vec![],
         unknowns,
         stats: input.stats.clone(),
     };
@@ -649,6 +738,7 @@ mod ci_tests {
             constraints: vec![],
             required_validation: vec![],
             completed_validation: vec![],
+            ci_risk: vec![],
             unknowns: vec![Unknown { code: "ci-not-ingested".into(), summary: "x".into(), evidence: vec![] }],
             stats: PassportStats::default(),
         }
@@ -670,6 +760,72 @@ mod ci_tests {
         p.unknowns.iter().map(|u| u.code.as_str()).collect()
     }
 
+    fn sample(number: u64, modules: &[&str], results: Vec<CiResult>) -> CiSample {
+        CiSample { number, modules: modules.iter().map(|m| m.to_string()).collect(), results }
+    }
+
+    #[test]
+    fn history_ranks_checks_that_failed_on_changes_to_the_same_modules() {
+        let mut p = passport();
+        p.changed_files = vec![ChangedFile {
+            path: "crates/store/src/lib.rs".into(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            language: Some("rust".into()),
+            module: "store".into(),
+            is_test: false,
+            lines_added: 1,
+            lines_removed: 0,
+        }];
+        let ok = |n| ci(n, Some(CiConclusion::Success));
+        let bad = |n| ci(n, Some(CiConclusion::Failure));
+        let samples = vec![
+            sample(2, &["store"], vec![bad("test"), ok("lint"), ok("docs")]),
+            sample(3, &["store", "cli"], vec![bad("test"), bad("lint")]),
+            sample(4, &["store"], vec![ok("test"), ok("lint"), ci("slow", None)]),
+            // Another module: does not count.
+            sample(5, &["web"], vec![bad("web-test")]),
+            // This change itself: does not count.
+            sample(1, &["store"], vec![bad("self")]),
+        ];
+        apply_ci_history(&mut p, &samples, &PassportOptions::default());
+        let got: Vec<(&str, &str)> = p.ci_risk.iter().map(|v| (v.target.as_str(), v.reason.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("test", "failed on 2 of 3 earlier change(s) to the same module(s)"),
+                ("lint", "failed on 1 of 3 earlier change(s) to the same module(s)"),
+            ]
+        );
+        assert_eq!(p.ci_risk[0].confidence, Confidence::Low, "three samples is only a hint");
+        // `docs` ran on a comparable change and never failed: not listed.
+        assert!(!p.ci_risk.iter().any(|v| v.target == "docs"));
+        apply_ci_history(&mut p, &samples, &PassportOptions { max_items: 1, ..PassportOptions::default() });
+        assert_eq!(p.ci_risk.len(), 1, "cut to the list limit, highest risk kept");
+        assert_eq!(p.ci_risk[0].target, "test");
+        assert!(p.ci_risk[0].evidence[0].detail.starts_with("#2 changed store"));
+    }
+
+    #[test]
+    fn enough_history_raises_confidence() {
+        let mut p = passport();
+        p.changed_files = vec![ChangedFile {
+            path: "a.rs".into(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            language: None,
+            module: "m".into(),
+            is_test: false,
+            lines_added: 1,
+            lines_removed: 0,
+        }];
+        let samples: Vec<CiSample> =
+            (10..15).map(|n| sample(n, &["m"], vec![ci("t", Some(CiConclusion::Failure))])).collect();
+        apply_ci_history(&mut p, &samples, &PassportOptions::default());
+        assert_eq!(p.ci_risk[0].confidence, Confidence::Medium);
+        assert_eq!(p.ci_risk[0].evidence.len(), 3, "a few examples, not all");
+    }
+
     #[test]
     fn skipped_and_neutral_checks_are_not_counted_as_failures() {
         // Conditional CI jobs (Dashboard's server/web/guide jobs) conclude
@@ -685,6 +841,61 @@ mod ci_tests {
         apply_ci(&mut p, &results, &PassportOptions::default());
         assert_eq!(ci_not_passed(&p), 1, "only the failure did not pass");
         assert_eq!(p.completed_validation[0].target, "z-failure", "the one failure is listed first");
+    }
+
+    #[test]
+    fn review_r31_a_check_counts_once_per_earlier_change() {
+        // A check run and a commit status can share a name (ci_results keys
+        // on source and name). The reason counts changes, so one change is
+        // one run however many results it reported under that name.
+        let mut p = one_file_passport();
+        let status = CiResult { source: CiSource::CommitStatus, ..ci("test", Some(CiConclusion::Failure)) };
+        let samples = vec![sample(7, &["m"], vec![ci("test", Some(CiConclusion::Failure)), status])];
+        apply_ci_history(&mut p, &samples, &PassportOptions::default());
+        assert_eq!(p.ci_risk[0].reason, "failed on 1 of 1 earlier change(s) to the same module(s)");
+        assert_eq!(p.ci_risk[0].evidence.len(), 1);
+    }
+
+    #[test]
+    fn review_r31_running_checks_are_not_counted_as_runs() {
+        let mut p = one_file_passport();
+        let samples = vec![
+            sample(7, &["m"], vec![ci("test", Some(CiConclusion::Failure))]),
+            sample(8, &["m"], vec![ci("test", None)]),
+        ];
+        apply_ci_history(&mut p, &samples, &PassportOptions::default());
+        assert_eq!(p.ci_risk[0].reason, "failed on 1 of 1 earlier change(s) to the same module(s)");
+    }
+
+    #[test]
+    fn equal_rates_rank_more_failures_first_and_any_non_pass_counts() {
+        let mut p = one_file_passport();
+        let bad = |n| ci(n, Some(CiConclusion::Failure));
+        let samples = vec![
+            // `few`: 1 of 1; `many`: 2 of 2, so the same rate with more failures.
+            sample(7, &["m"], vec![bad("few"), bad("many")]),
+            sample(8, &["m"], vec![bad("many")]),
+            // A cancelled or timed-out run did not pass either.
+            sample(9, &["m"], vec![ci("deploy", Some(CiConclusion::Cancelled))]),
+        ];
+        apply_ci_history(&mut p, &samples, &PassportOptions::default());
+        let got: Vec<&str> = p.ci_risk.iter().map(|v| v.target.as_str()).collect();
+        assert_eq!(got, ["many", "deploy", "few"]);
+    }
+
+    fn one_file_passport() -> ChangePassport {
+        let mut p = passport();
+        p.changed_files = vec![ChangedFile {
+            path: "a.rs".into(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            language: None,
+            module: "m".into(),
+            is_test: false,
+            lines_added: 1,
+            lines_removed: 0,
+        }];
+        p
     }
 
     #[test]
@@ -779,6 +990,7 @@ mod tests {
             constraints: vec![],
             required_validation: vec![],
             completed_validation: vec![],
+            ci_risk: vec![],
             unknowns: vec![],
             stats: PassportStats::default(),
         };

@@ -43,6 +43,9 @@ pub fn render_markdown(p: &ChangePassport) -> String {
         format!("`{}`: {} ({:?} confidence)", code(&v.target), md(&v.reason), v.confidence)
     });
     section(&mut s, "CI results", &p.completed_validation, |v| format!("`{}`: {}", code(&v.target), md(&v.reason)));
+    section(&mut s, "CI checks at risk", &p.ci_risk, |v| {
+        format!("`{}`: {} ({:?} confidence)", code(&v.target), md(&v.reason), v.confidence)
+    });
     section(&mut s, "Related open changes", &p.related_changes, |r| {
         let shared = if r.shared_paths.is_empty() {
             format!("same module(s): {}", r.shared_modules.join(", "))
@@ -169,6 +172,7 @@ mod tests {
             constraints: vec![],
             required_validation: vec![],
             completed_validation: vec![],
+            ci_risk: vec![],
             unknowns: vec![],
             stats: PassportStats::default(),
         }
