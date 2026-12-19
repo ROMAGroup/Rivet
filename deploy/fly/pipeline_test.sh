@@ -10,7 +10,8 @@ trap 'rm -rf "$work"' EXIT
 S="$work/state"
 mkdir -p "$work/bin" "$S" "$work/repo"
 
-cat > "$work/bin/fly" <<'STUB'
+# The stub is installed as `flyctl` only, as GitHub's setup-flyctl does.
+cat > "$work/bin/flyctl" <<'STUB'
 #!/bin/bash
 # Pretend Fly: one app, Machines described by files in $S.
 echo "fly $*" >> "$S/calls"
@@ -56,7 +57,18 @@ grep -qx "$l" "$S/flaky" 2>/dev/null && [ "$p" -eq 2 ] && exit 22   # down once,
 grep -qx "$l" "$S/slow" 2>/dev/null && [ "$p" -eq 1 ] && exit 22    # not up at the first answer
 echo ok
 STUB
-chmod 755 "$work/bin/fly" "$work/bin/curl"
+chmod 755 "$work/bin/flyctl" "$work/bin/curl"
+# Other PATH layouts: only `fly` (a desktop install), and neither.
+mkdir -p "$work/fly-only" "$work/no-fly"
+ln -s "$work/bin/flyctl" "$work/fly-only/fly"
+ln -s "$work/bin/curl" "$work/fly-only/curl"
+ln -s "$work/bin/curl" "$work/no-fly/curl"
+# The system PATH without any directory holding a real fly or flyctl, so a
+# test never reaches Fly.
+sys_path="$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do
+    [ -e "$d/fly" ] || [ -e "$d/flyctl" ] || printf '%s:' "$d"
+done)"
+sys_path="${sys_path%:}"
 
 # Commits: c1 running, c2 a code change that also edits fly.toml, c3 a
 # schema migration, c4 a plain change on top of c3.
@@ -101,7 +113,7 @@ reset() {
 # run <commit to deploy> [main tip] [extra VAR=value ...]
 run() {
     local sha="$1" tip="${2:-$1}"; shift 2 2>/dev/null || shift
-    env -i PATH="$work/bin:$PATH" HOME="$work" S="$S" \
+    env -i PATH="${BIN:-$work/bin}:$sys_path" HOME="$work" S="$S" \
         RIVET_DEPLOY=on FLY_API_TOKEN=tok-do-not-print DEPLOY_SHA="$sha" MAIN_REF="$tip" \
         PROBE_TRIES=2 PROBE_PAUSE=0 SETTLE_SECONDS=0 "$@" \
         bash "$pipeline" > "$work/out" 2>&1
@@ -118,6 +130,11 @@ reset "$c1"; run "$c2" "$c2" FLY_API_TOKEN=
 check "no token: refused, Fly never called" '[ $code = 2 ] && [ ! -s "$S/calls" ]'
 reset "$c1"; run "abc" "$c2"
 check "short commit id: refused" '[ $code = 2 ] && [ ! -s "$S/calls" ]'
+
+reset "$c1"; BIN="$work/no-fly" run "$c2"
+check "neither flyctl nor fly on PATH: refused, nothing deployed" '[ $code = 2 ] && [ ! -s "$S/calls" ] && [ "$(running)" = "$c1" ]'
+reset "$c1"; BIN="$work/fly-only" run "$c2"
+check "only fly on PATH (desktop install): deployed" '[ $code = 0 ] && [ "$(running)" = "$c2" ] && [ "$(deploys)" = 1 ]'
 
 reset "$c1"; run "$c2" "$c4"
 check "not the tip of main: skipped, nothing deployed" '[ $code = 0 ] && [ "$(running)" = "$c1" ] && [ ! -s "$S/calls" ]'
