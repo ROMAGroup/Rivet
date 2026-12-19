@@ -802,3 +802,85 @@ fn review_r34_the_report_is_newest_merge_first_and_counts_untimed_changes() {
     assert_eq!(md.lines().filter(|l| l.starts_with("| 1")).count(), 20, "newest 20 rows:\n{md}");
     assert!(!md.contains("| 100 |") && !md.contains("| 101 |"), "{md}");
 }
+
+#[test]
+fn agents_read_context_and_report_results_over_mcp() {
+    use rivet_cli::mcp::handle;
+    let s = Setup::new("mcp");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    deliver(&store, "d1", "pull_request", &pr_event(15, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    deliver(
+        &store,
+        "c1",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
+    drain(&mut store, &forge, &cfg).unwrap();
+
+    let rpc = |id: u32, method: &str, params: serde_json::Value| -> serde_json::Value {
+        let line = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
+        serde_json::from_str(&handle(&store, &line).expect("a request gets an answer")).unwrap()
+    };
+    let call = |id: u32, name: &str, args: serde_json::Value| -> (bool, String) {
+        let r = rpc(id, "tools/call", serde_json::json!({ "name": name, "arguments": args }));
+        let result = &r["result"];
+        (result["isError"].as_bool().unwrap(), result["content"][0]["text"].as_str().unwrap().to_string())
+    };
+
+    let init = rpc(1, "initialize", serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {} }));
+    assert_eq!(init["result"]["serverInfo"]["name"], "rivet");
+    assert!(handle(&store, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    let names: Vec<String> = rpc(2, "tools/list", serde_json::json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["get_change_context", "get_validation_plan", "explain_finding", "report_work_result"]);
+
+    let change = serde_json::json!({ "repo": "github:roma/fixture", "number": 15 });
+    let (err, text) = call(3, "get_change_context", change.clone());
+    assert!(!err, "{text}");
+    let p: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(p["schema"], "rivet.change-passport/1");
+    let (err, text) = call(4, "get_validation_plan", change.clone());
+    assert!(!err, "{text}");
+    let plan: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(plan["run"][0]["target"], "tests/store.rs");
+    assert_eq!(plan["ci_on_head"][0]["conclusion"], "failure");
+    assert!(plan["ci_failures"][0]["reason"].as_str().unwrap().contains("Cause unknown"));
+
+    let (err, text) = call(5, "explain_finding", serde_json::json!({ "code": "ci-pending" }));
+    assert!(!err && text.contains("had not finished"), "{text}");
+    let (err, text) = call(6, "explain_finding", serde_json::json!({ "code": "nope" }));
+    assert!(err && text.contains("known:"), "{text}");
+
+    let mut report = change.clone();
+    report["agent"] = "test agent".into();
+    report["outcome"] = "partial".into();
+    report["summary"] = "ran tests/store.rs; test still fails".into();
+    let (err, text) = call(7, "report_work_result", report.clone());
+    assert!(!err, "{text}");
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    assert_eq!(store.work_results(&repo, 15).unwrap()[0].outcome, "partial");
+    // A later agent sees the reported result with the change's context.
+    let (err, text) = call(13, "get_change_context", change.clone());
+    assert!(!err, "{text}");
+    let ctx: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(ctx["schema"], "rivet.change-passport/1");
+    assert_eq!(ctx["work_results"][0]["summary"], "ran tests/store.rs; test still fails");
+
+    // Bad input is an error the agent can read, never a crash.
+    report["outcome"] = "great".into();
+    let (err, text) = call(8, "report_work_result", report);
+    assert!(err && text.contains("must be one of success, failure, partial"), "{text}");
+    assert_eq!(store.work_results(&repo, 15).unwrap().len(), 1, "nothing stored for a bad outcome");
+    assert!(call(9, "get_change_context", serde_json::json!({ "repo": "nope", "number": 15 })).0);
+    assert!(call(10, "get_change_context", serde_json::json!({ "repo": "github:roma/fixture", "number": 99 })).0);
+    assert!(call(11, "no_such_tool", serde_json::json!({})).0);
+    assert_eq!(rpc(12, "resources/list", serde_json::json!({}))["error"]["code"], -32601);
+    let bad: serde_json::Value = serde_json::from_str(&handle(&store, "{not json").unwrap()).unwrap();
+    assert_eq!(bad["error"]["code"], -32700);
+}

@@ -3,5 +3,6 @@
 
 pub mod flow;
 pub mod local;
+pub mod mcp;
 pub mod serve;
 pub mod worker;

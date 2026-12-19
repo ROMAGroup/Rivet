@@ -16,7 +16,7 @@ How Rivet is built, why, and what is built so far. For setup see
 | Failure Forensics | Milestone 4 |
 | Collision Radar | Milestone 5: symbol-level collisions between open changes |
 | Flow Autopsy | Milestone 6: `rivet flow` |
-| Agent-Aware Integration (MCP) | Not built |
+| Agent-Aware Integration (MCP) | Milestone 7: `rivet mcp` |
 
 Milestone 1 arrives as a stack of PRs; this table is true once they merge.
 
@@ -207,10 +207,25 @@ Medians take the upper middle value when the count is even; the Markdown
 table shows the newest 20 change requests. A stage Rivet didn't see is left
 untimed and counted as unknown.
 
+### Agent-Aware Integration
+`rivet mcp --db FILE` is an MCP server on stdio (JSON-RPC 2.0, one
+message per line, protocol `2025-06-18`), over the database the worker
+fills:
+- `get_change_context`: the latest passport of a pull request, with the
+  work results agents reported on it (`work_results`, oldest first).
+- `get_validation_plan`: tests to run, CI checks to watch, how CI ended on
+  the head and why checks failed.
+- `explain_finding`: what a passport field or unknown code means and what
+  to do about it.
+- `report_work_result`: an agent records what it did (success, failure or
+  partial, with a summary) in `work_results`. Nothing goes to GitHub.
+Bad input comes back as a tool error, never a crash. The server only
+reads, apart from that one append.
+
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and
 queue), `repositories`, `change_requests`, `analysis_cache`, `passports`,
-`ci_results`, `ci_runs`, `pushes`, `flow_marks`.
+`ci_results`, `ci_runs`, `pushes`, `flow_marks`, `work_results`.
 One database per deployment. One worker process per data directory: Git
 mirrors are not locked against a second worker.
 
@@ -235,7 +250,7 @@ mirrors are not locked against a second worker.
 | 4 | Failure Forensics: correlate failures with changes and flakiness | Built |
 | 5 | Collision Radar: semantic conflicts between open changes | Built (file-level imports, symbol-level changes) |
 | 6 | Flow Autopsy: review and CI wait analysis | Built |
-| 7 | MCP tools: `get_change_context`, `get_validation_plan`, `explain_finding`, `report_work_result` | Planned |
+| 7 | MCP tools: `get_change_context`, `get_validation_plan`, `explain_finding`, `report_work_result` | Built |
 
 Known gaps in milestone 1:
 - Workspace packages whose `package.json` entry points at unbuilt output

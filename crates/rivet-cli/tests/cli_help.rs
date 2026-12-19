@@ -29,7 +29,8 @@ fn run(args: &[&str]) -> (bool, String, String) {
 
 #[test]
 fn every_command_prints_usage_on_help() {
-    for cmd in ["serve", "worker", "reconcile", "status", "requeue-dead", "index", "passport", "flow", "version"] {
+    for cmd in ["serve", "worker", "reconcile", "status", "requeue-dead", "index", "passport", "flow", "mcp", "version"]
+    {
         for flag in ["--help", "-h"] {
             let (ok, out, err) = run(&[cmd, flag]);
             assert!(ok, "rivet {cmd} {flag} failed: {err}");

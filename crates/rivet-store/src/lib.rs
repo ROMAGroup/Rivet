@@ -12,10 +12,12 @@ mod ci;
 mod events;
 mod flow;
 mod pushes;
+mod work;
 
 pub use changes::ApplyOutcome;
 pub use events::{Appended, ClaimedEvent, FailOutcome, NewEvent, QueueCounts, RetryPolicy};
 pub use pushes::StoredPush;
+pub use work::{OUTCOMES, WorkResult};
 
 use rusqlite::{Connection, TransactionBehavior};
 use std::path::Path;
@@ -52,6 +54,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("migrations/0003_pushes.sql")),
     (4, include_str!("migrations/0004_ci_runs.sql")),
     (5, include_str!("migrations/0005_flow_marks.sql")),
+    (6, include_str!("migrations/0006_work_results.sql")),
 ];
 
 /// A connection to the Rivet database. Not shared between threads: open
@@ -177,7 +180,7 @@ mod tests {
             store
                 .conn
                 .execute_batch(
-                    "DROP TABLE ci_results; DROP TABLE pushes; DROP TABLE ci_runs; DROP TABLE flow_marks; DELETE FROM schema_migrations WHERE version > 1;",
+                    "DROP TABLE ci_results; DROP TABLE pushes; DROP TABLE ci_runs; DROP TABLE flow_marks; DROP TABLE work_results; DELETE FROM schema_migrations WHERE version > 1;",
                 )
                 .unwrap();
             store.conn.execute("INSERT INTO repositories VALUES ('github:roma/fixture', 42, 1, 1)", []).unwrap();
