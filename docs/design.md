@@ -10,6 +10,7 @@ How Rivet is built, why, and what is built so far. For setup see
 | GitHub integration and durable event intake | Milestone 1 |
 | Repository indexing and the Change Graph | Milestone 1 |
 | Change Passport, published as a Check run | Milestone 1 |
+| CI result ingestion (check runs, commit statuses) | Milestone 2 |
 | Adaptive Validation | Not built |
 | Failure Forensics | Not built |
 | Collision Radar | Not built (passport lists related open changes only) |
@@ -76,7 +77,14 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    Publishing before saving means a failed publish is retried.
 7. Failures back off exponentially (5 s doubling to 15 min, 6 attempts),
    then the event is marked `dead`. `rivet requeue-dead` retries them.
-8. `rivet reconcile` lists open pull requests through the API and applies
+8. A `check_run` or `status` delivery stores that check's latest state
+   for its commit (ordered like change requests, so a late "running"
+   report never undoes a finished one). Rivet's own check run is ignored.
+   Once no check on an open change request's analysed head is still
+   running, its passport is refreshed with the results and published
+   again: one update per round of CI. While checks run, or before any
+   report arrives, the passport lists that as an unknown.
+9. `rivet reconcile` lists open pull requests through the API and applies
    them, to recover from deliveries missed while Rivet was down.
 
 ### Change Graph
@@ -109,7 +117,8 @@ base, so unrelated base-branch changes are excluded). Schema
 | `affected_modules` | Modules containing changed or downstream files |
 | `required_validation` | Tests that reach the change, and a full suite when build files change |
 | `related_changes` | Other open change requests sharing files or modules |
-| `constraints`, `completed_validation` | Always empty in milestone 1; the matching unknowns say why |
+| `completed_validation` | Finished CI checks on the head commit, failures first, with their conclusion |
+| `constraints` | Always empty; the matching unknown says why |
 | `unknowns` | What Rivet could not determine, and why |
 
 Confidence by distance: the changed file is certain, a direct dependent
@@ -118,7 +127,8 @@ at 200 items; hitting either adds an unknown.
 
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and
-queue), `repositories`, `change_requests`, `analysis_cache`, `passports`.
+queue), `repositories`, `change_requests`, `analysis_cache`, `passports`,
+`ci_results`.
 One database per deployment. One worker process per data directory: Git
 mirrors are not locked against a second worker.
 
@@ -138,7 +148,7 @@ mirrors are not locked against a second worker.
 | Milestone | Scope | State |
 |-----------|-------|-------|
 | 1 | GitHub App, intake, index, Change Graph, Change Passport | Built |
-| 2 | Push and base-branch re-indexing; CI status and check ingestion | Next |
+| 2 | CI status and check ingestion; push and base-branch re-indexing | CI ingestion built; pushes next |
 | 3 | Adaptive Validation: test selection from graph plus history | Planned |
 | 4 | Failure Forensics: correlate failures with changes and flakiness | Planned |
 | 5 | Collision Radar: semantic conflicts between open changes | Planned |
@@ -150,7 +160,7 @@ Known gaps in milestone 1:
 - Workspace packages whose `package.json` entry points at unbuilt output
   (`dist/`) stay unresolved.
 - Macro-generated modules and items aren't seen.
-- CI results aren't ingested, so the passport says so as an unknown.
+- A local `rivet passport` doesn't read CI, so it lists CI as unknown.
 
 ## Test strategy
 - Unit tests next to the code for parsing, ordering, extraction and

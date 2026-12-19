@@ -7,14 +7,14 @@
 //! on the webhook request path.
 
 use anyhow::{Context, Result};
-use rivet_core::event::{ChangeRequestState, ChangeRequestStatus, DomainEvent};
+use rivet_core::event::{ChangeRequestState, ChangeRequestStatus, CiResult, DomainEvent};
 use rivet_core::passport::{ChangePassport, PassportStats};
 use rivet_core::repo::RepoKey;
 use rivet_github::app::{AppClient, CheckRun};
 use rivet_index::git::GitRepo;
 use rivet_index::mirror::FetchAuth;
 use rivet_index::{IndexOptions, index_commit};
-use rivet_passport::{OpenChange, PassportInput, PassportOptions, compute, render_markdown};
+use rivet_passport::{OpenChange, PassportInput, PassportOptions, apply_ci, ci_not_passed, compute, render_markdown};
 use rivet_store::Store;
 use rivet_store::{ApplyOutcome, ClaimedEvent, FailOutcome, RetryPolicy};
 use std::path::PathBuf;
@@ -157,6 +157,9 @@ fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEve
                 }
                 format!("push to {} recorded", push.git_ref)
             }
+            DomainEvent::CiReported { installation_id, result } => {
+                ci_reported(store, forge, cfg, installation_id, &result, ev.seq)?
+            }
             DomainEvent::InstallationChanged(change) => {
                 store.apply_installation(&change, ev.seq)?;
                 format!(
@@ -171,6 +174,77 @@ fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEve
         outcomes.push(outcome);
     }
     Ok(outcomes.join("; "))
+}
+
+/// CI results for a commit, without Rivet's own check run.
+fn ci_for(store: &Store, repo: &RepoKey, head_sha: &str) -> Result<Vec<CiResult>> {
+    Ok(store.ci_results(repo, head_sha)?.into_iter().filter(|r| r.name != CHECK_NAME).collect())
+}
+
+/// Records a CI result. Once every check on an open change request's
+/// analysed head has finished, its passport is refreshed with the results
+/// and published again: one update per round of CI, not one per check.
+fn ci_reported(
+    store: &Store,
+    forge: &dyn Forge,
+    cfg: &WorkerConfig,
+    installation_id: Option<u64>,
+    result: &CiResult,
+    seq: i64,
+) -> Result<String> {
+    // Rivet's own check run would otherwise answer itself forever.
+    if result.name == CHECK_NAME {
+        return Ok("Rivet's own check run ignored".into());
+    }
+    if let Some(id) = installation_id {
+        store.note_repository(&result.repo, id, seq)?;
+    }
+    if store.record_ci(result, seq)? == ApplyOutcome::Stale {
+        return Ok(format!("stale CI result for {} ignored", result.name));
+    }
+    let short = &result.head_sha[..12];
+    let mut out = Vec::new();
+    for cr in store.open_change_requests(&result.repo)?.into_iter().filter(|c| c.head_sha == result.head_sha) {
+        let Some(saved) = store.passport(&result.repo, cr.number, &cr.head_sha)? else {
+            out.push(format!("#{} not analysed yet", cr.number));
+            continue;
+        };
+        let ci = ci_for(store, &result.repo, &cr.head_sha)?;
+        let running = ci.iter().filter(|r| r.conclusion.is_none()).count();
+        if running > 0 {
+            out.push(format!("#{} waiting for {running} CI check(s)", cr.number));
+            continue;
+        }
+        let mut passport = saved.clone();
+        apply_ci(&mut passport, &ci, &cfg.passport);
+        if passport == saved {
+            out.push(format!("#{} CI unchanged", cr.number));
+            continue;
+        }
+        let installation = store.installation_for(&result.repo)?;
+        let published = forge.publish(installation, &result.repo, &check_run(&passport))?;
+        store.save_passport(&passport, rivet_store::now_ms())?;
+        out.push(format!(
+            "#{} passport updated with {} CI result(s){}",
+            cr.number,
+            passport.completed_validation.len(),
+            published.map(|id| format!(", check run {id}")).unwrap_or_default()
+        ));
+    }
+    if out.is_empty() {
+        out.push(format!("CI result {} recorded for {short}", result.name));
+    }
+    Ok(out.join("; "))
+}
+
+fn check_run(p: &ChangePassport) -> CheckRun {
+    CheckRun {
+        name: CHECK_NAME.into(),
+        head_sha: p.head_sha.clone(),
+        conclusion: "neutral".into(),
+        title: title(p),
+        summary: render_markdown(p),
+    }
 }
 
 /// Computes, stores and publishes the passport for a change request's
@@ -192,14 +266,9 @@ pub fn analyse(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, state: &Cha
     if done.is_some_and(|p| p.base_sha == base) {
         return Ok(format!("#{} already analysed at {}", state.number, &state.head_sha[..12]));
     }
-    let passport = build_passport(store, cfg, state, &repo, &base)?;
-    let run = CheckRun {
-        name: CHECK_NAME.into(),
-        head_sha: state.head_sha.clone(),
-        conclusion: "neutral".into(),
-        title: title(&passport),
-        summary: render_markdown(&passport),
-    };
+    let mut passport = build_passport(store, cfg, state, &repo, &base)?;
+    apply_ci(&mut passport, &ci_for(store, &state.repo, &state.head_sha)?, &cfg.passport);
+    let run = check_run(&passport);
     // Publish first, then save: the saved passport is what marks this head
     // as done, so a failed publish is retried (recomputing is cheap, the
     // analysis cache already holds every file).
@@ -216,8 +285,10 @@ pub fn analyse(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, state: &Cha
 }
 
 fn title(p: &ChangePassport) -> String {
+    let failed = ci_not_passed(p);
+    let ci = if failed > 0 { format!(", {failed} CI check(s) not passed") } else { String::new() };
     format!(
-        "{} file(s) changed, {} downstream consumer(s), {} unknown(s)",
+        "{} file(s) changed, {} downstream consumer(s), {} unknown(s){ci}",
         p.changed_files.len(),
         p.downstream_consumers.len(),
         p.unknowns.len()

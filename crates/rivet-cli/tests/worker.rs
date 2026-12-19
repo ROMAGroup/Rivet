@@ -165,3 +165,106 @@ fn closed_change_requests_are_not_analysed() {
     drain(&mut store, &forge, &cfg).unwrap();
     assert!(forge.published.borrow().is_empty());
 }
+
+fn check_run_event(name: &str, head: &str, status: &str, conclusion: Option<&str>, at: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "action": if status == "completed" { "completed" } else { "created" },
+        "installation": { "id": 42 },
+        "repository": { "full_name": "roma/fixture" },
+        "check_run": {
+            "name": name, "head_sha": head, "status": status, "conclusion": conclusion,
+            "started_at": "2026-12-13T10:01:00Z", "completed_at": if status == "completed" { Some(at) } else { None },
+            "app": { "slug": "github-actions" },
+        },
+    }))
+    .unwrap()
+}
+
+#[test]
+fn ci_results_update_the_passport_once_ci_finishes() {
+    let s = Setup::new("ci");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    deliver(&store, "d1", "pull_request", &pr_event(8, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let first = store.passport(&repo, 8, &s.head).unwrap().unwrap();
+    assert!(first.unknowns.iter().any(|u| u.code == "ci-none"), "{:?}", first.unknowns);
+
+    // Two checks start; one finishes. Nothing is published while CI runs.
+    deliver(&store, "c1", "check_run", &check_run_event("test", &s.head, "in_progress", None, ""));
+    deliver(&store, "c2", "check_run", &check_run_event("lint", &s.head, "in_progress", None, ""));
+    deliver(
+        &store,
+        "c3",
+        "check_run",
+        &check_run_event("lint", &s.head, "completed", Some("success"), "2026-12-13T10:02:00Z"),
+    );
+    drain(&mut store, &forge, &cfg).unwrap();
+    assert_eq!(forge.published.borrow().len(), 1, "no update while a check is still running");
+
+    // Rivet's own check run never counts as CI and never triggers work.
+    deliver(
+        &store,
+        "c4",
+        "check_run",
+        &check_run_event(CHECK_NAME, &s.head, "completed", Some("neutral"), "2026-12-13T10:03:00Z"),
+    );
+    drain(&mut store, &forge, &cfg).unwrap();
+    assert_eq!(forge.published.borrow().len(), 1);
+
+    // The last check finishes: one update, failures first.
+    deliver(
+        &store,
+        "c5",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T10:04:00Z"),
+    );
+    drain(&mut store, &forge, &cfg).unwrap();
+    let runs = forge.published.borrow();
+    assert_eq!(runs.len(), 2);
+    assert!(runs[1].title.contains("1 CI check(s) not passed"), "{}", runs[1].title);
+    assert!(runs[1].summary.contains("### CI results"), "{}", runs[1].summary);
+    drop(runs);
+    let p = store.passport(&repo, 8, &s.head).unwrap().unwrap();
+    let targets: Vec<&str> = p.completed_validation.iter().map(|v| v.target.as_str()).collect();
+    assert_eq!(targets, ["test", "lint"]);
+    assert!(!p.unknowns.iter().any(|u| u.code.starts_with("ci-")), "{:?}", p.unknowns);
+
+    // A redelivered result and a late "running" report change nothing.
+    deliver(
+        &store,
+        "c6",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T10:04:00Z"),
+    );
+    deliver(&store, "c7", "check_run", &check_run_event("test", &s.head, "in_progress", None, ""));
+    drain(&mut store, &forge, &cfg).unwrap();
+    assert_eq!(forge.published.borrow().len(), 2, "nothing published twice");
+    let counts = store.queue_counts().unwrap();
+    assert_eq!((counts.done, counts.dead), (8, 0));
+}
+
+#[test]
+fn ci_that_finished_before_analysis_is_in_the_first_passport() {
+    let s = Setup::new("ci-early");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    deliver(
+        &store,
+        "c1",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("success"), "2026-12-13T09:59:00Z"),
+    );
+    deliver(&store, "d1", "pull_request", &pr_event(9, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let runs = forge.published.borrow();
+    assert_eq!(runs.len(), 1);
+    assert!(
+        runs[0].summary.contains("`test`: CI check run from github-actions concluded success"),
+        "{}",
+        runs[0].summary
+    );
+}

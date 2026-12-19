@@ -11,6 +11,6 @@ pub mod passport;
 pub mod repo;
 pub mod time;
 
-pub use event::{ChangeRequestState, ChangeRequestStatus, DomainEvent};
+pub use event::{ChangeRequestState, ChangeRequestStatus, CiConclusion, CiResult, CiSource, DomainEvent};
 pub use finding::{Confidence, Evidence, EvidenceKind};
 pub use repo::{Provider, RepoKey};

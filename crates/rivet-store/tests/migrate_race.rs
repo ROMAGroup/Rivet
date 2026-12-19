@@ -2,6 +2,9 @@
 //! database at the same moment must both succeed. Migration reads the
 //! current version outside its transaction, so both can try to create the
 //! tables and one fails with "table events already exists".
+/// Newest schema version; update with each migration.
+const LATEST_SCHEMA: i64 = 2;
+
 use rivet_store::Store;
 use std::sync::{Arc, Barrier};
 
@@ -61,7 +64,7 @@ fn concurrent_migration_of_a_wal_file_both_succeed() {
             .collect();
         for h in handles {
             match h.join().unwrap() {
-                Ok(1) => {}
+                Ok(LATEST_SCHEMA) => {}
                 other => failures.push(format!("round {round}: {other:?}")),
             }
         }

@@ -5,7 +5,7 @@ Rivet runs as the RivetGA GitHub App. The studio lead does the steps marked
 which agents never do.
 
 ## Permissions
-Least privilege for milestone 1. Set under the App's settings, Permissions
+Least privilege for what Rivet reads and writes. Set under the App's settings, Permissions
 and events.
 
 | Permission | Access | Why |
@@ -13,16 +13,18 @@ and events.
 | Repository: Metadata | Read-only | Required by GitHub for every App |
 | Repository: Contents | Read-only | Fetch the pull request's commits; receive `push` |
 | Repository: Pull requests | Read-only | Receive `pull_request`; list open PRs to reconcile |
-| Repository: Checks | Read and write | Publish the Change Passport as a check run |
+| Repository: Checks | Read and write | Publish the Change Passport as a check run; receive `check_run` |
+| Repository: Commit statuses | Read-only | Receive `status` from CI that reports commit statuses |
 
 Nothing else: no organization permissions, no write access to code, issues
 or pull requests. Installation tokens are narrowed further to one repository
 per request.
 
 ## Webhook events
-Subscribe to **Pull request** and **Push**. GitHub sends `installation` and
+Subscribe to **Pull request**, **Push**, **Check run** and **Status**. GitHub sends `installation` and
 `installation_repositories` to every App without a subscription; Rivet uses
-them to know which repositories it may read. Push events are stored but
+them to know which repositories it may read. Check run and status
+events carry CI results into each passport. Push events are stored but
 don't trigger analysis yet.
 
 ## Steps **(studio lead)**

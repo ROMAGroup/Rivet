@@ -42,6 +42,7 @@ pub fn render_markdown(p: &ChangePassport) -> String {
     section(&mut s, "Required validation", &p.required_validation, |v| {
         format!("`{}`: {} ({:?} confidence)", code(&v.target), md(&v.reason), v.confidence)
     });
+    section(&mut s, "CI results", &p.completed_validation, |v| format!("`{}`: {}", code(&v.target), md(&v.reason)));
     section(&mut s, "Related open changes", &p.related_changes, |r| {
         let shared = if r.shared_paths.is_empty() {
             format!("same module(s): {}", r.shared_modules.join(", "))

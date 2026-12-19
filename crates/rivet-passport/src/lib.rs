@@ -9,6 +9,7 @@ mod markdown;
 
 pub use markdown::render_markdown;
 
+use rivet_core::event::{CiResult, CiSource};
 use rivet_core::finding::{Confidence, Evidence, EvidenceKind};
 use rivet_core::passport::*;
 use rivet_core::repo::RepoKey;
@@ -72,6 +73,76 @@ fn by_distance(distance: u32) -> Confidence {
         2 => Confidence::Medium,
         _ => Confidence::Low,
     }
+}
+
+/// Unknown codes that describe CI. [`apply_ci`] replaces all of them.
+const CI_UNKNOWNS: &[&str] = &["ci-not-ingested", "ci-none", "ci-pending", "ci-list-truncated"];
+
+/// Fills `completed_validation` from the CI results reported for the
+/// passport's head commit, and replaces the CI unknowns to match: none
+/// reported yet, some still running, or nothing missing. Results that are
+/// Rivet's own check run must be left out by the caller.
+pub fn apply_ci(p: &mut ChangePassport, results: &[CiResult], opts: &PassportOptions) {
+    p.unknowns.retain(|u| !CI_UNKNOWNS.contains(&u.code.as_str()));
+    let mut done: Vec<(bool, ValidationItem)> = results
+        .iter()
+        .filter_map(|r| {
+            let c = r.conclusion?;
+            let kind = match r.source {
+                CiSource::CheckRun => "check run",
+                CiSource::CommitStatus => "commit status",
+            };
+            let by = r.app.as_deref().map(|a| format!(" from {a}")).unwrap_or_default();
+            Some((
+                !c.passed(),
+                ValidationItem {
+                    target: r.name.clone(),
+                    reason: format!("CI {kind}{by} concluded {}", c.as_str()),
+                    confidence: Confidence::Certain,
+                    evidence: vec![Evidence::note(
+                        EvidenceKind::CiResult,
+                        format!("{kind} `{}` on {}: {}", r.name, &r.head_sha[..r.head_sha.len().min(12)], c.as_str()),
+                    )],
+                },
+            ))
+        })
+        .collect();
+    // Failures first: they are what a reader acts on.
+    done.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.target.cmp(&b.1.target)));
+    if done.len() > opts.max_items {
+        p.unknowns.push(Unknown {
+            code: "ci-list-truncated".into(),
+            summary: format!("{} CI results were reported; only {} are listed.", done.len(), opts.max_items),
+            evidence: vec![],
+        });
+        done.truncate(opts.max_items);
+    }
+    p.completed_validation = done.into_iter().map(|(_, v)| v).collect();
+    let running = results.iter().filter(|r| r.conclusion.is_none()).count();
+    if results.is_empty() {
+        p.unknowns.push(Unknown {
+            code: "ci-none".into(),
+            summary: "No CI results had been reported for this commit yet, so no validation is marked as completed."
+                .into(),
+            evidence: vec![],
+        });
+    } else if running > 0 {
+        p.unknowns.push(Unknown {
+            code: "ci-pending".into(),
+            summary: format!("{running} CI check(s) had not finished, so their results are not counted."),
+            evidence: vec![],
+        });
+    }
+}
+
+/// How many CI results in `completed_validation` did not pass. Reads the
+/// wording [`apply_ci`] writes, so the two stay together here.
+pub fn ci_not_passed(p: &ChangePassport) -> usize {
+    p.completed_validation
+        .iter()
+        .filter(|v| v.evidence.iter().any(|e| e.kind == EvidenceKind::CiResult))
+        .filter(|v| !v.reason.ends_with(" concluded success"))
+        .count()
 }
 
 /// Computes a passport.
@@ -551,6 +622,86 @@ fn cap(p: &mut ChangePassport, max: usize) {
             summary: format!("Lists were cut to {max} items: {} not shown.", cut.join(", ")),
             evidence: vec![],
         });
+    }
+}
+
+#[cfg(test)]
+mod ci_tests {
+    use super::*;
+    use rivet_core::event::CiConclusion;
+    use rivet_core::repo::Provider;
+
+    fn passport() -> ChangePassport {
+        ChangePassport {
+            schema: PASSPORT_SCHEMA.into(),
+            repo: RepoKey::new(Provider::Github, "roma", "fixture").unwrap(),
+            number: Some(1),
+            base_sha: "b".repeat(40),
+            head_sha: "a".repeat(40),
+            changed_files: vec![],
+            changed_symbols: vec![],
+            affected_modules: vec![],
+            downstream_consumers: vec![],
+            related_changes: vec![],
+            constraints: vec![],
+            required_validation: vec![],
+            completed_validation: vec![],
+            unknowns: vec![Unknown { code: "ci-not-ingested".into(), summary: "x".into(), evidence: vec![] }],
+            stats: PassportStats::default(),
+        }
+    }
+
+    fn ci(name: &str, conclusion: Option<CiConclusion>) -> CiResult {
+        CiResult {
+            repo: RepoKey::new(Provider::Github, "roma", "fixture").unwrap(),
+            head_sha: "a".repeat(40),
+            name: name.into(),
+            source: CiSource::CheckRun,
+            app: Some("github-actions".into()),
+            conclusion,
+            updated_at_ms: 1,
+        }
+    }
+
+    fn codes(p: &ChangePassport) -> Vec<&str> {
+        p.unknowns.iter().map(|u| u.code.as_str()).collect()
+    }
+
+    #[test]
+    fn no_results_says_so() {
+        let mut p = passport();
+        apply_ci(&mut p, &[], &PassportOptions::default());
+        assert_eq!(codes(&p), ["ci-none"]);
+        assert!(p.completed_validation.is_empty());
+    }
+
+    #[test]
+    fn finished_results_are_listed_failures_first_and_running_ones_are_unknown() {
+        let mut p = passport();
+        let results =
+            [ci("lint", Some(CiConclusion::Success)), ci("test", Some(CiConclusion::Failure)), ci("build", None)];
+        apply_ci(&mut p, &results, &PassportOptions::default());
+        let targets: Vec<&str> = p.completed_validation.iter().map(|v| v.target.as_str()).collect();
+        assert_eq!(targets, ["test", "lint"]);
+        assert_eq!(ci_not_passed(&p), 1);
+        assert!(p.completed_validation[0].reason.contains("failure"));
+        assert_eq!(p.completed_validation[0].evidence[0].kind, EvidenceKind::CiResult);
+        assert_eq!(codes(&p), ["ci-pending"]);
+        assert!(p.unknowns[0].summary.starts_with("1 CI check"));
+    }
+
+    #[test]
+    fn applying_again_replaces_rather_than_piles_up() {
+        let mut p = passport();
+        let opts = PassportOptions { max_items: 1, ..PassportOptions::default() };
+        let results = [ci("a", Some(CiConclusion::Success)), ci("b", Some(CiConclusion::Success))];
+        apply_ci(&mut p, &results, &opts);
+        apply_ci(&mut p, &results, &opts);
+        assert_eq!(codes(&p), ["ci-list-truncated"]);
+        assert_eq!(p.completed_validation.len(), 1);
+        apply_ci(&mut p, &results, &PassportOptions::default());
+        assert!(p.unknowns.is_empty(), "all finished and listed: nothing unknown about CI");
+        assert_eq!(p.completed_validation.len(), 2);
     }
 }
 
