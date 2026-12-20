@@ -15,7 +15,7 @@ How Rivet is built, why, and what is built so far. For setup see
 | Adaptive Validation | Milestone 3: CI checks ranked by history |
 | Failure Forensics | Milestone 4 |
 | Collision Radar | Milestone 5: symbol-level collisions between open changes |
-| Flow Autopsy | Not built |
+| Flow Autopsy | Milestone 6: `rivet flow` |
 | Agent-Aware Integration (MCP) | Not built |
 
 Milestone 1 arrives as a stack of PRs; this table is true once they merge.
@@ -185,10 +185,32 @@ compared; a renamed file reports no changed symbols, so a move that breaks
 another change's import is not seen. The list is cut to `max_items`, and
 the rest are counted under `list-truncated`.
 
+### Flow Autopsy
+`pull_request` actions (opened, ready for review, synchronize, closed)
+and submitted `pull_request_review`s are recorded as timed steps in
+`flow_marks`, by the provider's clock. `rivet flow --repo` reports, for
+each merged change request Rivet saw opened (schema
+`rivet.flow-autopsy/1`):
+- review wait: ready for review (or opened) to the first review;
+- CI time: the last push before merging to the last CI result on that
+  head;
+- wait to merge: the later of the last review and the last CI result, to
+  the merge;
+- the slowest of the three, and medians across the repository.
+Only reviews between ready for review and the merge count: a review on
+a draft starts nothing and one after the merge held nothing up. CI and
+reviews after the merge are left out. Review gates are not CI: the
+`review-gate` status and the workflow job that sets it pass when the
+independent reviewer does, so they never end CI time. Any submitted
+review counts, including a bot's or the author's own comment review.
+Medians take the upper middle value when the count is even; the Markdown
+table shows the newest 20 change requests. A stage Rivet didn't see is left
+untimed and counted as unknown.
+
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and
 queue), `repositories`, `change_requests`, `analysis_cache`, `passports`,
-`ci_results`, `ci_runs`, `pushes`.
+`ci_results`, `ci_runs`, `pushes`, `flow_marks`.
 One database per deployment. One worker process per data directory: Git
 mirrors are not locked against a second worker.
 
@@ -212,7 +234,7 @@ mirrors are not locked against a second worker.
 | 3 | Adaptive Validation: test selection from graph plus history | Built (history is per CI check; per-test history needs test reports) |
 | 4 | Failure Forensics: correlate failures with changes and flakiness | Built |
 | 5 | Collision Radar: semantic conflicts between open changes | Built (file-level imports, symbol-level changes) |
-| 6 | Flow Autopsy: review and CI wait analysis | Planned |
+| 6 | Flow Autopsy: review and CI wait analysis | Built |
 | 7 | MCP tools: `get_change_context`, `get_validation_plan`, `explain_finding`, `report_work_result` | Planned |
 
 Known gaps in milestone 1:

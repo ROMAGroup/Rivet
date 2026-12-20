@@ -51,3 +51,15 @@ Example (trimmed):
 - 1.4.0: new list `collisions`: open changes that may clash in meaning
   without sharing a file (number, title, summary, confidence, evidence).
   Additive.
+
+## Flow Autopsy report
+- Version: 1.0.0 (schema id `rivet.flow-autopsy/1`)
+- What: JSON (or Markdown with `--markdown`) of where a repository's
+  merged change requests spent their time: review wait, CI time and wait
+  to merge per change, with medians and unknowns. Fields are in
+  `crates/rivet-cli/src/flow.rs`.
+- Where: `rivet flow --db FILE --repo github:OWNER/NAME`.
+- Readers: none yet. Planned: Dashboard, AgentEvals.
+
+### Changes
+- 1.0.0: first version.

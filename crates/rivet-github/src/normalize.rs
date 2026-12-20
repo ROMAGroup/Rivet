@@ -4,7 +4,9 @@
 //! must be hex, names must be valid repository names. A payload that fails
 //! validation is an error, never a partly filled event.
 
-use rivet_core::event::{BranchPush, CiConclusion, CiResult, CiSource, InstallationChange, is_object_id};
+use rivet_core::event::{
+    BranchPush, CiConclusion, CiResult, CiSource, FlowMark, FlowStep, InstallationChange, is_object_id,
+};
 use rivet_core::time::parse_rfc3339_ms;
 use rivet_core::{ChangeRequestState, ChangeRequestStatus, DomainEvent, Provider, RepoKey};
 use serde::Deserialize;
@@ -60,10 +62,18 @@ pub(crate) struct PullRequest {
     updated_at: String,
     base: GitRef,
     head: GitRef,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    merged_at: Option<String>,
+    #[serde(default)]
+    closed_at: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct PullRequestEvent {
+    #[serde(default)]
+    action: String,
     pull_request: PullRequest,
     repository: Repo,
     installation: Option<Installation>,
@@ -77,6 +87,24 @@ struct PushEvent {
     after: String,
     repository: Repo,
     installation: Option<Installation>,
+}
+
+#[derive(Deserialize)]
+struct Review {
+    submitted_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReviewedPullRequest {
+    number: u64,
+}
+
+#[derive(Deserialize)]
+struct ReviewEvent {
+    action: String,
+    review: Review,
+    pull_request: ReviewedPullRequest,
+    repository: Repo,
 }
 
 #[derive(Deserialize)]
@@ -186,6 +214,10 @@ pub(crate) fn pull_request_state(
     })
 }
 
+fn pr_updated(event: &str, t: &str) -> Result<i64, NormalizeError> {
+    parse_rfc3339_ms(t).ok_or(NormalizeError::Invalid { event: event.into(), field: "pull_request.updated_at" })
+}
+
 /// Longest check name kept, in characters.
 const MAX_CHECK_NAME: usize = 200;
 
@@ -259,8 +291,54 @@ pub fn normalize(event: &str, body: &[u8]) -> Result<Vec<DomainEvent>, Normalize
     match event {
         "pull_request" => {
             let p: PullRequestEvent = parse(event, body)?;
-            let state = pull_request_state(event, repo_key(event, &p.repository.full_name)?, p.pull_request)?;
-            Ok(vec![DomainEvent::ChangeRequestUpdated { installation_id: p.installation.map(|i| i.id), state }])
+            let repo = repo_key(event, &p.repository.full_name)?;
+            let time = |field: &'static str, t: &Option<String>| -> Result<Option<i64>, NormalizeError> {
+                t.as_deref()
+                    .map(|t| parse_rfc3339_ms(t).ok_or(NormalizeError::Invalid { event: event.into(), field }))
+                    .transpose()
+            };
+            let pr = &p.pull_request;
+            let step = match p.action.as_str() {
+                "opened" => time("pull_request.created_at", &pr.created_at)?.map(|at| (FlowStep::Opened, at)),
+                "ready_for_review" => Some((FlowStep::ReadyForReview, pr_updated(event, &pr.updated_at)?)),
+                "synchronize" => Some((FlowStep::HeadPushed, pr_updated(event, &pr.updated_at)?)),
+                "closed" => match (
+                    time("pull_request.merged_at", &pr.merged_at)?,
+                    time("pull_request.closed_at", &pr.closed_at)?,
+                ) {
+                    (Some(at), _) => Some((FlowStep::Merged, at)),
+                    (None, Some(at)) => Some((FlowStep::Closed, at)),
+                    (None, None) => None,
+                },
+                _ => None,
+            };
+            let number = pr.number;
+            let state = pull_request_state(event, repo.clone(), p.pull_request)?;
+            let mut out =
+                vec![DomainEvent::ChangeRequestUpdated { installation_id: p.installation.map(|i| i.id), state }];
+            if let Some((step, at_ms)) = step {
+                out.push(DomainEvent::FlowMarked(FlowMark { repo, number, step, at_ms }));
+            }
+            Ok(out)
+        }
+        "pull_request_review" => {
+            let p: ReviewEvent = parse(event, body)?;
+            let at = match (p.action.as_str(), p.review.submitted_at.as_deref()) {
+                ("submitted", Some(t)) => Some(
+                    parse_rfc3339_ms(t)
+                        .ok_or(NormalizeError::Invalid { event: event.into(), field: "review.submitted_at" })?,
+                ),
+                _ => None,
+            };
+            Ok(match at {
+                Some(at_ms) => vec![DomainEvent::FlowMarked(FlowMark {
+                    repo: repo_key(event, &p.repository.full_name)?,
+                    number: p.pull_request.number,
+                    step: FlowStep::Reviewed,
+                    at_ms,
+                })],
+                None => vec![DomainEvent::Ignored { reason: format!("review {} is not timed", p.action) }],
+            })
         }
         "push" => {
             let p: PushEvent = parse(event, body)?;
@@ -398,6 +476,62 @@ mod tests {
         assert_eq!(only_ci(normalize("status", &status("pending")).unwrap()).conclusion, None);
         assert_eq!(only_ci(normalize("status", &status("success")).unwrap()).conclusion, Some(CiConclusion::Success));
         assert!(normalize("status", &status("weird")).is_err());
+    }
+
+    fn pr(action: &str, merged_at: Option<&str>) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "action": action,
+            "repository": { "full_name": "roma/fixture" },
+            "pull_request": {
+                "number": 3, "title": "t", "state": if action == "closed" { "closed" } else { "open" },
+                "merged": merged_at.is_some(), "updated_at": "2026-12-19T11:00:00Z",
+                "created_at": "2026-12-19T10:00:00Z", "merged_at": merged_at, "closed_at": "2026-12-19T12:00:00Z",
+                "base": { "ref": "main", "sha": "a".repeat(40) }, "head": { "ref": "x", "sha": "b".repeat(40) },
+            },
+        }))
+        .unwrap()
+    }
+
+    fn step_of(out: &[DomainEvent]) -> Option<(FlowStep, i64)> {
+        out.iter().find_map(|e| match e {
+            DomainEvent::FlowMarked(m) => Some((m.step, m.at_ms)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn pull_request_actions_mark_flow_steps() {
+        let at = |t: &str| parse_rfc3339_ms(t).unwrap();
+        let cases = [
+            ("opened", None, Some((FlowStep::Opened, at("2026-12-19T10:00:00Z")))),
+            ("ready_for_review", None, Some((FlowStep::ReadyForReview, at("2026-12-19T11:00:00Z")))),
+            ("synchronize", None, Some((FlowStep::HeadPushed, at("2026-12-19T11:00:00Z")))),
+            ("closed", Some("2026-12-19T12:30:00Z"), Some((FlowStep::Merged, at("2026-12-19T12:30:00Z")))),
+            ("closed", None, Some((FlowStep::Closed, at("2026-12-19T12:00:00Z")))),
+            ("labeled", None, None),
+            ("reopened", None, None),
+        ];
+        for (action, merged, want) in cases {
+            let out = normalize("pull_request", &pr(action, merged)).unwrap();
+            assert!(matches!(out[0], DomainEvent::ChangeRequestUpdated { .. }), "{action}");
+            assert_eq!(step_of(&out), want, "{action}");
+        }
+    }
+
+    #[test]
+    fn submitted_reviews_are_timed() {
+        let review = |action: &str, at: Option<&str>| {
+            serde_json::to_vec(&serde_json::json!({
+                "action": action, "review": { "submitted_at": at, "state": "approved" },
+                "pull_request": { "number": 3 }, "repository": { "full_name": "roma/fixture" },
+            }))
+            .unwrap()
+        };
+        let out = normalize("pull_request_review", &review("submitted", Some("2026-12-19T10:30:00Z"))).unwrap();
+        assert_eq!(step_of(&out).map(|s| s.0), Some(FlowStep::Reviewed));
+        let out = normalize("pull_request_review", &review("dismissed", Some("2026-12-19T10:30:00Z"))).unwrap();
+        assert!(matches!(out[0], DomainEvent::Ignored { .. }));
+        assert!(normalize("pull_request_review", &review("submitted", Some("soon"))).is_err());
     }
 
     #[test]

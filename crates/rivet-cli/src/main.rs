@@ -1,7 +1,7 @@
 //! `rivet`: webhook server, event worker and local analysis.
 
 use anyhow::{Context, Result, bail};
-use rivet_cli::{local, serve, worker};
+use rivet_cli::{flow, local, serve, worker};
 use rivet_core::repo::RepoKey;
 use rivet_github::app::{AppClient, AppConfig, webhook_secret_from_lookup};
 use std::collections::HashMap;
@@ -20,6 +20,7 @@ USAGE:
   rivet requeue-dead --db FILE
   rivet index     --repo-dir DIR [--rev HEAD] [--db FILE]
   rivet passport  --repo-dir DIR --base REV [--head HEAD] [--db FILE] [--markdown]
+  rivet flow      --db FILE --repo github:OWNER/NAME [--markdown]
   rivet version
 
 GitHub settings come from the environment; see docs/rivetga-setup.md.
@@ -102,7 +103,7 @@ fn main() -> Result<()> {
     // `rivet <command> --help` prints the usage instead of reading `--help`
     // as an option that needs a value. A mistyped command still fails below.
     const COMMANDS: &[&str] =
-        &["serve", "worker", "reconcile", "status", "requeue-dead", "index", "passport", "version"];
+        &["serve", "worker", "reconcile", "status", "requeue-dead", "index", "passport", "flow", "version"];
     if COMMANDS.contains(&cmd.as_str()) && rest.iter().any(|a| a == "--help" || a == "-h") {
         print!("{USAGE}");
         return Ok(());
@@ -171,6 +172,16 @@ fn main() -> Result<()> {
                 print!("{}", rivet_passport::render_markdown(&p));
             } else {
                 println!("{}", serde_json::to_string_pretty(&p)?);
+            }
+        }
+        "flow" => {
+            let a = Args::parse(rest, &["markdown"])?;
+            let store = rivet_store::Store::open(&a.path("db")?)?;
+            let r = flow::report(&store, &RepoKey::parse(a.req("repo")?)?)?;
+            if a.flag("markdown") {
+                print!("{}", flow::render_markdown(&r));
+            } else {
+                println!("{}", serde_json::to_string_pretty(&r)?);
             }
         }
         other => bail!("unknown command {other:?}\n\n{USAGE}"),

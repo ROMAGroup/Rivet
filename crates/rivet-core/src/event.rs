@@ -214,6 +214,64 @@ pub struct CiResult {
     pub check_suite: Option<u64>,
 }
 
+/// A moment in a change request's life that Flow Autopsy times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowStep {
+    /// Opened (as a draft or not).
+    Opened,
+    /// Marked ready for review.
+    ReadyForReview,
+    /// New commits pushed to it.
+    HeadPushed,
+    /// A review was submitted.
+    Reviewed,
+    /// Merged.
+    Merged,
+    /// Closed without merging.
+    Closed,
+}
+
+impl FlowStep {
+    /// The stable wire and storage value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FlowStep::Opened => "opened",
+            FlowStep::ReadyForReview => "ready_for_review",
+            FlowStep::HeadPushed => "head_pushed",
+            FlowStep::Reviewed => "reviewed",
+            FlowStep::Merged => "merged",
+            FlowStep::Closed => "closed",
+        }
+    }
+
+    /// Parses a wire value.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "opened" => Self::Opened,
+            "ready_for_review" => Self::ReadyForReview,
+            "head_pushed" => Self::HeadPushed,
+            "reviewed" => Self::Reviewed,
+            "merged" => Self::Merged,
+            "closed" => Self::Closed,
+            _ => return None,
+        })
+    }
+}
+
+/// One timed step of a change request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowMark {
+    /// Repository.
+    pub repo: RepoKey,
+    /// Change request number.
+    pub number: u64,
+    /// What happened.
+    pub step: FlowStep,
+    /// When, by the provider's clock, Unix milliseconds.
+    pub at_ms: i64,
+}
+
 /// A provider event after normalization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -239,6 +297,8 @@ pub enum DomainEvent {
         /// The check's state.
         result: CiResult,
     },
+    /// A change request reached a step Flow Autopsy times.
+    FlowMarked(FlowMark),
     /// Repositories were added to or removed from an installation.
     InstallationChanged(InstallationChange),
     /// Received and stored, but nothing to do in this milestone.

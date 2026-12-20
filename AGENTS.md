@@ -22,8 +22,9 @@ check run, RivetGA client. The passport also runs locally on any clone
 - Milestone 4: each failed CI check explained: flaky, already failing on
   the base, or likely this change.
 - Milestone 5: possible collisions with open changes that share no file.
+- Milestone 6: `rivet flow` times review waits, CI and waits to merge.
 
-Milestones 6 and 7 are not built. Plan: [docs/design.md](docs/design.md).
+Milestone 7 is not built. Plan: [docs/design.md](docs/design.md).
 RivetGA is live and posts passports on installed repos. Host: Fly.io
 ([docs/fly.md](docs/fly.md)). The deploy token, `production` environment
 and `RIVET_DEPLOY` kill switch are set (studio lead, 2026-12-18), so

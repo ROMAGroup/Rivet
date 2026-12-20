@@ -10,6 +10,7 @@ mod cache;
 mod changes;
 mod ci;
 mod events;
+mod flow;
 mod pushes;
 
 pub use changes::ApplyOutcome;
@@ -50,6 +51,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("migrations/0002_ci_results.sql")),
     (3, include_str!("migrations/0003_pushes.sql")),
     (4, include_str!("migrations/0004_ci_runs.sql")),
+    (5, include_str!("migrations/0005_flow_marks.sql")),
 ];
 
 /// A connection to the Rivet database. Not shared between threads: open
@@ -175,7 +177,7 @@ mod tests {
             store
                 .conn
                 .execute_batch(
-                    "DROP TABLE ci_results; DROP TABLE pushes; DROP TABLE ci_runs; DELETE FROM schema_migrations WHERE version > 1;",
+                    "DROP TABLE ci_results; DROP TABLE pushes; DROP TABLE ci_runs; DROP TABLE flow_marks; DELETE FROM schema_migrations WHERE version > 1;",
                 )
                 .unwrap();
             store.conn.execute("INSERT INTO repositories VALUES ('github:roma/fixture', 42, 1, 1)", []).unwrap();
