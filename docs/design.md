@@ -14,7 +14,7 @@ How Rivet is built, why, and what is built so far. For setup see
 | Push recording and base-branch indexing | Milestone 2 |
 | Adaptive Validation | Milestone 3: CI checks ranked by history |
 | Failure Forensics | Milestone 4 |
-| Collision Radar | Not built (passport lists related open changes only) |
+| Collision Radar | Milestone 5: symbol-level collisions between open changes |
 | Flow Autopsy | Not built |
 | Agent-Aware Integration (MCP) | Not built |
 
@@ -126,6 +126,7 @@ base, so unrelated base-branch changes are excluded). Schema
 | `completed_validation` | Finished CI checks on the head commit, failures first, with their conclusion |
 | `ci_risk` | CI checks that failed on earlier changes to the same modules, highest failure rate first |
 | `ci_failures` | Each failed CI check with its likely cause: flaky, already failing on the base, or likely this change |
+| `collisions` | Open change requests that may clash in meaning: one changes a symbol in a file the other's changed files import |
 | `constraints` | Always empty; the matching unknown says why |
 | `unknowns` | What Rivet could not determine, and why |
 
@@ -166,6 +167,24 @@ The base is the merge base the passport compares against; its result is
 known when CI also runs on the base branch. A base result that arrives
 after the passport was published is used at the next refresh.
 
+### Collision Radar
+`related_changes` lists open changes that share a file or module.
+`collisions` finds clashes that share no file. Using this change's head
+graph and each other open change's latest passport:
+- the other change removes or changes a symbol in a file that a file
+  changed here imports, or
+- this change removes or changes a symbol in a file that a file changed
+  there imports.
+A removed symbol is high confidence, a changed one medium. Imports are
+file-level, so a file that imports the module but not that symbol still
+counts. Imports the other change adds are not seen, because only this
+change's head graph is read; for a file this change deletes, who imported
+it is read from the base graph. Limits: a stored passport keeps at most
+200 changed symbols, so a larger open change's later symbols are not
+compared; a renamed file reports no changed symbols, so a move that breaks
+another change's import is not seen. The list is cut to `max_items`, and
+the rest are counted under `list-truncated`.
+
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and
 queue), `repositories`, `change_requests`, `analysis_cache`, `passports`,
@@ -192,7 +211,7 @@ mirrors are not locked against a second worker.
 | 2 | CI status and check ingestion; push and base-branch re-indexing | Built |
 | 3 | Adaptive Validation: test selection from graph plus history | Built (history is per CI check; per-test history needs test reports) |
 | 4 | Failure Forensics: correlate failures with changes and flakiness | Built |
-| 5 | Collision Radar: semantic conflicts between open changes | Planned |
+| 5 | Collision Radar: semantic conflicts between open changes | Built (file-level imports, symbol-level changes) |
 | 6 | Flow Autopsy: review and CI wait analysis | Planned |
 | 7 | MCP tools: `get_change_context`, `get_validation_plan`, `explain_finding`, `report_work_result` | Planned |
 

@@ -414,6 +414,7 @@ fn build_passport(
                 title: other.title,
                 paths: p.changed_files.iter().map(|f| f.path.clone()).collect(),
                 modules: modules.into_iter().collect(),
+                symbols: p.changed_symbols.clone(),
             });
         }
     }
