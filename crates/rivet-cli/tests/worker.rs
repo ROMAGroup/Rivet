@@ -344,3 +344,42 @@ fn review_r29_a_push_nothing_targets_fetches_nothing() {
     let mirror = rivet_index::git::GitRepo::open_or_init_bare(&s.data.join("mirrors/github/roma/fixture")).unwrap();
     assert!(!mirror.has_commit(&side), "a push to a branch no open pull request targets is only recorded");
 }
+
+#[test]
+fn a_new_change_learns_which_checks_failed_on_earlier_ones() {
+    let s = Setup::new("history");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    // An earlier change to the same module failed `test`.
+    deliver(&store, "d1", "pull_request", &pr_event(11, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    deliver(
+        &store,
+        "c1",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
+    deliver(
+        &store,
+        "c2",
+        "check_run",
+        &check_run_event("lint", &s.head, "completed", Some("success"), "2026-12-13T10:05:00Z"),
+    );
+    drain(&mut store, &forge, &cfg).unwrap();
+
+    // A second change to the same file, on its own branch.
+    s.remote.git(&["checkout", "-q", "-b", "second", &s.base]);
+    let second = s.remote.commit(&[("src/store.rs", "pub fn open() {\n    let _ = 2;\n}\n")], "second");
+    deliver(&store, "d2", "pull_request", &pr_event(12, "open", &s.base, &second, "2026-12-13T11:00:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+
+    let p = store.passport(&repo, 12, &second).unwrap().unwrap();
+    let risk: Vec<&str> = p.ci_risk.iter().map(|v| v.target.as_str()).collect();
+    assert_eq!(risk, ["test"], "only the check that failed is listed");
+    assert!(p.ci_risk[0].reason.contains("1 of 1"), "{}", p.ci_risk[0].reason);
+    let last = forge.published.borrow().last().unwrap().summary.clone();
+    assert!(last.contains("### CI checks at risk"), "{last}");
+    // The earlier change's own passport does not list itself.
+    assert!(store.passport(&repo, 11, &s.head).unwrap().unwrap().ci_risk.is_empty());
+}

@@ -171,6 +171,7 @@ fn passport(head: char, title: &str) -> ChangePassport {
         constraints: vec![title.into()],
         required_validation: vec![],
         completed_validation: vec![],
+        ci_risk: vec![],
         unknowns: vec![],
         stats: PassportStats::default(),
     }

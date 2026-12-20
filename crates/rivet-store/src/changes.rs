@@ -213,6 +213,24 @@ impl Store {
         data.map(|d| serde_json::from_str(&d).map_err(|e| StoreError::Corrupt(format!("passport: {e}")))).transpose()
     }
 
+    /// The latest passport of each change request in a repository, newest
+    /// first, at most `limit`.
+    pub fn recent_passports(&self, repo: &RepoKey, limit: usize) -> Result<Vec<ChangePassport>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT data FROM passports p WHERE repo = ?1 AND rowid = (
+                 SELECT rowid FROM passports q WHERE q.repo = p.repo AND q.number = p.number
+                 ORDER BY computed_at_ms DESC, rowid DESC LIMIT 1)
+             ORDER BY computed_at_ms DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![repo.to_string(), limit], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for data in rows {
+            out.push(serde_json::from_str(&data?).map_err(|e| StoreError::Corrupt(format!("passport: {e}")))?);
+        }
+        Ok(out)
+    }
+
     /// The most recently computed passport of a change request.
     pub fn latest_passport(&self, repo: &RepoKey, number: u64) -> Result<Option<ChangePassport>> {
         let data: Option<String> = self
@@ -295,5 +313,36 @@ mod tests {
         // A late "added" delivery older than the uninstall does not revive it.
         store.apply_installation(&add, 1).unwrap();
         assert_eq!(store.installation_for(&repo()).unwrap(), None);
+    }
+
+    #[test]
+    fn recent_passports_keeps_the_latest_of_each_change() {
+        let store = Store::open_in_memory().unwrap();
+        let repo = RepoKey::new(Provider::Github, "roma", "fixture").unwrap();
+        let passport = |number: u64, head: char| ChangePassport {
+            schema: rivet_core::passport::PASSPORT_SCHEMA.into(),
+            repo: repo.clone(),
+            number: Some(number),
+            base_sha: "b".repeat(40),
+            head_sha: head.to_string().repeat(40),
+            changed_files: vec![],
+            changed_symbols: vec![],
+            affected_modules: vec![],
+            downstream_consumers: vec![],
+            related_changes: vec![],
+            constraints: vec![],
+            required_validation: vec![],
+            completed_validation: vec![],
+            ci_risk: vec![],
+            unknowns: vec![],
+            stats: Default::default(),
+        };
+        store.save_passport(&passport(1, 'a'), 10).unwrap();
+        store.save_passport(&passport(2, 'c'), 20).unwrap();
+        store.save_passport(&passport(1, 'd'), 30).unwrap();
+        let got: Vec<(Option<u64>, String)> =
+            store.recent_passports(&repo, 10).unwrap().into_iter().map(|p| (p.number, p.head_sha)).collect();
+        assert_eq!(got, [(Some(1), "d".repeat(40)), (Some(2), "c".repeat(40))]);
+        assert_eq!(store.recent_passports(&repo, 1).unwrap().len(), 1);
     }
 }

@@ -42,6 +42,7 @@ fn passport_wire_form_is_pinned() {
         constraints: vec![],
         required_validation: vec![],
         completed_validation: vec![],
+        ci_risk: vec![],
         unknowns: vec![],
         stats: PassportStats::default(),
     };
