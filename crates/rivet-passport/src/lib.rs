@@ -233,7 +233,8 @@ pub struct FailureFacts {
     pub conclusion: CiConclusion,
     /// Latest result of the same check on the base commit, if reported.
     pub base: Option<CiConclusion>,
-    /// Passing reports of the same check on the head (re-runs).
+    /// Passing reports of the same check on the head in a check suite where
+    /// it also failed (re-runs, not another workflow with the same job name).
     pub passed_here: u32,
     /// Other commits where the same check both passed and failed.
     pub flaky_elsewhere: u32,
@@ -260,7 +261,10 @@ pub fn explain_failures(p: &mut ChangePassport, facts: &[FailureFacts]) {
             if f.passed_here > 0 {
                 evidence.push(Evidence::note(
                     EvidenceKind::CiResult,
-                    format!("`{}` also passed {} time(s) on this commit", f.name, f.passed_here),
+                    format!(
+                        "`{}` also passed {} time(s) on this commit in a run that failed (a re-run)",
+                        f.name, f.passed_here
+                    ),
                 ));
             }
             if f.flaky_elsewhere > 0 {
@@ -829,6 +833,7 @@ mod ci_tests {
             app: Some("github-actions".into()),
             conclusion,
             updated_at_ms: 1,
+            check_suite: None,
         }
     }
 
@@ -910,6 +915,8 @@ mod ci_tests {
     fn failures_are_explained_in_order() {
         let cases = [
             (facts(Some(CiConclusion::Success), 1, 0), "Flaky: it both passed", Confidence::High),
+            // Review R32-3: a re-run that passed outranks a failing base.
+            (facts(Some(CiConclusion::Failure), 1, 0), "Flaky: it both passed", Confidence::High),
             (facts(Some(CiConclusion::Failure), 0, 5), "Already failing on the base", Confidence::High),
             (facts(Some(CiConclusion::Success), 0, 2), "Possibly flaky", Confidence::Medium),
             (facts(Some(CiConclusion::Success), 0, 1), "Passed on the base commit", Confidence::Medium),

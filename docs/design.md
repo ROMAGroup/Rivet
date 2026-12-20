@@ -148,13 +148,18 @@ read.
 Every finished CI report is also logged in `ci_runs`, so a re-run that
 replaces a result in `ci_results` is not forgotten. For each failed check
 on a change request's head, the first that applies:
-1. It also passed on this commit: flaky (high confidence).
+1. It also passed on this commit in the same check suite, a re-run: flaky
+   (high confidence).
 2. It fails on the base commit too: not this change (high).
-3. It both passed and failed on 2 or more other commits: possibly flaky
+3. It both passed and failed, in one check suite, on 2 or more other
+   commits: possibly flaky
    (medium).
 4. It passed on the base commit: likely this change (medium).
 5. Otherwise the cause is unknown (low).
-Only runs that really ran count: success as a pass, failure or timed out
+Check runs are grouped by check suite: GitHub names a check run after its
+job, so two workflows can report one name, and a pass in one with a failure
+in the other is two checks, not a re-run. A commit status has no suite and
+groups by its context. Only runs that really ran count: success as a pass, failure or timed out
 as a failure. A skipped, neutral, cancelled or stale run is evidence of
 neither, so it never makes a check look flaky or blamed on the base.
 The base is the merge base the passport compares against; its result is

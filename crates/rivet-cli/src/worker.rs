@@ -242,7 +242,7 @@ fn refresh_ci(store: &Store, cfg: &WorkerConfig, p: &mut ChangePassport) -> Resu
     for r in &ci {
         let Some(conclusion) = r.conclusion.filter(|c| c.ran_and_failed()) else { continue };
         let on_base = base.iter().find(|b| b.source == r.source && b.name == r.name).and_then(|b| b.conclusion);
-        let (passed_here, _) = store.ci_run_counts(&p.repo, &p.head_sha, r.source, &r.name)?;
+        let passed_here = store.ci_rerun_passes(&p.repo, &p.head_sha, r.source, &r.name)?;
         let flaky_elsewhere = store.ci_flaky_commits(&p.repo, r.source, &r.name, &p.head_sha)?;
         facts.push(FailureFacts { name: r.name.clone(), conclusion, base: on_base, passed_here, flaky_elsewhere });
     }

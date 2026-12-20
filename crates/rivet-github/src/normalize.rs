@@ -93,6 +93,12 @@ struct CheckRunBody {
     started_at: Option<String>,
     completed_at: Option<String>,
     app: Option<App>,
+    check_suite: Option<SuiteRef>,
+}
+
+#[derive(Deserialize)]
+struct SuiteRef {
+    id: u64,
 }
 
 #[derive(Deserialize)]
@@ -221,6 +227,7 @@ fn check_run_result(event: &str, p: CheckRunEvent) -> Result<CiResult, Normalize
         app: run.app.map(|a| a.slug.chars().take(100).collect()),
         conclusion,
         updated_at_ms,
+        check_suite: run.check_suite.map(|s| s.id),
     })
 }
 
@@ -242,6 +249,7 @@ fn status_result(event: &str, p: StatusEvent) -> Result<CiResult, NormalizeError
         app: None,
         conclusion,
         updated_at_ms,
+        check_suite: None,
     })
 }
 
@@ -320,6 +328,7 @@ mod tests {
                 "name": "test (ubuntu)", "head_sha": "a".repeat(40), "status": status,
                 "conclusion": conclusion, "started_at": "2026-12-19T10:00:00Z", "completed_at": completed,
                 "app": { "slug": "github-actions" },
+                "check_suite": { "id": 136496383223u64 },
             },
         }))
         .unwrap()
@@ -341,6 +350,7 @@ mod tests {
         assert_eq!(done.source, CiSource::CheckRun);
         assert_eq!(done.app.as_deref(), Some("github-actions"));
         assert_eq!(done.conclusion, Some(CiConclusion::Failure));
+        assert_eq!(done.check_suite, Some(136496383223), "a re-run is told apart by its suite");
         let running = only_ci(normalize("check_run", &check_run("in_progress", None, None)).unwrap());
         assert_eq!(running.conclusion, None);
         assert!(running.updated_at_ms < done.updated_at_ms, "a finished run orders after its running state");

@@ -208,6 +208,10 @@ pub struct CiResult {
     pub conclusion: Option<CiConclusion>,
     /// Provider's time for this state, Unix milliseconds. Orders reports.
     pub updated_at_ms: i64,
+    /// Check suite of a check run. A re-run stays in its suite; another
+    /// workflow with a job of the same name is a different suite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_suite: Option<u64>,
 }
 
 /// A provider event after normalization.
