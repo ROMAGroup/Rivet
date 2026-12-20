@@ -857,6 +857,20 @@ mod ci_tests {
     }
 
     #[test]
+    fn review_r31_a_failure_wins_over_a_pass_with_the_same_name() {
+        // ci_results lists a check run before a commit status of the same
+        // name; the verdict must not depend on that order.
+        let ok = ci("test", Some(CiConclusion::Success));
+        let bad = CiResult { source: CiSource::CommitStatus, ..ci("test", Some(CiConclusion::Failure)) };
+        for results in [vec![ok.clone(), bad.clone()], vec![bad, ok]] {
+            let mut p = one_file_passport();
+            apply_ci_history(&mut p, &[sample(7, &["m"], results)], &PassportOptions::default());
+            assert_eq!(p.ci_risk.len(), 1, "the failure is not hidden by the pass");
+            assert_eq!(p.ci_risk[0].reason, "failed on 1 of 1 earlier change(s) to the same module(s)");
+        }
+    }
+
+    #[test]
     fn review_r31_running_checks_are_not_counted_as_runs() {
         let mut p = one_file_passport();
         let samples = vec![
