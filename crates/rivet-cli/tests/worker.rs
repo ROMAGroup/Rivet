@@ -436,6 +436,26 @@ fn failed_checks_are_explained_against_the_base_and_reruns() {
         "check_run",
         &check_run_event("docs", &s.head, "completed", Some("failure"), "2026-12-13T10:07:00Z"),
     );
+    // `build` was cancelled on the change: no cause to find. `fmt` was
+    // cancelled on main and fails on the change: main says nothing either way.
+    deliver(
+        &store,
+        "c6",
+        "check_run",
+        &check_run_event("build", &s.head, "completed", Some("cancelled"), "2026-12-13T10:05:00Z"),
+    );
+    deliver(
+        &store,
+        "b3",
+        "check_run",
+        &check_run_event("fmt", &s.base, "completed", Some("cancelled"), "2026-12-13T09:00:00Z"),
+    );
+    deliver(
+        &store,
+        "c7",
+        "check_run",
+        &check_run_event("fmt", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
     drain(&mut store, &forge, &cfg).unwrap();
 
     let p = store.passport(&repo, 13, &s.head).unwrap().unwrap();
@@ -444,6 +464,8 @@ fn failed_checks_are_explained_against_the_base_and_reruns() {
     assert!(why["test"].starts_with("Passed on the base commit"), "{why:?}");
     assert!(why["lint"].starts_with("Already failing on the base commit"), "{why:?}");
     assert!(why["docs"].starts_with("Flaky: it both passed and failed on this commit"), "{why:?}");
+    assert!(!why.contains_key("build"), "a cancelled check is not explained: {why:?}");
+    assert!(why["fmt"].starts_with("Cause unknown"), "{why:?}");
     let last = forge.published.borrow().last().unwrap().summary.clone();
     assert!(last.contains("### Why CI failed"), "{last}");
 }

@@ -269,19 +269,23 @@ pub fn explain_failures(p: &mut ChangePassport, facts: &[FailureFacts]) {
                     format!("`{}` both passed and failed on {} other commit(s)", f.name, f.flaky_elsewhere),
                 ));
             }
+            // Only a base run that really ran and passed or failed can be
+            // compared with: skipped, cancelled or neutral says neither.
+            let base_failed = f.base.is_some_and(CiConclusion::ran_and_failed);
+            let base_passed = f.base == Some(CiConclusion::Success);
             let (reason, confidence) = if f.passed_here > 0 {
                 ("Flaky: it both passed and failed on this commit.".to_string(), Confidence::High)
-            } else if f.base.is_some_and(|c| !c.passed()) {
+            } else if base_failed {
                 ("Already failing on the base commit, so not caused by this change.".to_string(), Confidence::High)
             } else if f.flaky_elsewhere >= FLAKY_COMMITS {
                 (
                     format!("Possibly flaky: it both passed and failed on {} other commit(s).", f.flaky_elsewhere),
                     Confidence::Medium,
                 )
-            } else if f.base.is_some() {
+            } else if base_passed {
                 ("Passed on the base commit, so this change likely broke it.".to_string(), Confidence::Medium)
             } else {
-                ("Cause unknown: no result on the base commit to compare with.".to_string(), Confidence::Low)
+                ("Cause unknown: no pass or failure on the base commit to compare with.".to_string(), Confidence::Low)
             };
             ValidationItem {
                 target: f.name.clone(),
@@ -910,6 +914,12 @@ mod ci_tests {
             (facts(Some(CiConclusion::Success), 0, 2), "Possibly flaky", Confidence::Medium),
             (facts(Some(CiConclusion::Success), 0, 1), "Passed on the base commit", Confidence::Medium),
             (facts(None, 0, 0), "Cause unknown", Confidence::Low),
+            (facts(Some(CiConclusion::TimedOut), 0, 0), "Already failing on the base", Confidence::High),
+            // A base run that didn't really run is no comparison either way.
+            (facts(Some(CiConclusion::Cancelled), 0, 0), "Cause unknown", Confidence::Low),
+            (facts(Some(CiConclusion::Skipped), 0, 0), "Cause unknown", Confidence::Low),
+            (facts(Some(CiConclusion::Neutral), 0, 0), "Cause unknown", Confidence::Low),
+            (facts(Some(CiConclusion::Stale), 0, 0), "Cause unknown", Confidence::Low),
         ];
         for (f, want, confidence) in cases {
             let mut p = passport();

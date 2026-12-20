@@ -154,6 +154,9 @@ on a change request's head, the first that applies:
    (medium).
 4. It passed on the base commit: likely this change (medium).
 5. Otherwise the cause is unknown (low).
+Only runs that really ran count: success as a pass, failure or timed out
+as a failure. A skipped, neutral, cancelled or stale run is evidence of
+neither, so it never makes a check look flaky or blamed on the base.
 The base is the merge base the passport compares against; its result is
 known when CI also runs on the base branch. A base result that arrives
 after the passport was published is used at the next refresh.

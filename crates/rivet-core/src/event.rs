@@ -180,6 +180,14 @@ impl CiConclusion {
     pub fn passed(self) -> bool {
         matches!(self, CiConclusion::Success | CiConclusion::Neutral | CiConclusion::Skipped)
     }
+
+    /// True when the check really ran and failed: `failure` or `timed_out`.
+    /// Failure Forensics explains only these; a cancelled, stale or
+    /// action-required check did not pass but has no cause to find. The
+    /// store's `ci_runs` queries count the same two values.
+    pub fn ran_and_failed(self) -> bool {
+        matches!(self, CiConclusion::Failure | CiConclusion::TimedOut)
+    }
 }
 
 /// The latest state of one CI check on one commit.
@@ -245,6 +253,15 @@ pub fn is_object_id(s: &str) -> bool {
 mod tests {
     use super::*;
     use crate::repo::Provider;
+
+    #[test]
+    fn only_failure_and_timeout_count_as_ran_and_failed() {
+        use CiConclusion::*;
+        for c in [Success, Failure, Neutral, Cancelled, Skipped, TimedOut, ActionRequired, Stale] {
+            assert_eq!(c.ran_and_failed(), matches!(c, Failure | TimedOut), "{}", c.as_str());
+            assert!(!(c.ran_and_failed() && c.passed()), "{} is both", c.as_str());
+        }
+    }
 
     #[test]
     fn object_ids() {
