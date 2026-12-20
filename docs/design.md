@@ -178,7 +178,12 @@ graph and each other open change's latest passport:
 A removed symbol is high confidence, a changed one medium. Imports are
 file-level, so a file that imports the module but not that symbol still
 counts. Imports the other change adds are not seen, because only this
-change's head graph is read.
+change's head graph is read; for a file this change deletes, who imported
+it is read from the base graph. Limits: a stored passport keeps at most
+200 changed symbols, so a larger open change's later symbols are not
+compared; a renamed file reports no changed symbols, so a move that breaks
+another change's import is not seen. The list is cut to `max_items`, and
+the rest are counted under `list-truncated`.
 
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and

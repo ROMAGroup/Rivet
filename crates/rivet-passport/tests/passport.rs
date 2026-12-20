@@ -324,3 +324,160 @@ fn collisions_skip_added_symbols_this_change_itself_and_shared_files() {
     let p = passport(&t, &base, &head, &open);
     assert!(p.collisions.is_empty(), "{:#?}", p.collisions);
 }
+
+// Review of #33 (R33): guards for both directions, deletions and folding.
+
+fn edited_open() -> &'static [(&'static str, &'static str)] {
+    &[("alpha/src/store.rs", "use crate::util::helper;\n\npub fn open() {\n    helper();\n    helper();\n}\n")]
+}
+
+fn changed(path: &str, name: &str, change: SymbolChange) -> rivet_core::passport::ChangedSymbol {
+    rivet_core::passport::ChangedSymbol {
+        path: path.into(),
+        name: name.into(),
+        kind: "fn".into(),
+        change,
+        confidence: Confidence::Certain,
+        evidence: vec![],
+    }
+}
+
+#[test]
+fn review_r33_deleting_a_file_another_open_change_imports_is_a_collision() {
+    // R33-1: this change deletes alpha/src/util/mod.rs; #40 edits store.rs,
+    // which imports it. The file is gone from the head graph.
+    let t = TestRepo::new("r33-delete");
+    let base = t.commit(BASE, "base");
+    let head = t.remove("alpha/src/util/mod.rs", "drop util");
+    let open = [OpenChange {
+        number: 40,
+        title: "Store".into(),
+        paths: vec!["alpha/src/store.rs".into()],
+        ..Default::default()
+    }];
+    let p = passport(&t, &base, &head, &open);
+    assert!(p.changed_symbols.iter().any(|s| s.name == "helper" && s.change == SymbolChange::Removed));
+    let got: Vec<(u64, Confidence)> = p.collisions.iter().map(|c| (c.number, c.confidence)).collect();
+    assert_eq!(got, [(40, Confidence::High)], "{:#?}", p.collisions);
+}
+
+#[test]
+fn review_r33_a_symbol_in_a_file_both_changes_edit_is_left_to_related_changes() {
+    // R33-3/4: store.rs (changed here) imports util/mod.rs, and both
+    // changes edit util/mod.rs. Neither direction lists it.
+    let t = TestRepo::new("r33-shared");
+    let base = t.commit(BASE, "base");
+    let mut files = edited_open().to_vec();
+    files.push(("alpha/src/util/mod.rs", "pub fn helper() {\n    let _ = 1;\n}\n"));
+    let head = t.commit(&files, "edit both");
+    // Their symbol, in a file this change also edits.
+    let theirs = [OpenChange {
+        number: 50,
+        title: "Util".into(),
+        paths: vec!["alpha/src/util/mod.rs".into()],
+        symbols: vec![changed("alpha/src/util/mod.rs", "helper", SymbolChange::Removed)],
+        ..Default::default()
+    }];
+    let p = passport(&t, &base, &head, &theirs);
+    assert!(p.collisions.is_empty(), "their symbol: {:#?}", p.collisions);
+    // This change's symbol, in a file they also edit.
+    let head2 = {
+        let t2 = TestRepo::new("r33-shared-2");
+        let b = t2.commit(BASE, "base");
+        let h = t2.commit(&[("alpha/src/util/mod.rs", "pub fn helper() {\n    let _ = 1;\n}\n")], "edit helper");
+        let mine = [OpenChange {
+            number: 51,
+            title: "Store and util".into(),
+            paths: vec!["alpha/src/store.rs".into(), "alpha/src/util/mod.rs".into()],
+            ..Default::default()
+        }];
+        passport(&t2, &b, &h, &mine)
+    };
+    assert!(head2.collisions.is_empty(), "my symbol: {:#?}", head2.collisions);
+}
+
+#[test]
+fn review_r33_a_symbol_this_change_only_adds_clashes_with_nothing() {
+    // R33-4: direction two skips added symbols.
+    let t = TestRepo::new("r33-added");
+    let base = t.commit(BASE, "base");
+    let head = t.commit(&[("alpha/src/util/mod.rs", "pub fn helper() {\n}\n\npub fn extra() {\n}\n")], "add extra");
+    let open = [OpenChange {
+        number: 52,
+        title: "Store".into(),
+        paths: vec!["alpha/src/store.rs".into()],
+        ..Default::default()
+    }];
+    let p = passport(&t, &base, &head, &open);
+    assert!(p.changed_symbols.iter().any(|s| s.name == "extra" && s.change == SymbolChange::Added));
+    assert!(p.collisions.is_empty(), "{:#?}", p.collisions);
+}
+
+#[test]
+fn review_r33_many_clashes_fold_into_one_entry_and_the_list_is_capped() {
+    // R33-5: seven symbols (each listed twice) in one change make one
+    // entry with "and 6 more" and five pieces of evidence.
+    let t = TestRepo::new("r33-many");
+    let base = t.commit(BASE, "base");
+    let head = t.commit(edited_open(), "edit open");
+    let syms: Vec<_> =
+        (0..14).map(|i| changed("alpha/src/util/mod.rs", &format!("f{}", i % 7), SymbolChange::Modified)).collect();
+    let open = [OpenChange {
+        number: 53,
+        title: "Many".into(),
+        paths: vec!["alpha/src/util/mod.rs".into()],
+        symbols: syms,
+        ..Default::default()
+    }];
+    let p = passport(&t, &base, &head, &open);
+    assert_eq!(p.collisions.len(), 1, "{:#?}", p.collisions);
+    assert!(p.collisions[0].summary.ends_with(", and 6 more"), "{}", p.collisions[0].summary);
+    assert_eq!(p.collisions[0].evidence.len(), 5);
+
+    // Three clashing changes, two allowed: the rest is counted as unknown.
+    let one = |n: u64| OpenChange {
+        number: n,
+        title: "x".into(),
+        paths: vec!["alpha/src/util/mod.rs".into()],
+        symbols: vec![changed("alpha/src/util/mod.rs", "helper", SymbolChange::Modified)],
+        ..Default::default()
+    };
+    let many: Vec<_> = (100..103).map(one).collect();
+    let repo = GitRepo::new(t.path());
+    let cache = MemoryCache::default();
+    let (bg, _) = index_commit(&repo, &base, &cache, &IndexOptions::default()).unwrap();
+    let (hg, _) = index_commit(&repo, &head, &cache, &IndexOptions::default()).unwrap();
+    let diff = repo.diff(&base, &head).unwrap();
+    let key = RepoKey::parse("github:roma/fixture").unwrap();
+    let input = PassportInput {
+        repo: &key,
+        number: Some(5),
+        base: &bg,
+        head: &hg,
+        diff: &diff,
+        open_changes: &many,
+        stats: Default::default(),
+    };
+    let p = compute(&input, &PassportOptions { max_depth: 3, max_items: 2 });
+    assert_eq!(p.collisions.iter().map(|c| c.number).collect::<Vec<_>>(), [100, 101]);
+    let cut = p.unknowns.iter().find(|u| u.code == "list-truncated").expect("the cut is said");
+    assert!(cut.summary.contains("1 of 3 possible collisions"), "{}", cut.summary);
+}
+
+#[test]
+fn review_r33_a_collision_title_is_escaped_in_markdown() {
+    // R33-5: titles come from pull requests anyone can open.
+    let t = TestRepo::new("r33-md");
+    let base = t.commit(BASE, "base");
+    let head = t.commit(edited_open(), "edit open");
+    let open = [OpenChange {
+        number: 54,
+        title: "<img src=x> [click](http://e.example)".into(),
+        paths: vec!["alpha/src/util/mod.rs".into()],
+        symbols: vec![changed("alpha/src/util/mod.rs", "helper", SymbolChange::Removed)],
+        ..Default::default()
+    }];
+    let m = render_markdown(&passport(&t, &base, &head, &open));
+    assert!(m.contains("&lt;img src=x&gt;"), "{m}");
+    assert!(!m.contains("[click](http"), "{m}");
+}

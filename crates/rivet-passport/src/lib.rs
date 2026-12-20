@@ -381,7 +381,7 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
     let required_validation =
         required_validation(input, &changed_files, &reached, &gone, opts.max_depth, &mut unknowns);
     let related_changes = related_changes(input, &changed_files);
-    let collisions = collisions(input, &changed_files, &changed_symbols, opts);
+    let collisions = collisions(input, &changed_files, &changed_symbols);
 
     graph_unknowns(input, &mut unknowns);
     unknowns.push(Unknown {
@@ -709,17 +709,18 @@ fn related_changes(input: &PassportInput<'_>, files: &[ChangedFile]) -> Vec<Rela
 /// sharing a file: either one changes a symbol in a file that the other's
 /// changed files import. Read from this change's head graph, so imports
 /// the other change adds are not seen.
-fn collisions(
-    input: &PassportInput<'_>,
-    files: &[ChangedFile],
-    symbols: &[ChangedSymbol],
-    opts: &PassportOptions,
-) -> Vec<Collision> {
+fn collisions(input: &PassportInput<'_>, files: &[ChangedFile], symbols: &[ChangedSymbol]) -> Vec<Collision> {
     let g = input.head;
     let mine: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
     // Files in `paths` that import `target`, with the line.
     let importers = |target: &str, paths: &BTreeSet<&str>| -> Vec<(String, u32)> {
-        let Some(t) = g.file(target) else { return vec![] };
+        // A file this change deletes is gone from the head graph, and its
+        // symbols are all removed: who imported it is in the base graph.
+        let (g, t) = match (g.file(target), input.base.file(target)) {
+            (Some(t), _) => (g, t),
+            (None, Some(t)) => (input.base, t),
+            (None, None) => return vec![],
+        };
         let mut v: Vec<(String, u32)> = g
             .incoming(t)
             .filter(|e| paths.contains(g.files[e.from].path.as_str()))
@@ -793,8 +794,8 @@ fn collisions(
             evidence: found.into_iter().take(5).map(|f| f.2).collect(),
         });
     }
+    // `cap` cuts the list to `max_items` and counts the rest as unknown.
     out.sort_by(|a, b| b.confidence.cmp(&a.confidence).then(a.number.cmp(&b.number)));
-    out.truncate(opts.max_items);
     out
 }
 
@@ -884,6 +885,7 @@ fn cap(p: &mut ChangePassport, max: usize) {
     trim!(changed_symbols, "changed symbols");
     trim!(downstream_consumers, "downstream consumers");
     trim!(required_validation, "validation items");
+    trim!(collisions, "possible collisions");
     if !cut.is_empty() {
         p.unknowns.push(Unknown {
             code: "list-truncated".into(),

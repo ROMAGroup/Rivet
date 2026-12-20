@@ -578,3 +578,45 @@ fn review_r32_the_base_result_is_matched_by_source_and_name() {
     assert_eq!(p.ci_failures.len(), 1, "{:?}", p.ci_failures);
     assert!(p.ci_failures[0].reason.starts_with("Already failing on the base"), "{}", p.ci_failures[0].reason);
 }
+
+#[test]
+fn review_r33_the_worker_compares_with_an_open_changes_stored_symbols() {
+    // R33-2: #6 removes `helper` from src/util.rs; #5 edits src/store.rs,
+    // which imports it. Only #6's stored changed symbols can show this.
+    let remote = TestRepo::new("r33-worker");
+    let base = remote.commit(
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+            ("src/lib.rs", "pub mod store;\npub mod util;\n"),
+            ("src/util.rs", "pub fn helper() {}\n\npub fn other() {}\n"),
+            ("src/store.rs", "use crate::util::helper;\n\npub fn open() {\n    helper();\n}\n"),
+        ],
+        "base",
+    );
+    remote.git(&["checkout", "-q", "-b", "b6"]);
+    let h6 = remote.commit(&[("src/util.rs", "pub fn other() {}\n")], "drop helper");
+    remote.git(&["checkout", "-q", "main"]);
+    remote.git(&["checkout", "-q", "-b", "b5"]);
+    let h5 = remote.commit(
+        &[("src/store.rs", "use crate::util::helper;\n\npub fn open() {\n    helper();\n    helper();\n}\n")],
+        "edit open",
+    );
+    remote.git(&["checkout", "-q", "main"]);
+    let data = std::env::temp_dir().join(format!("rivet-worker-r33-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = LocalForge {
+        remote: remote.path().to_path_buf(),
+        published: RefCell::default(),
+        fail_publish: Cell::new(false),
+    };
+    let cfg = WorkerConfig::new(data.clone());
+    deliver(&store, "d1", "pull_request", &pr_event(6, "open", &base, &h6, "2026-12-13T10:00:00Z"));
+    deliver(&store, "d2", "pull_request", &pr_event(5, "open", &base, &h5, "2026-12-13T11:00:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    let p = store.passport(&repo, 5, &h5).unwrap().expect("passport");
+    let got: Vec<_> = p.collisions.iter().map(|c| (c.number, c.confidence)).collect();
+    assert_eq!(got, [(6, rivet_core::finding::Confidence::High)], "{:#?}", p.collisions);
+    let _ = std::fs::remove_dir_all(&data);
+}
