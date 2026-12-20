@@ -218,7 +218,8 @@ fills:
 - `explain_finding`: what a passport field or unknown code means and what
   to do about it.
 - `report_work_result`: an agent records what it did (success, failure or
-  partial, with a summary) in `work_results`. Nothing goes to GitHub.
+  partial, with a summary) in `work_results`, for a pull request Rivet has
+  seen. Nothing goes to GitHub.
 Bad input comes back as a tool error, never a crash. The server only
 reads, apart from that one append.
 

@@ -877,6 +877,14 @@ fn agents_read_context_and_report_results_over_mcp() {
     let (err, text) = call(8, "report_work_result", report);
     assert!(err && text.contains("must be one of success, failure, partial"), "{text}");
     assert_eq!(store.work_results(&repo, 15).unwrap().len(), 1, "nothing stored for a bad outcome");
+    // A pull request Rivet never saw is a readable error, not a stray row.
+    let mut unseen = serde_json::json!({ "repo": "github:roma/fixture", "number": 99 });
+    unseen["agent"] = "test agent".into();
+    unseen["outcome"] = "success".into();
+    unseen["summary"] = "done".into();
+    let (err, text) = call(14, "report_work_result", unseen);
+    assert!(err && text.contains("has not seen github:roma/fixture#99"), "{text}");
+    assert!(store.work_results(&repo, 99).unwrap().is_empty());
     assert!(call(9, "get_change_context", serde_json::json!({ "repo": "nope", "number": 15 })).0);
     assert!(call(10, "get_change_context", serde_json::json!({ "repo": "github:roma/fixture", "number": 99 })).0);
     assert!(call(11, "no_such_tool", serde_json::json!({})).0);

@@ -96,6 +96,14 @@ const EXPLANATIONS: &[(&str, &str)] = &[
     ),
     ("related_changes", "Open pull requests that change the same files or modules. Expect merge conflicts."),
     (
+        "affected_modules",
+        "Modules (crates, packages) the change touches directly, and those that depend on them. Their owners and tests are in scope.",
+    ),
+    (
+        "constraints",
+        "Ownership, protected paths and policy rules that apply. Empty until Rivet reads them; see `constraints-not-modelled`.",
+    ),
+    (
         "ci-none",
         "No CI result was reported for this commit yet. Wait for CI, or check that CI runs on this repository.",
     ),
@@ -218,6 +226,11 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<String, String> {
         }
         "report_work_result" => {
             let (repo, number) = change_args(args)?;
+            // Only for pull requests Rivet has seen, so a typo in `repo` or
+            // `number` is an error, not a result nobody will find.
+            if store.change_request(&repo, number).map_err(|e| e.to_string())?.is_none() {
+                return Err(format!("Rivet has not seen {repo}#{number}; check `repo` and `number`"));
+            }
             let text = |k: &str, max: usize| -> Result<String, String> {
                 let v = args.get(k).and_then(Value::as_str).ok_or(format!("`{k}` is required"))?;
                 if v.trim().is_empty() {
@@ -280,6 +293,36 @@ mod tests {
         assert!(codes.len() >= 10, "found {codes:?}");
         for c in &codes {
             assert!(EXPLANATIONS.iter().any(|(k, _)| k == c), "`{c}` has no explanation");
+        }
+    }
+
+    #[test]
+    fn every_passport_finding_field_is_explained() {
+        // Identity fields and stats need no advice; every finding list does.
+        let p = rivet_core::passport::ChangePassport {
+            schema: String::new(),
+            repo: rivet_core::RepoKey::parse("github:o/r").unwrap(),
+            number: None,
+            base_sha: String::new(),
+            head_sha: String::new(),
+            changed_files: vec![],
+            changed_symbols: vec![],
+            affected_modules: vec![],
+            downstream_consumers: vec![],
+            related_changes: vec![],
+            constraints: vec![],
+            required_validation: vec![],
+            completed_validation: vec![],
+            ci_risk: vec![],
+            ci_failures: vec![],
+            collisions: vec![],
+            unknowns: vec![],
+            stats: Default::default(),
+        };
+        let v = serde_json::to_value(p).unwrap();
+        let skip = ["schema", "repo", "number", "base_sha", "head_sha", "unknowns", "stats"];
+        for k in v.as_object().unwrap().keys().filter(|k| !skip.contains(&k.as_str())) {
+            assert!(EXPLANATIONS.iter().any(|(c, _)| c == k), "field `{k}` has no explanation");
         }
     }
 }
