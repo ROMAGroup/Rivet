@@ -55,6 +55,7 @@ pub struct FlowReport {
     pub unknowns: Vec<String>,
 }
 
+/// The middle value; with an even count, the upper of the two middle ones.
 fn median(mut v: Vec<i64>) -> Option<i64> {
     if v.is_empty() {
         return None;
@@ -135,7 +136,7 @@ pub fn report(store: &Store, repo: &RepoKey) -> Result<FlowReport> {
     let missing = |f: fn(&ChangeFlow) -> Option<i64>| changes.iter().filter(|c| f(c).is_none()).count();
     for (n, what) in [
         (missing(|c| c.review_wait_ms), "had no review Rivet saw"),
-        (missing(|c| c.ci_time_ms), "had no CI result on their final head"),
+        (missing(|c| c.ci_time_ms), "had no CI result on their final head after its last push"),
     ] {
         if n > 0 {
             unknowns.push(format!("{n} timed change request(s) {what}."));
@@ -279,6 +280,7 @@ mod tests {
     fn medians_and_markdown() {
         assert_eq!(median(vec![]), None);
         assert_eq!(median(vec![3, 1, 2]), Some(2));
+        assert_eq!(median(vec![4, 1, 3, 2]), Some(3), "upper middle");
         assert_eq!(dur(Some(90 * MIN)), "90 min");
         assert_eq!(dur(Some(3 * 60 * MIN)), "3.0 h");
         assert_eq!(dur(None), "unknown");

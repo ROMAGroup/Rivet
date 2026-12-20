@@ -36,9 +36,13 @@ impl Store {
     /// When the last finished CI report on a commit at or before `until_ms`
     /// arrived, by the provider's clock. A re-run after the merge says
     /// nothing about how long CI held the merge up, so it is left out.
+    /// Review gates are not CI: ROMA's `review-gate` status (and the
+    /// workflow job that sets it) passes when the independent reviewer
+    /// does, so counting it would fold the review wait into CI time.
     pub fn ci_finished_at(&self, repo: &RepoKey, head_sha: &str, until_ms: i64) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
-            "SELECT MAX(updated_at_ms) FROM ci_runs WHERE repo = ?1 AND head_sha = ?2 AND updated_at_ms <= ?3",
+            "SELECT MAX(updated_at_ms) FROM ci_runs WHERE repo = ?1 AND head_sha = ?2 AND updated_at_ms <= ?3
+               AND NOT (name = 'review-gate' OR (source = 'check_run' AND name LIKE '% / review-gate'))",
             params![repo.to_string(), head_sha, until_ms],
             |r| r.get(0),
         )?)

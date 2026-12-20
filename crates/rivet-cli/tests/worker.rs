@@ -674,3 +674,131 @@ fn flow_autopsy_times_a_merged_change() {
     assert_eq!(c.slowest.as_deref(), Some("merge_wait"));
     assert!(rivet_cli::flow::render_markdown(&r).contains("wait to merge **2.0 h**"));
 }
+
+/// #14 opened at 10:00, the given CI, a review at 11:00, merged at 13:00.
+fn r34_timed(s: &Setup, tag: &str, ci: &[(&str, &str, Vec<u8>)]) -> rivet_cli::flow::FlowReport {
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let pr = |action: &str, state: &str, merged_at: Option<&str>, updated: &str| {
+        let mut v: serde_json::Value = serde_json::from_slice(&pr_event(14, state, &s.base, &s.head, updated)).unwrap();
+        v["action"] = action.into();
+        v["pull_request"]["created_at"] = "2026-12-13T10:00:00Z".into();
+        v["pull_request"]["merged"] = merged_at.is_some().into();
+        v["pull_request"]["merged_at"] = merged_at.into();
+        serde_json::to_vec(&v).unwrap()
+    };
+    deliver(&store, &format!("{tag}-o"), "pull_request", &pr("opened", "open", None, "2026-12-13T10:00:00Z"));
+    for (id, kind, body) in ci {
+        deliver(&store, &format!("{tag}-{id}"), kind, body);
+    }
+    let review = serde_json::to_vec(&serde_json::json!({
+        "action": "submitted", "review": { "submitted_at": "2026-12-13T11:00:00Z" },
+        "pull_request": { "number": 14 }, "repository": { "full_name": "roma/fixture" },
+    }))
+    .unwrap();
+    deliver(&store, &format!("{tag}-r"), "pull_request_review", &review);
+    deliver(
+        &store,
+        &format!("{tag}-m"),
+        "pull_request",
+        &pr("closed", "closed", Some("2026-12-13T13:00:00Z"), "2026-12-13T13:00:00Z"),
+    );
+    drain(&mut store, &forge, &cfg).unwrap();
+    rivet_cli::flow::report(&store, &RepoKey::parse("github:roma/fixture").unwrap()).unwrap()
+}
+
+#[test]
+fn review_r34_review_gates_do_not_end_ci_time() {
+    // R34-1: ROMA's review-gate status (and its workflow job) passes when
+    // the independent reviewer does: a review, not CI.
+    let s = Setup::new("r34-gate");
+    let ci = [
+        ("c", "check_run", check_run_event("test", &s.head, "completed", Some("success"), "2026-12-13T10:20:00Z")),
+        ("g", "status", status_event("review-gate", &s.head, "success", "2026-12-13T12:30:00Z")),
+        (
+            "j",
+            "check_run",
+            check_run_event("gate / review-gate", &s.head, "completed", Some("success"), "2026-12-13T12:31:00Z"),
+        ),
+    ];
+    let c = r34_timed(&s, "gate", &ci).changes[0].clone();
+    let min = 60_000;
+    assert_eq!(c.ci_time_ms, Some(20 * min), "CI was done at 10:20: {c:?}");
+    assert_eq!(c.merge_wait_ms, Some(120 * min), "from the review at 11:00: {c:?}");
+}
+
+#[test]
+fn review_r34_ci_time_ends_at_the_last_ci_result() {
+    // R34-3: CI held the merge until the later of two checks.
+    let s = Setup::new("r34-last-ci");
+    let ci = [
+        ("a", "check_run", check_run_event("lint", &s.head, "completed", Some("success"), "2026-12-13T10:05:00Z")),
+        ("b", "check_run", check_run_event("test", &s.head, "completed", Some("success"), "2026-12-13T10:40:00Z")),
+    ];
+    let r = r34_timed(&s, "last", &ci);
+    assert_eq!(r.changes[0].ci_time_ms, Some(40 * 60_000), "{:?}", r.changes[0]);
+}
+
+#[test]
+fn review_r34_windows_start_at_the_last_push_and_the_last_ready() {
+    // R34-2/4: a second push restarts CI; a second ready restarts the wait.
+    use rivet_core::{FlowMark, FlowStep, Provider};
+    let min = 60_000;
+    let repo = RepoKey::new(Provider::Github, "o", "r").unwrap();
+    let mark = |step, at: i64| FlowMark { repo: repo.clone(), number: 1, step, at_ms: at * min };
+    let marks = [
+        mark(FlowStep::Opened, 0),
+        mark(FlowStep::ReadyForReview, 5),
+        mark(FlowStep::HeadPushed, 20),
+        mark(FlowStep::ReadyForReview, 30),
+        mark(FlowStep::HeadPushed, 60),
+        mark(FlowStep::Reviewed, 70),
+        mark(FlowStep::Merged, 100),
+    ];
+    let refs: Vec<&FlowMark> = marks.iter().collect();
+    let c = rivet_cli::flow::time_change(1, "t", &refs, Some(90 * min)).unwrap();
+    assert_eq!(c.ci_time_ms, Some(30 * min), "from the push at 60");
+    assert_eq!(c.review_wait_ms, Some(40 * min), "from the ready at 30");
+}
+
+#[test]
+fn review_r34_the_report_is_newest_merge_first_and_counts_untimed_changes() {
+    // R34-5, and the Markdown table's 20-row limit.
+    let s = Setup::new("r34-report");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let pr = |n: u64, action: &str, merged_at: Option<&str>| {
+        let state = if merged_at.is_some() { "closed" } else { "open" };
+        let updated = merged_at.unwrap_or("2026-12-13T09:00:00Z");
+        let mut v: serde_json::Value = serde_json::from_slice(&pr_event(n, state, &s.base, &s.head, updated)).unwrap();
+        v["action"] = action.into();
+        v["pull_request"]["created_at"] = "2026-12-13T09:00:00Z".into();
+        v["pull_request"]["merged"] = merged_at.is_some().into();
+        v["pull_request"]["merged_at"] = merged_at.into();
+        serde_json::to_vec(&v).unwrap()
+    };
+    // 22 changes, #100 merged first and #121 last.
+    for i in 0..22u64 {
+        let n = 100 + i;
+        deliver(&store, &format!("o{n}"), "pull_request", &pr(n, "opened", None));
+        let at = format!("2026-12-13T10:{:02}:00Z", i);
+        deliver(&store, &format!("m{n}"), "pull_request", &pr(n, "closed", Some(&at)));
+    }
+    // Opened before Rivet watched: merged, but not timed.
+    deliver(&store, "m200", "pull_request", &pr(200, "closed", Some("2026-12-13T11:00:00Z")));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let r = rivet_cli::flow::report(&store, &RepoKey::parse("github:roma/fixture").unwrap()).unwrap();
+    let order: Vec<u64> = r.changes.iter().map(|c| c.number).collect();
+    assert_eq!(order.len(), 22);
+    assert_eq!((order[0], order[21]), (121, 100), "newest merge first: {order:?}");
+    assert!(
+        r.unknowns.iter().any(|u| u.starts_with("1 merged change request(s) were opened before")),
+        "{:?}",
+        r.unknowns
+    );
+    let md = rivet_cli::flow::render_markdown(&r);
+    assert_eq!(md.lines().filter(|l| l.starts_with("| 1")).count(), 20, "newest 20 rows:\n{md}");
+    assert!(!md.contains("| 100 |") && !md.contains("| 101 |"), "{md}");
+}

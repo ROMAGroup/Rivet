@@ -199,7 +199,12 @@ each merged change request Rivet saw opened (schema
 - the slowest of the three, and medians across the repository.
 Only reviews between ready for review and the merge count: a review on
 a draft starts nothing and one after the merge held nothing up. CI and
-reviews after the merge are left out. A stage Rivet didn't see is left
+reviews after the merge are left out. Review gates are not CI: the
+`review-gate` status and the workflow job that sets it pass when the
+independent reviewer does, so they never end CI time. Any submitted
+review counts, including a bot's or the author's own comment review.
+Medians take the upper middle value when the count is even; the Markdown
+table shows the newest 20 change requests. A stage Rivet didn't see is left
 untimed and counted as unknown.
 
 ## Data model
