@@ -197,7 +197,10 @@ each merged change request Rivet saw opened (schema
 - wait to merge: the later of the last review and the last CI result, to
   the merge;
 - the slowest of the three, and medians across the repository.
-A stage Rivet didn't see is left untimed and counted as unknown.
+Only reviews between ready for review and the merge count: a review on
+a draft starts nothing and one after the merge held nothing up. CI and
+reviews after the merge are left out. A stage Rivet didn't see is left
+untimed and counted as unknown.
 
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and

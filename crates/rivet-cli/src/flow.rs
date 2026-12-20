@@ -23,7 +23,8 @@ pub struct ChangeFlow {
     pub review_wait_ms: Option<i64>,
     /// From the last push before merging to the last CI result on that head.
     pub ci_time_ms: Option<i64>,
-    /// From the later of the last review and the last CI result to merging.
+    /// From the later of the last review (after ready, before merging) and
+    /// the last CI result to merging.
     pub merge_wait_ms: Option<i64>,
     /// From opened to merged.
     pub total_ms: i64,
@@ -72,8 +73,14 @@ pub fn time_change(number: u64, title: &str, marks: &[&FlowMark], ci_done: Optio
     let opened = first(FlowStep::Opened)?;
     let merged = first(FlowStep::Merged)?;
     let ready = last_before(FlowStep::ReadyForReview, merged).unwrap_or(opened);
-    let first_review = marks.iter().find(|m| m.step == FlowStep::Reviewed && m.at_ms >= ready).map(|m| m.at_ms);
-    let last_review = last_before(FlowStep::Reviewed, merged);
+    // A review left after the merge held nothing up.
+    let first_review =
+        marks.iter().find(|m| m.step == FlowStep::Reviewed && m.at_ms >= ready && m.at_ms <= merged).map(|m| m.at_ms);
+    let last_review = marks
+        .iter()
+        .filter(|m| m.step == FlowStep::Reviewed && m.at_ms >= ready && m.at_ms <= merged)
+        .map(|m| m.at_ms)
+        .max();
     let last_push = last_before(FlowStep::HeadPushed, merged).unwrap_or(opened).max(opened);
     let ci_done = ci_done.filter(|&t| t >= last_push && t <= merged);
     let review_wait_ms = first_review.map(|r| r - ready);
@@ -243,6 +250,29 @@ mod tests {
         assert_eq!(c.ci_time_ms, None);
         let unopened = [mark(FlowStep::Merged, 30)];
         assert!(time_change(1, "t", &unopened.iter().collect::<Vec<_>>(), None).is_none());
+    }
+
+    #[test]
+    fn only_reviews_between_ready_and_merge_and_ci_after_the_last_push_count() {
+        // A review on the draft, before it was ready, starts nothing; a
+        // review left after the merge held nothing up. CI that finished
+        // before the last push was for an older head.
+        let marks = [
+            mark(FlowStep::Opened, 0),
+            mark(FlowStep::Reviewed, 5),
+            mark(FlowStep::ReadyForReview, 10),
+            mark(FlowStep::HeadPushed, 60),
+            mark(FlowStep::Merged, 100),
+            mark(FlowStep::Reviewed, 120),
+        ];
+        let refs: Vec<&FlowMark> = marks.iter().collect();
+        let c = time_change(1, "t", &refs, Some(40 * MIN)).unwrap();
+        assert_eq!(c.review_wait_ms, None, "no review between ready and merge: {c:?}");
+        assert_eq!(c.ci_time_ms, None, "CI at 40 predates the push at 60: {c:?}");
+        assert_eq!(c.merge_wait_ms, None, "nothing timed to merge from: {c:?}");
+        let c = time_change(1, "t", &refs, Some(75 * MIN)).unwrap();
+        assert_eq!(c.ci_time_ms, Some(15 * MIN));
+        assert_eq!(c.merge_wait_ms, Some(25 * MIN), "from CI done at 75, not the late review");
     }
 
     #[test]
