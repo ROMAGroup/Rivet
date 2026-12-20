@@ -43,6 +43,9 @@ pub fn render_markdown(p: &ChangePassport) -> String {
         format!("`{}`: {} ({:?} confidence)", code(&v.target), md(&v.reason), v.confidence)
     });
     section(&mut s, "CI results", &p.completed_validation, |v| format!("`{}`: {}", code(&v.target), md(&v.reason)));
+    section(&mut s, "Why CI failed", &p.ci_failures, |v| {
+        format!("`{}`: {} ({:?} confidence)", code(&v.target), md(&v.reason), v.confidence)
+    });
     section(&mut s, "CI checks at risk", &p.ci_risk, |v| {
         format!("`{}`: {} ({:?} confidence)", code(&v.target), md(&v.reason), v.confidence)
     });
@@ -173,6 +176,7 @@ mod tests {
             required_validation: vec![],
             completed_validation: vec![],
             ci_risk: vec![],
+            ci_failures: vec![],
             unknowns: vec![],
             stats: PassportStats::default(),
         }

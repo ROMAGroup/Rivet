@@ -3,7 +3,7 @@
 //! current version outside its transaction, so both can try to create the
 //! tables and one fails with "table events already exists".
 /// Newest schema version; update with each migration.
-const LATEST_SCHEMA: i64 = 3;
+const LATEST_SCHEMA: i64 = 4;
 
 use rivet_store::Store;
 use std::sync::{Arc, Barrier};

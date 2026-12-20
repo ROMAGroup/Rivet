@@ -15,8 +15,8 @@ use rivet_index::git::GitRepo;
 use rivet_index::mirror::FetchAuth;
 use rivet_index::{IndexOptions, index_commit};
 use rivet_passport::{
-    CiSample, OpenChange, PassportInput, PassportOptions, apply_ci, apply_ci_history, ci_not_passed, compute,
-    render_markdown,
+    CiSample, FailureFacts, OpenChange, PassportInput, PassportOptions, apply_ci, apply_ci_history, ci_not_passed,
+    compute, explain_failures, render_markdown,
 };
 use rivet_store::Store;
 use rivet_store::{ApplyOutcome, ClaimedEvent, FailOutcome, RetryPolicy};
@@ -232,6 +232,24 @@ fn ci_samples(store: &Store, repo: &RepoKey) -> Result<Vec<CiSample>> {
     Ok(out)
 }
 
+/// Fills a passport's CI fields from stored reports: finished checks, what
+/// is still missing, and why each failed check failed.
+fn refresh_ci(store: &Store, cfg: &WorkerConfig, p: &mut ChangePassport) -> Result<()> {
+    let ci = ci_for(store, &p.repo, &p.head_sha)?;
+    apply_ci(p, &ci, &cfg.passport);
+    let base = ci_for(store, &p.repo, &p.base_sha)?;
+    let mut facts = Vec::new();
+    for r in &ci {
+        let Some(conclusion) = r.conclusion.filter(|c| c.ran_and_failed()) else { continue };
+        let on_base = base.iter().find(|b| b.source == r.source && b.name == r.name).and_then(|b| b.conclusion);
+        let passed_here = store.ci_rerun_passes(&p.repo, &p.head_sha, r.source, &r.name)?;
+        let flaky_elsewhere = store.ci_flaky_commits(&p.repo, r.source, &r.name, &p.head_sha)?;
+        facts.push(FailureFacts { name: r.name.clone(), conclusion, base: on_base, passed_here, flaky_elsewhere });
+    }
+    explain_failures(p, &facts);
+    Ok(())
+}
+
 /// CI results for a commit, without Rivet's own check run.
 fn ci_for(store: &Store, repo: &RepoKey, head_sha: &str) -> Result<Vec<CiResult>> {
     Ok(store.ci_results(repo, head_sha)?.into_iter().filter(|r| r.name != CHECK_NAME).collect())
@@ -255,6 +273,7 @@ fn ci_reported(
     if let Some(id) = installation_id {
         store.note_repository(&result.repo, id, seq)?;
     }
+    store.log_ci_run(result, seq)?;
     if store.record_ci(result, seq)? == ApplyOutcome::Stale {
         return Ok(format!("stale CI result for {} ignored", result.name));
     }
@@ -272,7 +291,7 @@ fn ci_reported(
             continue;
         }
         let mut passport = saved.clone();
-        apply_ci(&mut passport, &ci, &cfg.passport);
+        refresh_ci(store, cfg, &mut passport)?;
         if passport == saved {
             out.push(format!("#{} CI unchanged", cr.number));
             continue;
@@ -323,7 +342,7 @@ pub fn analyse(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, state: &Cha
         return Ok(format!("#{} already analysed at {}", state.number, &state.head_sha[..12]));
     }
     let mut passport = build_passport(store, cfg, state, &repo, &base)?;
-    apply_ci(&mut passport, &ci_for(store, &state.repo, &state.head_sha)?, &cfg.passport);
+    refresh_ci(store, cfg, &mut passport)?;
     apply_ci_history(&mut passport, &ci_samples(store, &state.repo)?, &cfg.passport);
     let run = check_run(&passport);
     // Publish first, then save: the saved passport is what marks this head

@@ -215,6 +215,10 @@ pub struct ChangePassport {
     /// at risk first. Empty in passports stored before it was recorded.
     #[serde(default)]
     pub ci_risk: Vec<ValidationItem>,
+    /// Why each failed CI check on the head commit failed, as far as Rivet
+    /// can tell: flaky, already failing on the base, or likely this change.
+    #[serde(default)]
+    pub ci_failures: Vec<ValidationItem>,
     /// What Rivet could not establish.
     pub unknowns: Vec<Unknown>,
     /// How it was computed.

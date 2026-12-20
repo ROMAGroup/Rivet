@@ -383,3 +383,198 @@ fn a_new_change_learns_which_checks_failed_on_earlier_ones() {
     // The earlier change's own passport does not list itself.
     assert!(store.passport(&repo, 11, &s.head).unwrap().unwrap().ci_risk.is_empty());
 }
+
+#[test]
+fn failed_checks_are_explained_against_the_base_and_reruns() {
+    let s = Setup::new("forensics");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    // main's CI: `test` passed, `lint` was already failing.
+    deliver(
+        &store,
+        "b1",
+        "check_run",
+        &check_run_event("test", &s.base, "completed", Some("success"), "2026-12-13T09:00:00Z"),
+    );
+    deliver(
+        &store,
+        "b2",
+        "check_run",
+        &check_run_event("lint", &s.base, "completed", Some("failure"), "2026-12-13T09:00:00Z"),
+    );
+    deliver(&store, "d1", "pull_request", &pr_event(13, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    // On the change: `test` fails, `lint` fails, `docs` fails, passes on a re-run, then fails again.
+    deliver(
+        &store,
+        "c1",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
+    deliver(
+        &store,
+        "c2",
+        "check_run",
+        &check_run_event("lint", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
+    deliver(
+        &store,
+        "c3",
+        "check_run",
+        &check_run_event("docs", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
+    deliver(
+        &store,
+        "c4",
+        "check_run",
+        &check_run_event("docs", &s.head, "completed", Some("success"), "2026-12-13T10:06:00Z"),
+    );
+    deliver(
+        &store,
+        "c5",
+        "check_run",
+        &check_run_event("docs", &s.head, "completed", Some("failure"), "2026-12-13T10:07:00Z"),
+    );
+    // `build` was cancelled on the change: no cause to find. `fmt` was
+    // cancelled on main and fails on the change: main says nothing either way.
+    deliver(
+        &store,
+        "c6",
+        "check_run",
+        &check_run_event("build", &s.head, "completed", Some("cancelled"), "2026-12-13T10:05:00Z"),
+    );
+    deliver(
+        &store,
+        "b3",
+        "check_run",
+        &check_run_event("fmt", &s.base, "completed", Some("cancelled"), "2026-12-13T09:00:00Z"),
+    );
+    deliver(
+        &store,
+        "c7",
+        "check_run",
+        &check_run_event("fmt", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
+    drain(&mut store, &forge, &cfg).unwrap();
+
+    let p = store.passport(&repo, 13, &s.head).unwrap().unwrap();
+    let why: std::collections::BTreeMap<&str, &str> =
+        p.ci_failures.iter().map(|v| (v.target.as_str(), v.reason.as_str())).collect();
+    assert!(why["test"].starts_with("Passed on the base commit"), "{why:?}");
+    assert!(why["lint"].starts_with("Already failing on the base commit"), "{why:?}");
+    assert!(why["docs"].starts_with("Flaky: it both passed and failed on this commit"), "{why:?}");
+    assert!(!why.contains_key("build"), "a cancelled check is not explained: {why:?}");
+    assert!(why["fmt"].starts_with("Cause unknown"), "{why:?}");
+    let last = forge.published.borrow().last().unwrap().summary.clone();
+    assert!(last.contains("### Why CI failed"), "{last}");
+}
+
+/// A check run in a given check suite.
+fn suite_check_run(name: &str, head: &str, conclusion: &str, suite: u64, at: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "action": "completed",
+        "installation": { "id": 42 },
+        "repository": { "full_name": "roma/fixture" },
+        "check_run": {
+            "name": name, "head_sha": head, "status": "completed", "conclusion": conclusion,
+            "started_at": "2026-12-13T10:01:00Z", "completed_at": at,
+            "app": { "slug": "github-actions" },
+            "check_suite": { "id": suite },
+        },
+    }))
+    .unwrap()
+}
+
+/// A finished commit status.
+fn status_event(context: &str, sha: &str, state: &str, at: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "installation": { "id": 42 },
+        "repository": { "full_name": "roma/fixture" },
+        "sha": sha, "context": context, "state": state, "updated_at": at,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn review_r32_a_job_name_shared_by_two_workflows_is_not_flaky() {
+    // GitHub names a check run after its job, so two workflows can report
+    // one name on one commit (AgentEvals' `budget / ci-budget`). A pass in
+    // one and a failure in the other is not a re-run.
+    let s = Setup::new("r32-suites");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    let name = "budget / ci-budget";
+    deliver(&store, "b1", "check_run", &suite_check_run(name, &s.base, "success", 1, "2026-12-13T09:00:00Z"));
+    deliver(&store, "d1", "pull_request", &pr_event(32, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    deliver(&store, "c1", "check_run", &suite_check_run(name, &s.head, "success", 10, "2026-12-13T10:05:00Z"));
+    deliver(&store, "c2", "check_run", &suite_check_run(name, &s.head, "failure", 20, "2026-12-13T10:06:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let p = store.passport(&repo, 32, &s.head).unwrap().unwrap();
+    let got = p.ci_failures.iter().find(|v| v.target == name).expect("the failure is explained");
+    assert!(got.reason.starts_with("Passed on the base commit"), "two workflows, not a re-run: {}", got.reason);
+}
+
+#[test]
+fn review_r32_a_rerun_in_one_check_suite_is_flaky() {
+    let s = Setup::new("r32-rerun");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    deliver(&store, "d1", "pull_request", &pr_event(33, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    deliver(&store, "c1", "check_run", &suite_check_run("check", &s.head, "success", 10, "2026-12-13T10:05:00Z"));
+    deliver(&store, "c2", "check_run", &suite_check_run("check", &s.head, "failure", 10, "2026-12-13T10:06:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let p = store.passport(&repo, 33, &s.head).unwrap().unwrap();
+    assert!(p.ci_failures[0].reason.starts_with("Flaky"), "{}", p.ci_failures[0].reason);
+}
+
+#[test]
+fn review_r32_a_failure_known_before_analysis_is_explained() {
+    // CI can finish before the change is analysed; the first passport must
+    // already explain the failure.
+    let s = Setup::new("r32-early");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    deliver(
+        &store,
+        "b1",
+        "check_run",
+        &check_run_event("test", &s.base, "completed", Some("success"), "2026-12-13T09:00:00Z"),
+    );
+    deliver(
+        &store,
+        "c1",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T09:30:00Z"),
+    );
+    deliver(&store, "d1", "pull_request", &pr_event(34, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let p = store.passport(&repo, 34, &s.head).unwrap().unwrap();
+    assert_eq!(p.ci_failures.len(), 1, "{:?}", p.ci_failures);
+    assert!(p.ci_failures[0].reason.starts_with("Passed on the base commit"), "{}", p.ci_failures[0].reason);
+}
+
+#[test]
+fn review_r32_the_base_result_is_matched_by_source_and_name() {
+    // A check run and a commit status can share a name. A failing status is
+    // compared with the base's status, not the base's check run.
+    let s = Setup::new("r32-source");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    deliver(&store, "b1", "check_run", &suite_check_run("test", &s.base, "success", 1, "2026-12-13T09:00:00Z"));
+    deliver(&store, "b2", "status", &status_event("test", &s.base, "failure", "2026-12-13T09:00:00Z"));
+    deliver(&store, "d1", "pull_request", &pr_event(35, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    deliver(&store, "c1", "status", &status_event("test", &s.head, "failure", "2026-12-13T10:05:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let p = store.passport(&repo, 35, &s.head).unwrap().unwrap();
+    assert_eq!(p.ci_failures.len(), 1, "{:?}", p.ci_failures);
+    assert!(p.ci_failures[0].reason.starts_with("Already failing on the base"), "{}", p.ci_failures[0].reason);
+}
