@@ -254,9 +254,12 @@ fn refresh_ci(store: &Store, cfg: &WorkerConfig, p: &mut ChangePassport) -> Resu
     Ok(())
 }
 
-/// CI results for a commit, without Rivet's own check run.
-fn ci_for(store: &Store, repo: &RepoKey, head_sha: &str) -> Result<Vec<CiResult>> {
-    Ok(store.ci_results(repo, head_sha)?.into_iter().filter(|r| r.name != CHECK_NAME).collect())
+/// CI results for a commit, without Rivet's own check run and review gates.
+/// A gate waits for the review, so counting it would keep CI results from
+/// the reviewer until the review is over.
+pub(crate) fn ci_for(store: &Store, repo: &RepoKey, head_sha: &str) -> Result<Vec<CiResult>> {
+    let all = store.ci_results(repo, head_sha)?;
+    Ok(all.into_iter().filter(|r| r.name != CHECK_NAME && !r.is_review_gate()).collect())
 }
 
 /// Records a CI result. Once every check on an open change request's

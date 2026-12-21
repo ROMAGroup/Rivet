@@ -82,7 +82,10 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    Once no check on an open change request's analysed head is still
    running, its passport is refreshed with the results and published
    again: one update per round of CI. While checks run, or before any
-   report arrives, the passport lists that as an unknown.
+   report arrives, the passport lists that as an unknown. Review gates
+   (the `review-gate` status and the job that sets it) are not CI: they
+   wait for the review, so the passport and `get_validation_plan` leave
+   them out and the reviewer gets the CI results.
 9. A `push` is recorded in `pushes`. When the branch is the base of an
    open change request, its new commit is fetched and indexed at once, so
    the next passport against that branch reads every file from the cache.

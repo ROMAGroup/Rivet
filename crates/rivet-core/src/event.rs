@@ -214,6 +214,15 @@ pub struct CiResult {
     pub check_suite: Option<u64>,
 }
 
+impl CiResult {
+    /// True for ROMA's `review-gate` status and the workflow job that sets
+    /// it. A review gate follows the review, not the build: it stays pending
+    /// until the review passes, so it is not a CI result.
+    pub fn is_review_gate(&self) -> bool {
+        self.name == "review-gate" || (self.source == CiSource::CheckRun && self.name.ends_with(" / review-gate"))
+    }
+}
+
 /// A moment in a change request's life that Flow Autopsy times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

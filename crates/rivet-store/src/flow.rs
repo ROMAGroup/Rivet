@@ -38,7 +38,8 @@ impl Store {
     /// nothing about how long CI held the merge up, so it is left out.
     /// Review gates are not CI: ROMA's `review-gate` status (and the
     /// workflow job that sets it) passes when the independent reviewer
-    /// does, so counting it would fold the review wait into CI time.
+    /// does, so counting it would fold the review wait into CI time. Keep
+    /// this the same rule as `CiResult::is_review_gate`.
     pub fn ci_finished_at(&self, repo: &RepoKey, head_sha: &str, until_ms: i64) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
             "SELECT MAX(updated_at_ms) FROM ci_runs WHERE repo = ?1 AND head_sha = ?2 AND updated_at_ms <= ?3
