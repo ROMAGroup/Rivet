@@ -4,7 +4,7 @@ What this repo produces that other ROMA repos read. Rules:
 https://github.com/ROMAGroup/About/blob/main/working-across-repos.md
 
 ## Change Passport
-- Version: 1.4.0 (schema id `rivet.change-passport/1`)
+- Version: 1.4.1 (schema id `rivet.change-passport/1`)
 - What: JSON describing one change request's impact, with evidence and
   confidence on every item. Fields are in [docs/design.md](docs/design.md).
 - Where: `rivet passport --repo-dir DIR --base REV` prints it; the worker
@@ -51,6 +51,9 @@ Example (trimmed):
 - 1.4.0: new list `collisions`: open changes that may clash in meaning
   without sharing a file (number, title, summary, confidence, evidence).
   Additive.
+- 1.4.1: review gates (the `review-gate` status and its job) no longer
+  appear in `completed_validation`, `ci_risk` or `ci_failures`, nor hold
+  back CI results with `ci-pending`. Same fields.
 
 ## Flow Autopsy report
 - Version: 1.0.0 (schema id `rivet.flow-autopsy/1`)
@@ -65,7 +68,7 @@ Example (trimmed):
 - 1.0.0: first version.
 
 ## MCP tools
-- Version: 1.0.0 (protocol `2025-06-18`)
+- Version: 1.0.1 (protocol `2025-06-18`)
 - What: `rivet mcp --db FILE`, an MCP server on stdio with the tools
   `get_change_context`, `get_validation_plan`, `explain_finding` and
   `report_work_result`. Inputs: `repo` as `github:OWNER/NAME`, `number`.
@@ -73,3 +76,4 @@ Example (trimmed):
 
 ### Changes
 - 1.0.0: first version.
+- 1.0.1: `get_validation_plan` leaves review gates out of `ci_on_head`.
