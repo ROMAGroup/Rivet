@@ -18,8 +18,6 @@ How Rivet is built, why, and what is built so far. For setup see
 | Flow Autopsy | Milestone 6: `rivet flow` |
 | Agent-Aware Integration (MCP) | Milestone 7: `rivet mcp` |
 
-Milestone 1 arrives as a stack of PRs; this table is true once they merge.
-
 ## Principles
 - **Evidence or "unknown".** Every finding has a confidence (low, medium,
   high, certain) and evidence. What Rivet can't see goes in the passport's
@@ -59,7 +57,7 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
 | `rivet-store` | SQLite (WAL): event log and work queue, repositories, change requests, analysis cache, passports |
 | `rivet-index` | Git reading via the `git` CLI, language detection, manifests, per-file extraction, diff, Change Graph |
 | `rivet-passport` | Computes and renders the Change Passport |
-| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `index`, `passport` |
+| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `index`, `passport`, `flow`, `mcp` |
 
 ### Event flow
 1. `rivet serve` checks size (25 MB, GitHub's limit), headers and the
@@ -256,11 +254,13 @@ mirrors are not locked against a second worker.
 | 6 | Flow Autopsy: review and CI wait analysis | Built |
 | 7 | MCP tools: `get_change_context`, `get_validation_plan`, `explain_finding`, `report_work_result` | Built |
 
-Known gaps in milestone 1:
+Known gaps, left on purpose (checked 2026-12-21):
 - Workspace packages whose `package.json` entry points at unbuilt output
-  (`dist/`) stay unresolved.
-- Macro-generated modules and items aren't seen.
-- A local `rivet passport` doesn't read CI, so it lists CI as unknown.
+  (`dist/`) stay unresolved. No ROMA repo has one.
+- Macro-generated modules and items aren't seen: seeing them means building
+  the code, which Rivet never does.
+- A local `rivet passport` doesn't read CI, so it lists CI as unknown. The
+  RivetGA check run does, and a local run needs no GitHub token.
 
 ## Test strategy
 - Unit tests next to the code for parsing, ordering, extraction and
