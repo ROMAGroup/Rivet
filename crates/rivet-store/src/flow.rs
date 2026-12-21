@@ -43,7 +43,7 @@ impl Store {
     pub fn ci_finished_at(&self, repo: &RepoKey, head_sha: &str, until_ms: i64) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
             "SELECT MAX(updated_at_ms) FROM ci_runs WHERE repo = ?1 AND head_sha = ?2 AND updated_at_ms <= ?3
-               AND NOT (name = 'review-gate' OR (source = 'check_run' AND name LIKE '% / review-gate'))",
+               AND NOT (name = 'review-gate' OR (source = 'check_run' AND name GLOB '* / review-gate'))",
             params![repo.to_string(), head_sha, until_ms],
             |r| r.get(0),
         )?)
@@ -54,6 +54,37 @@ impl Store {
 mod tests {
     use super::*;
     use rivet_core::Provider;
+
+    #[test]
+    fn flow_and_passport_agree_on_what_a_review_gate_is() {
+        // From the review of #37: LIKE ignores case, the Rust rule doesn't.
+        use rivet_core::{CiConclusion, CiResult, CiSource::*};
+        let repo = RepoKey::new(Provider::Github, "roma", "fixture").unwrap();
+        for (source, name, gate) in [
+            (CommitStatus, "review-gate", true),
+            (CheckRun, "review-gate", true),
+            (CheckRun, "gate / review-gate", true),
+            (CommitStatus, "gate / review-gate", false),
+            (CheckRun, "test-review-gate", false),
+            (CheckRun, "gate / Review-Gate", false),
+        ] {
+            let store = Store::open_in_memory().unwrap();
+            let r = CiResult {
+                repo: repo.clone(),
+                head_sha: "a".repeat(40),
+                name: name.into(),
+                source,
+                app: None,
+                conclusion: Some(CiConclusion::Success),
+                updated_at_ms: 5,
+                check_suite: None,
+            };
+            store.log_ci_run(&r, 1).unwrap();
+            assert_eq!(r.is_review_gate(), gate, "passport: {source:?} {name}");
+            let timed = store.ci_finished_at(&repo, &r.head_sha, i64::MAX).unwrap().is_some();
+            assert_eq!(timed, !gate, "flow: {source:?} {name}");
+        }
+    }
 
     #[test]
     fn marks_are_kept_once_in_time_order() {

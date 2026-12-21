@@ -53,7 +53,8 @@ Example (trimmed):
   Additive.
 - 1.4.1: review gates (the `review-gate` status and its job) no longer
   appear in `completed_validation`, `ci_risk` or `ci_failures`, nor hold
-  back CI results with `ci-pending`. Same fields.
+  back CI results with `ci-pending`, in passports computed from then on.
+  Same fields.
 
 ## Flow Autopsy report
 - Version: 1.0.0 (schema id `rivet.flow-autopsy/1`)

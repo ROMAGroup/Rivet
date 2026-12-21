@@ -228,6 +228,25 @@ fn a_pending_review_gate_does_not_hold_back_ci_results() {
 }
 
 #[test]
+fn a_failed_review_gate_is_not_ci_history() {
+    // From the review of #37.
+    let s = Setup::new("gate-history");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    deliver(&store, "d1", "pull_request", &pr_event(20, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    deliver(&store, "g1", "status", &status_event("review-gate", &s.head, "failure", "2026-12-13T10:01:00Z"));
+    let test = check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T10:02:00Z");
+    deliver(&store, "c1", "check_run", &test);
+    deliver(&store, "d2", "pull_request", &pr_event(21, "open", &s.base, &s.head, "2026-12-13T10:03:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let p = store.passport(&repo, 21, &s.head).unwrap().unwrap();
+    let risk: Vec<&str> = p.ci_risk.iter().map(|v| v.target.as_str()).collect();
+    assert_eq!(risk, ["test"]);
+}
+
+#[test]
 fn ci_results_update_the_passport_once_ci_finishes() {
     let s = Setup::new("ci");
     let mut store = Store::open_in_memory().unwrap();
