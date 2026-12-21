@@ -50,7 +50,7 @@ Tests need `git` and `openssl` on PATH. Speed: [docs/performance.md](docs/perfor
 | `crates/rivet-github` | Webhook verification, event normalization, App auth, Checks |
 | `crates/rivet-index` | Git reading, per-file extraction, Change Graph |
 | `crates/rivet-passport` | Change Passport from two graphs and a diff |
-| `crates/rivet-cli` | The `rivet` binary: `serve`, `worker`, local `index`/`passport` |
+| `crates/rivet-cli` | The `rivet` binary: `serve`, `worker`, local `index`/`passport`, `flow`, `mcp` |
 | `docs/` | Design, setup, performance |
 
 ## Repo-specific rules

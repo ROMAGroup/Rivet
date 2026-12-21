@@ -199,7 +199,7 @@ Only reviews between ready for review and the merge count: a review on
 a draft starts nothing and one after the merge held nothing up. CI and
 reviews after the merge are left out. Review gates are not CI: the
 `review-gate` status and the workflow job that sets it pass when the
-independent reviewer does, so they never end CI time. Any submitted
+review does, so they never end CI time. Any submitted
 review counts, including a bot's or the author's own comment review.
 Medians take the upper middle value when the count is even; the Markdown
 table shows the newest 20 change requests. A stage Rivet didn't see is left
@@ -255,12 +255,14 @@ mirrors are not locked against a second worker.
 | 7 | MCP tools: `get_change_context`, `get_validation_plan`, `explain_finding`, `report_work_result` | Built |
 
 Known gaps, left on purpose (checked 2026-12-21):
-- Workspace packages whose `package.json` entry points at unbuilt output
-  (`dist/`) stay unresolved. No ROMA repo has one.
-- Macro-generated modules and items aren't seen: seeing them means building
-  the code, which Rivet never does.
-- A local `rivet passport` doesn't read CI, so it lists CI as unknown. The
-  RivetGA check run does, and a local run needs no GitHub token.
+- `package.json` entry points aren't read. An import of a workspace package
+  resolves only to `src/index`, `index`, `src/main`, `main` or `lib/index`,
+  so source under another name stays unresolved. No ROMA repo has workspace
+  packages in JavaScript or TypeScript.
+- Macro-generated modules and items aren't seen. Procedural macros run code,
+  which Rivet never does; expanding `macro_rules!` is not worth it yet.
+- A local `rivet passport` doesn't read CI, so it lists CI as unknown and
+  needs no GitHub token. The worker reads it for the check run.
 
 ## Test strategy
 - Unit tests next to the code for parsing, ordering, extraction and
