@@ -109,6 +109,23 @@ impl Store {
         Ok(if changed == 1 { ApplyOutcome::Applied } else { ApplyOutcome::Stale })
     }
 
+    /// The repository key as Rivet stored it, matched without regard to
+    /// case: GitHub names are case-insensitive and agents often see them
+    /// lower-cased. `None` when Rivet has seen no change request there.
+    pub fn known_repo(&self, repo: &RepoKey) -> Result<Option<RepoKey>> {
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT repo FROM change_requests WHERE repo = ?1 COLLATE NOCASE ORDER BY repo = ?1 DESC LIMIT 1",
+                params![repo.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        stored
+            .map(|s| RepoKey::parse(&s).map_err(|_| StoreError::Corrupt(format!("bad repository key {s}"))))
+            .transpose()
+    }
+
     /// The latest known state of one change request.
     pub fn change_request(&self, repo: &RepoKey, number: u64) -> Result<Option<ChangeRequestState>> {
         let row = self

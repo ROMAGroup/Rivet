@@ -220,8 +220,11 @@ fills:
 - `report_work_result`: an agent records what it did (success, failure or
   partial, with a summary) in `work_results`, for a pull request Rivet has
   seen. Nothing goes to GitHub.
-Bad input comes back as a tool error, never a crash. The server only
-reads, apart from that one append.
+Bad input comes back as a tool error, never a crash: a line that is not
+JSON or not UTF-8 gets -32700, a batch -32600, an unknown tool -32602.
+`repo` is matched without regard to case, as GitHub matches it. `--db`
+must name an existing database. The server only reads, apart from that
+one append.
 
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and

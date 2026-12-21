@@ -138,6 +138,10 @@ pub fn handle(store: &Store, line: &str) -> Option<String> {
         Ok(v) => v,
         Err(e) => return Some(error(Value::Null, -32700, &format!("parse error: {e}"))),
     };
+    // MCP 2025-06-18 has no batches; answer rather than leave a client waiting.
+    if msg.is_array() {
+        return Some(error(Value::Null, -32600, "batches are not supported; send one message per line"));
+    }
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or_default();
     let id = id?; // notifications get no answer
@@ -153,10 +157,16 @@ pub fn handle(store: &Store, line: &str) -> Option<String> {
             let params = msg.get("params").cloned().unwrap_or_default();
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
             let args = params.get("arguments").cloned().unwrap_or_default();
-            Ok(match call(store, name, &args) {
-                Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
-                Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
-            })
+            // An unknown tool is a protocol error (-32602); a tool that
+            // fails on its input answers with `isError`.
+            if !tools().as_array().is_some_and(|t| t.iter().any(|t| t["name"] == name)) {
+                Err((-32602, format!("unknown tool {name:?}")))
+            } else {
+                Ok(match call(store, name, &args) {
+                    Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+                    Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+                })
+            }
         }
         other => Err((-32601, format!("method {other:?} not found"))),
     };
@@ -170,11 +180,16 @@ fn error(id: Value, code: i64, message: &str) -> String {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }).to_string()
 }
 
-fn change_args(args: &Value) -> Result<(RepoKey, u64), String> {
+fn change_args(store: &Store, args: &Value) -> Result<(RepoKey, u64), String> {
     let repo = args.get("repo").and_then(Value::as_str).ok_or("`repo` is required, as github:OWNER/NAME")?;
     let repo = RepoKey::parse(repo).map_err(|e| format!("`repo`: {e}"))?;
-    let number =
-        args.get("number").and_then(Value::as_u64).filter(|n| *n > 0).ok_or("`number` must be a positive integer")?;
+    // GitHub names ignore case: use the spelling Rivet stored, if any.
+    let repo = store.known_repo(&repo).map_err(|e| e.to_string())?.unwrap_or(repo);
+    let number = args
+        .get("number")
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=i64::MAX as u64).contains(n))
+        .ok_or("`number` must be a positive integer")?;
     Ok((repo, number))
 }
 
@@ -188,7 +203,7 @@ fn passport(store: &Store, repo: &RepoKey, number: u64) -> Result<ChangePassport
 fn call(store: &Store, name: &str, args: &Value) -> Result<String, String> {
     match name {
         "get_change_context" => {
-            let (repo, number) = change_args(args)?;
+            let (repo, number) = change_args(store, args)?;
             // The passport, plus what agents reported on the change, so a
             // result recorded with `report_work_result` reaches later agents.
             let mut v = serde_json::to_value(passport(store, &repo, number)?).map_err(|e| e.to_string())?;
@@ -197,7 +212,7 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<String, String> {
             serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
         }
         "get_validation_plan" => {
-            let (repo, number) = change_args(args)?;
+            let (repo, number) = change_args(store, args)?;
             let p = passport(store, &repo, number)?;
             let ci = store.ci_results(&repo, &p.head_sha).map_err(|e| e.to_string())?;
             let ci: Vec<Value> = ci
@@ -225,7 +240,7 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<String, String> {
             })
         }
         "report_work_result" => {
-            let (repo, number) = change_args(args)?;
+            let (repo, number) = change_args(store, args)?;
             // Only for pull requests Rivet has seen, so a typo in `repo` or
             // `number` is an error, not a result nobody will find.
             if store.change_request(&repo, number).map_err(|e| e.to_string())?.is_none() {
@@ -253,28 +268,49 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<String, String> {
             store.record_work_result(&w).map_err(|e| e.to_string())?;
             Ok(format!("recorded {} for {repo}#{number}", w.outcome))
         }
-        other => Err(format!("unknown tool {other:?}")),
+        other => Err(format!("unknown tool {other:?}")), // handle() answers -32602 first
     }
 }
 
-/// Serves MCP on `input`/`output` until `input` ends.
-pub fn serve(store: &Store, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
-    for line in input.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+/// Serves MCP on `input`/`output` until `input` ends. A line that is not
+/// UTF-8 gets a parse error, like any other bad line; it never ends the
+/// server.
+pub fn serve(store: &Store, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if input.read_until(b'\n', &mut buf)? == 0 {
+            return Ok(());
         }
-        if let Some(reply) = handle(store, &line) {
+        let reply = match std::str::from_utf8(&buf) {
+            Ok(line) if line.trim().is_empty() => continue,
+            Ok(line) => handle(store, line),
+            Err(_) => Some(error(Value::Null, -32700, "parse error: the line is not UTF-8")),
+        };
+        if let Some(reply) = reply {
             writeln!(output, "{reply}")?;
             output.flush()?;
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::EXPLANATIONS;
+    use super::{EXPLANATIONS, serve};
+
+    #[test]
+    fn a_line_that_is_not_utf8_gets_an_error_and_the_server_carries_on() {
+        // Review R35: one bad byte used to end the server.
+        let store = rivet_store::Store::open_in_memory().unwrap();
+        let input: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\xff\xfe\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
+        let mut out = Vec::new();
+        serve(&store, input, &mut out).unwrap();
+        let lines: Vec<serde_json::Value> =
+            String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[1]["error"]["code"], -32700);
+        assert_eq!(lines[2]["id"], 2, "still serving after the bad line");
+    }
 
     #[test]
     fn every_unknown_code_rivet_writes_is_explained() {

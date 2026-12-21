@@ -187,7 +187,13 @@ fn main() -> Result<()> {
         }
         "mcp" => {
             let a = Args::parse(rest, &[])?;
-            let store = rivet_store::Store::open(&a.path("db")?)?;
+            // Reading an empty database answers nothing useful: a mistyped
+            // path is an error, not a new database.
+            let db = a.path("db")?;
+            if !db.is_file() {
+                bail!("no Rivet database at {}; point --db at the worker's database", db.display());
+            }
+            let store = rivet_store::Store::open(&db)?;
             mcp::serve(&store, std::io::stdin().lock(), std::io::stdout().lock())?;
         }
         other => bail!("unknown command {other:?}\n\n{USAGE}"),

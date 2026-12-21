@@ -59,3 +59,13 @@ fn an_unknown_command_with_help_is_still_an_error() {
     assert!(!ok, "a mistyped command with --help must not succeed");
     assert!(err.contains("unknown command \"pasport\""), "{err}");
 }
+
+#[test]
+fn mcp_refuses_a_database_that_does_not_exist() {
+    // A mistyped --db used to create an empty database that answered
+    // "not analysed" for everything.
+    let missing = std::env::temp_dir().join(format!("rivet-no-such-db-{}.sqlite3", std::process::id()));
+    let (ok, _, err) = run(&["mcp", "--db", missing.to_str().unwrap()]);
+    assert!(!ok && err.contains("no Rivet database at"), "{err}");
+    assert!(!missing.exists(), "nothing was created");
+}

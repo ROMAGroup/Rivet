@@ -887,8 +887,53 @@ fn agents_read_context_and_report_results_over_mcp() {
     assert!(store.work_results(&repo, 99).unwrap().is_empty());
     assert!(call(9, "get_change_context", serde_json::json!({ "repo": "nope", "number": 15 })).0);
     assert!(call(10, "get_change_context", serde_json::json!({ "repo": "github:roma/fixture", "number": 99 })).0);
-    assert!(call(11, "no_such_tool", serde_json::json!({})).0);
+    assert_eq!(rpc(11, "tools/call", serde_json::json!({ "name": "no_such_tool" }))["error"]["code"], -32602);
     assert_eq!(rpc(12, "resources/list", serde_json::json!({}))["error"]["code"], -32601);
     let bad: serde_json::Value = serde_json::from_str(&handle(&store, "{not json").unwrap()).unwrap();
     assert_eq!(bad["error"]["code"], -32700);
+
+    // Review R35: what an agent sends that the first version got wrong.
+    // GitHub names ignore case; agents often see them lower-cased.
+    for spelled in ["github:ROMA/Fixture", "github:roma/FIXTURE"] {
+        let (err, text) = call(20, "get_change_context", serde_json::json!({ "repo": spelled, "number": 15 }));
+        assert!(!err, "{spelled}: {text}");
+    }
+    // A number past what the store holds is a plain input error.
+    let (err, text) =
+        call(21, "get_change_context", serde_json::json!({ "repo": "github:roma/fixture", "number": u64::MAX }));
+    assert!(err && text.contains("positive integer"), "{text}");
+    // A batch gets an answer instead of silence.
+    let batch: serde_json::Value =
+        serde_json::from_str(&handle(&store, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]").unwrap()).unwrap();
+    assert_eq!(batch["error"]["code"], -32600);
+    // Empty `agent` or `summary` is refused, and a long summary is cut.
+    let mut r = change.clone();
+    r["outcome"] = "success".into();
+    for (agent, summary) in [("  ", "did it"), ("me", " \n ")] {
+        r["agent"] = agent.into();
+        r["summary"] = summary.into();
+        let (err, text) = call(22, "report_work_result", r.clone());
+        assert!(err && text.contains("is empty"), "{text}");
+    }
+    r["agent"] = "me".into();
+    r["summary"] = "x".repeat(5000).into();
+    assert!(!call(23, "report_work_result", r).0);
+    let stored = store.work_results(&repo, 15).unwrap();
+    assert_eq!(stored.len(), 2, "only the good reports");
+    assert_eq!(stored[1].summary.chars().count(), 4000, "summaries are capped");
+    // Rivet's own check run is not CI to watch.
+    let head = store.latest_passport(&repo, 15).unwrap().unwrap().head_sha;
+    let own = rivet_core::CiResult {
+        repo: repo.clone(),
+        head_sha: head,
+        name: CHECK_NAME.into(),
+        source: rivet_core::CiSource::CheckRun,
+        app: Some("rivetga".into()),
+        conclusion: Some(rivet_core::CiConclusion::Success),
+        updated_at_ms: 1,
+        check_suite: None,
+    };
+    store.record_ci(&own, 999_999).unwrap();
+    let (_, text) = call(24, "get_validation_plan", change.clone());
+    assert!(!text.contains(CHECK_NAME), "{text}");
 }
