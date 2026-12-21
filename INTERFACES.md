@@ -63,3 +63,13 @@ Example (trimmed):
 
 ### Changes
 - 1.0.0: first version.
+
+## MCP tools
+- Version: 1.0.0 (protocol `2025-06-18`)
+- What: `rivet mcp --db FILE`, an MCP server on stdio with the tools
+  `get_change_context`, `get_validation_plan`, `explain_finding` and
+  `report_work_result`. Inputs: `repo` as `github:OWNER/NAME`, `number`.
+- Readers: agents working on ROMA pull requests.
+
+### Changes
+- 1.0.0: first version.

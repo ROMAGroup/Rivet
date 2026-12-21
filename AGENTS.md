@@ -23,8 +23,10 @@ check run, RivetGA client. The passport also runs locally on any clone
   the base, or likely this change.
 - Milestone 5: possible collisions with open changes that share no file.
 - Milestone 6: `rivet flow` times review waits, CI and waits to merge.
+- Milestone 7: `rivet mcp` serves agents over MCP (stdio): change context,
+  a validation plan, explanations, and work results they report.
 
-Milestone 7 is not built. Plan: [docs/design.md](docs/design.md).
+All seven milestones are built. Plan: [docs/design.md](docs/design.md).
 RivetGA is live and posts passports on installed repos. Host: Fly.io
 ([docs/fly.md](docs/fly.md)). The deploy token, `production` environment
 and `RIVET_DEPLOY` kill switch are set (studio lead, 2026-12-18), so

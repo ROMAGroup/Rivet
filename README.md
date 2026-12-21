@@ -44,3 +44,10 @@ It lists the changed symbols, the code that depends on them, the tests to
 run and what it couldn't determine. Rust, Python, JavaScript and
 TypeScript are understood; other files are listed as changed. `rivet
 <command> --help` prints every command.
+
+Where Rivet runs with a database (`rivet worker`), agents can also ask it
+over MCP: `rivet mcp --db FILE` serves `get_change_context`,
+`get_validation_plan`, `explain_finding` and `report_work_result` on
+stdio ([docs/design.md](docs/design.md), "Agent-Aware Integration").
+`rivet flow --db FILE --repo github:OWNER/NAME --markdown` shows where
+merged pull requests waited: review, CI or merging.

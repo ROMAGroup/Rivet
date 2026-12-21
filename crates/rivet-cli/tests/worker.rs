@@ -802,3 +802,138 @@ fn review_r34_the_report_is_newest_merge_first_and_counts_untimed_changes() {
     assert_eq!(md.lines().filter(|l| l.starts_with("| 1")).count(), 20, "newest 20 rows:\n{md}");
     assert!(!md.contains("| 100 |") && !md.contains("| 101 |"), "{md}");
 }
+
+#[test]
+fn agents_read_context_and_report_results_over_mcp() {
+    use rivet_cli::mcp::handle;
+    let s = Setup::new("mcp");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    deliver(&store, "d1", "pull_request", &pr_event(15, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    deliver(
+        &store,
+        "c1",
+        "check_run",
+        &check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T10:05:00Z"),
+    );
+    drain(&mut store, &forge, &cfg).unwrap();
+
+    let rpc = |id: u32, method: &str, params: serde_json::Value| -> serde_json::Value {
+        let line = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
+        serde_json::from_str(&handle(&store, &line).expect("a request gets an answer")).unwrap()
+    };
+    let call = |id: u32, name: &str, args: serde_json::Value| -> (bool, String) {
+        let r = rpc(id, "tools/call", serde_json::json!({ "name": name, "arguments": args }));
+        let result = &r["result"];
+        (result["isError"].as_bool().unwrap(), result["content"][0]["text"].as_str().unwrap().to_string())
+    };
+
+    let init = rpc(1, "initialize", serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {} }));
+    assert_eq!(init["result"]["serverInfo"]["name"], "rivet");
+    assert!(handle(&store, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    let names: Vec<String> = rpc(2, "tools/list", serde_json::json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["get_change_context", "get_validation_plan", "explain_finding", "report_work_result"]);
+
+    let change = serde_json::json!({ "repo": "github:roma/fixture", "number": 15 });
+    let (err, text) = call(3, "get_change_context", change.clone());
+    assert!(!err, "{text}");
+    let p: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(p["schema"], "rivet.change-passport/1");
+    let (err, text) = call(4, "get_validation_plan", change.clone());
+    assert!(!err, "{text}");
+    let plan: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(plan["run"][0]["target"], "tests/store.rs");
+    assert_eq!(plan["ci_on_head"][0]["conclusion"], "failure");
+    assert!(plan["ci_failures"][0]["reason"].as_str().unwrap().contains("Cause unknown"));
+
+    let (err, text) = call(5, "explain_finding", serde_json::json!({ "code": "ci-pending" }));
+    assert!(!err && text.contains("had not finished"), "{text}");
+    let (err, text) = call(6, "explain_finding", serde_json::json!({ "code": "nope" }));
+    assert!(err && text.contains("known:"), "{text}");
+
+    let mut report = change.clone();
+    report["agent"] = "test agent".into();
+    report["outcome"] = "partial".into();
+    report["summary"] = "ran tests/store.rs; test still fails".into();
+    let (err, text) = call(7, "report_work_result", report.clone());
+    assert!(!err, "{text}");
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    assert_eq!(store.work_results(&repo, 15).unwrap()[0].outcome, "partial");
+    // A later agent sees the reported result with the change's context.
+    let (err, text) = call(13, "get_change_context", change.clone());
+    assert!(!err, "{text}");
+    let ctx: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(ctx["schema"], "rivet.change-passport/1");
+    assert_eq!(ctx["work_results"][0]["summary"], "ran tests/store.rs; test still fails");
+
+    // Bad input is an error the agent can read, never a crash.
+    report["outcome"] = "great".into();
+    let (err, text) = call(8, "report_work_result", report);
+    assert!(err && text.contains("must be one of success, failure, partial"), "{text}");
+    assert_eq!(store.work_results(&repo, 15).unwrap().len(), 1, "nothing stored for a bad outcome");
+    // A pull request Rivet never saw is a readable error, not a stray row.
+    let mut unseen = serde_json::json!({ "repo": "github:roma/fixture", "number": 99 });
+    unseen["agent"] = "test agent".into();
+    unseen["outcome"] = "success".into();
+    unseen["summary"] = "done".into();
+    let (err, text) = call(14, "report_work_result", unseen);
+    assert!(err && text.contains("has not seen github:roma/fixture#99"), "{text}");
+    assert!(store.work_results(&repo, 99).unwrap().is_empty());
+    assert!(call(9, "get_change_context", serde_json::json!({ "repo": "nope", "number": 15 })).0);
+    assert!(call(10, "get_change_context", serde_json::json!({ "repo": "github:roma/fixture", "number": 99 })).0);
+    assert_eq!(rpc(11, "tools/call", serde_json::json!({ "name": "no_such_tool" }))["error"]["code"], -32602);
+    assert_eq!(rpc(12, "resources/list", serde_json::json!({}))["error"]["code"], -32601);
+    let bad: serde_json::Value = serde_json::from_str(&handle(&store, "{not json").unwrap()).unwrap();
+    assert_eq!(bad["error"]["code"], -32700);
+
+    // Review R35: what an agent sends that the first version got wrong.
+    // GitHub names ignore case; agents often see them lower-cased.
+    for spelled in ["github:ROMA/Fixture", "github:roma/FIXTURE"] {
+        let (err, text) = call(20, "get_change_context", serde_json::json!({ "repo": spelled, "number": 15 }));
+        assert!(!err, "{spelled}: {text}");
+    }
+    // A number past what the store holds is a plain input error.
+    let (err, text) =
+        call(21, "get_change_context", serde_json::json!({ "repo": "github:roma/fixture", "number": u64::MAX }));
+    assert!(err && text.contains("positive integer"), "{text}");
+    // A batch gets an answer instead of silence.
+    let batch: serde_json::Value =
+        serde_json::from_str(&handle(&store, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]").unwrap()).unwrap();
+    assert_eq!(batch["error"]["code"], -32600);
+    // Empty `agent` or `summary` is refused, and a long summary is cut.
+    let mut r = change.clone();
+    r["outcome"] = "success".into();
+    for (agent, summary) in [("  ", "did it"), ("me", " \n ")] {
+        r["agent"] = agent.into();
+        r["summary"] = summary.into();
+        let (err, text) = call(22, "report_work_result", r.clone());
+        assert!(err && text.contains("is empty"), "{text}");
+    }
+    r["agent"] = "me".into();
+    r["summary"] = "x".repeat(5000).into();
+    assert!(!call(23, "report_work_result", r).0);
+    let stored = store.work_results(&repo, 15).unwrap();
+    assert_eq!(stored.len(), 2, "only the good reports");
+    assert_eq!(stored[1].summary.chars().count(), 4000, "summaries are capped");
+    // Rivet's own check run is not CI to watch.
+    let head = store.latest_passport(&repo, 15).unwrap().unwrap().head_sha;
+    let own = rivet_core::CiResult {
+        repo: repo.clone(),
+        head_sha: head,
+        name: CHECK_NAME.into(),
+        source: rivet_core::CiSource::CheckRun,
+        app: Some("rivetga".into()),
+        conclusion: Some(rivet_core::CiConclusion::Success),
+        updated_at_ms: 1,
+        check_suite: None,
+    };
+    store.record_ci(&own, 999_999).unwrap();
+    let (_, text) = call(24, "get_validation_plan", change.clone());
+    assert!(!text.contains(CHECK_NAME), "{text}");
+}
