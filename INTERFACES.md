@@ -10,7 +10,7 @@ https://github.com/ROMAGroup/About/blob/main/working-across-repos.md
 - Where: `rivet passport --repo-dir DIR --base REV` prints it; the worker
   stores it per head and publishes its Markdown form as the
   `Rivet: Change Passport` check run.
-- Readers: none yet. Planned: agent integration (MCP), AgentEvals.
+- Readers: Rivet's own MCP tools (below). Planned: AgentEvals.
 
 Example (trimmed):
 

@@ -18,8 +18,6 @@ How Rivet is built, why, and what is built so far. For setup see
 | Flow Autopsy | Milestone 6: `rivet flow` |
 | Agent-Aware Integration (MCP) | Milestone 7: `rivet mcp` |
 
-Milestone 1 arrives as a stack of PRs; this table is true once they merge.
-
 ## Principles
 - **Evidence or "unknown".** Every finding has a confidence (low, medium,
   high, certain) and evidence. What Rivet can't see goes in the passport's
@@ -59,7 +57,7 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
 | `rivet-store` | SQLite (WAL): event log and work queue, repositories, change requests, analysis cache, passports |
 | `rivet-index` | Git reading via the `git` CLI, language detection, manifests, per-file extraction, diff, Change Graph |
 | `rivet-passport` | Computes and renders the Change Passport |
-| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `index`, `passport` |
+| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `index`, `passport`, `flow`, `mcp` |
 
 ### Event flow
 1. `rivet serve` checks size (25 MB, GitHub's limit), headers and the
@@ -201,7 +199,7 @@ Only reviews between ready for review and the merge count: a review on
 a draft starts nothing and one after the merge held nothing up. CI and
 reviews after the merge are left out. Review gates are not CI: the
 `review-gate` status and the workflow job that sets it pass when the
-independent reviewer does, so they never end CI time. Any submitted
+review does, so they never end CI time. Any submitted
 review counts, including a bot's or the author's own comment review.
 Medians take the upper middle value when the count is even; the Markdown
 table shows the newest 20 change requests. A stage Rivet didn't see is left
@@ -256,11 +254,15 @@ mirrors are not locked against a second worker.
 | 6 | Flow Autopsy: review and CI wait analysis | Built |
 | 7 | MCP tools: `get_change_context`, `get_validation_plan`, `explain_finding`, `report_work_result` | Built |
 
-Known gaps in milestone 1:
-- Workspace packages whose `package.json` entry points at unbuilt output
-  (`dist/`) stay unresolved.
-- Macro-generated modules and items aren't seen.
-- A local `rivet passport` doesn't read CI, so it lists CI as unknown.
+Known gaps, left on purpose (checked 2026-12-21):
+- `package.json` entry points aren't read. An import of a workspace package
+  resolves only to `src/index`, `index`, `src/main`, `main` or `lib/index`,
+  so source under another name stays unresolved. No ROMA repo has workspace
+  packages in JavaScript or TypeScript.
+- Macro-generated modules and items aren't seen. Procedural macros run code,
+  which Rivet never does; expanding `macro_rules!` is not worth it yet.
+- A local `rivet passport` doesn't read CI, so it lists CI as unknown and
+  needs no GitHub token. The worker reads it for the check run.
 
 ## Test strategy
 - Unit tests next to the code for parsing, ordering, extraction and
