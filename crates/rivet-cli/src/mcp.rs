@@ -4,7 +4,7 @@
 //! servers on stdio do. Tools read the database the worker fills; only
 //! `report_work_result` writes, and only to Rivet's own `work_results`.
 
-use crate::worker::CHECK_NAME;
+use crate::worker::ci_for;
 use rivet_core::passport::ChangePassport;
 use rivet_core::{CiConclusion, RepoKey};
 use rivet_store::{OUTCOMES, Store, WorkResult};
@@ -214,10 +214,9 @@ fn call(store: &Store, name: &str, args: &Value) -> Result<String, String> {
         "get_validation_plan" => {
             let (repo, number) = change_args(store, args)?;
             let p = passport(store, &repo, number)?;
-            let ci = store.ci_results(&repo, &p.head_sha).map_err(|e| e.to_string())?;
+            let ci = ci_for(store, &repo, &p.head_sha).map_err(|e| e.to_string())?;
             let ci: Vec<Value> = ci
                 .iter()
-                .filter(|r| r.name != CHECK_NAME)
                 .map(|r| json!({ "check": r.name, "conclusion": r.conclusion.map(CiConclusion::as_str).unwrap_or("running") }))
                 .collect();
             let plan = json!({

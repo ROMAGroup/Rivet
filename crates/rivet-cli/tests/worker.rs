@@ -181,6 +181,72 @@ fn check_run_event(name: &str, head: &str, status: &str, conclusion: Option<&str
 }
 
 #[test]
+fn a_pending_review_gate_does_not_hold_back_ci_results() {
+    // ROMA's gate stays pending until the review passes, and the reviewer
+    // needs the CI results before that.
+    let s = Setup::new("gate-pending");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    deliver(&store, "d1", "pull_request", &pr_event(8, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    deliver(&store, "g1", "status", &status_event("review-gate", &s.head, "pending", "2026-12-13T10:01:00Z"));
+    deliver(&store, "g2", "check_run", &check_run_event("gate / review-gate", &s.head, "in_progress", None, ""));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let p = store.passport(&repo, 8, &s.head).unwrap().unwrap();
+    assert!(p.unknowns.iter().any(|u| u.code == "ci-none"), "a gate alone is no CI: {:?}", p.unknowns);
+
+    // CI finishes while the gate still waits: the passport is updated.
+    let done = check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T10:04:00Z");
+    deliver(&store, "c1", "check_run", &done);
+    drain(&mut store, &forge, &cfg).unwrap();
+    assert_eq!(forge.published.borrow().len(), 2, "CI results reach the check run before the review ends");
+    let p = store.passport(&repo, 8, &s.head).unwrap().unwrap();
+    let targets: Vec<&str> = p.completed_validation.iter().map(|v| v.target.as_str()).collect();
+    assert_eq!(targets, ["test"]);
+    assert!(!p.unknowns.iter().any(|u| u.code.starts_with("ci-")), "{:?}", p.unknowns);
+
+    // The gate ending, either way, is not news about CI.
+    deliver(&store, "g3", "status", &status_event("review-gate", &s.head, "failure", "2026-12-13T10:30:00Z"));
+    let job = check_run_event("gate / review-gate", &s.head, "completed", Some("success"), "2026-12-13T10:31:00Z");
+    deliver(&store, "g4", "check_run", &job);
+    drain(&mut store, &forge, &cfg).unwrap();
+    assert_eq!(forge.published.borrow().len(), 2, "nothing published for a gate");
+
+    // Another check that only sounds like a gate still counts as CI.
+    let near = check_run_event("review-gate-tests", &s.head, "in_progress", None, "2026-12-13T10:32:00Z");
+    deliver(&store, "c2", "check_run", &near);
+    drain(&mut store, &forge, &cfg).unwrap();
+    let ask = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_validation_plan","arguments":{"repo":"github:roma/fixture","number":8}}}"#;
+    let answer: serde_json::Value = serde_json::from_str(&rivet_cli::mcp::handle(&store, ask).unwrap()).unwrap();
+    let plan: serde_json::Value =
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let mut on_head: Vec<&str> =
+        plan["ci_on_head"].as_array().unwrap().iter().map(|c| c["check"].as_str().unwrap()).collect();
+    on_head.sort();
+    assert_eq!(on_head, ["review-gate-tests", "test"]);
+}
+
+#[test]
+fn a_failed_review_gate_is_not_ci_history() {
+    // From the review of #37.
+    let s = Setup::new("gate-history");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    deliver(&store, "d1", "pull_request", &pr_event(20, "open", &s.base, &s.head, "2026-12-13T10:00:00Z"));
+    deliver(&store, "g1", "status", &status_event("review-gate", &s.head, "failure", "2026-12-13T10:01:00Z"));
+    let test = check_run_event("test", &s.head, "completed", Some("failure"), "2026-12-13T10:02:00Z");
+    deliver(&store, "c1", "check_run", &test);
+    deliver(&store, "d2", "pull_request", &pr_event(21, "open", &s.base, &s.head, "2026-12-13T10:03:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let p = store.passport(&repo, 21, &s.head).unwrap().unwrap();
+    let risk: Vec<&str> = p.ci_risk.iter().map(|v| v.target.as_str()).collect();
+    assert_eq!(risk, ["test"]);
+}
+
+#[test]
 fn ci_results_update_the_passport_once_ci_finishes() {
     let s = Setup::new("ci");
     let mut store = Store::open_in_memory().unwrap();
