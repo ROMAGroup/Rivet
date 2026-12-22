@@ -55,6 +55,9 @@ impl GitRepo {
         cmd.args([
             "-c",
             "protocol.version=2",
+            // Git would send the token on to wherever a redirect leads.
+            "-c",
+            "http.followRedirects=false",
             "fetch",
             "--quiet",
             "--no-tags",

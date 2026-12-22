@@ -246,7 +246,8 @@ mirrors are not locked against a second worker.
   and cached until five minutes before they expire.
 - Git fetch passes the token in an HTTP header through `GIT_CONFIG_*`
   variables, never on the command line or on disk.
-- Only `https://` remotes (and local paths, for tests) are fetched.
+- Only `https://` remotes (and local paths, for tests) are fetched. Fetches
+  don't follow redirects, so the token stays with the Git host.
 - Payloads are untrusted: size-limited, validated, and parsed into typed
   structs; Markdown output escapes HTML.
 
