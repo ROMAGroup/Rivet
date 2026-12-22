@@ -197,22 +197,21 @@ impl<'g> Resolver<'g> {
                 }
                 dir = parent(&dir).to_string();
             }
-            let rest = imp.spec[dots..].replace('.', "/");
-            let module_dir = prefixed(&dir, &rest);
-            let mut found = Vec::new();
-            for n in &imp.names {
-                if let Some(f) = self.py_file(&prefixed(&module_dir, n)) {
-                    found.push(f);
-                }
-            }
-            if found.len() < imp.names.len() || imp.names.is_empty() {
-                let module = if rest.is_empty() { self.py_file_init(&dir) } else { self.py_file(&module_dir) };
-                found.extend(module);
-            }
-            return if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(dedup(found)) };
+            let found = self.py_in(&dir, &imp.spec[dots..], &imp.names);
+            return if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(found) };
         }
+        // Python looks in the folder of the script it was started with, so
+        // `tools/a.py` finds `tools/b.py` with `import b`. Which script that
+        // was isn't written down: `clients/conn.py`, imported by a script at
+        // the root, reads the root's `utils`, not `clients/utils.py`. So a
+        // neighbour and a root module both count. A folder with an
+        // `__init__.py` is a package: its files are imported, not run, and
+        // there `import json` means the standard library even beside a
+        // `json.py`.
+        let dir = parent(path);
+        let beside = if self.py_file_init(dir).is_none() { self.py_in(dir, &imp.spec, &imp.names) } else { Vec::new() };
         let top = imp.spec.split('.').next().unwrap_or_default();
-        if !self.py_top.contains(top) {
+        if beside.is_empty() && !self.py_top.contains(top) {
             return Resolution::External(top.to_string());
         }
         let mut found = Vec::new();
@@ -234,7 +233,21 @@ impl<'g> Resolver<'g> {
                 }
             }
         }
+        found.extend(beside);
         if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(dedup(found)) }
+    }
+
+    /// The files `from spec import names` (or `import spec`) reads, with
+    /// `spec` a dotted path below `dir`.
+    fn py_in(&self, dir: &str, spec: &str, names: &[String]) -> Vec<usize> {
+        let rest = spec.replace('.', "/");
+        let module_dir = prefixed(dir, &rest);
+        let mut found: Vec<usize> = names.iter().filter_map(|n| self.py_file(&prefixed(&module_dir, n))).collect();
+        if found.len() < names.len() || names.is_empty() {
+            let module = if rest.is_empty() { self.py_file_init(dir) } else { self.py_file(&module_dir) };
+            found.extend(module);
+        }
+        dedup(found)
     }
 
     fn py_file(&self, base: &str) -> Option<usize> {

@@ -184,13 +184,38 @@ fn starts_statement(toks: &[Tok], depth: &[u32], k: usize) -> bool {
         && toks[k].ident().is_some_and(|w| STATEMENT_KEYWORDS.contains(&w))
 }
 
+/// True when the `{` at `k`, read as part of a declaration header, opens an
+/// object type and not the body: a body never follows these tokens.
+fn is_type_literal(toks: &[Tok], k: usize) -> bool {
+    if k == 0 || !toks[k].is_p('{') {
+        return false;
+    }
+    match &toks[k - 1].kind {
+        Kind::Punct(':' | '|' | '&' | '<' | ',' | '=' | '?') => true,
+        // `() => { a: string }`, but not the end of `Promise<X> {`.
+        Kind::Punct('>') => k > 1 && toks[k - 2].is_p('='),
+        Kind::Ident(w) => {
+            // These words are also names: `class is {`, `class A extends is {`.
+            let before = k.checked_sub(2).and_then(|i| toks[i].ident());
+            match w.as_str() {
+                "extends" => true,
+                "keyof" | "readonly" => !matches!(before, Some("class" | "interface" | "enum")),
+                "is" => before.is_some_and(|b| !matches!(b, "class" | "interface" | "enum" | "extends" | "implements")),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Where each scan the extractor needs stops, for every start token,
 /// worked out once from the end so the whole file costs linear time
 /// however few terminators it has.
 struct Stops {
-    /// The `{` or `;` after a declaration header, skipping `(...)` and `[...]`.
+    /// The `{` or `;` after a declaration header, skipping `(...)`, `[...]`
+    /// and object types such as the one in `f(): { a: string } | null {`.
     body_start: Vec<Option<usize>>,
-    /// Next `{`, `;` or `}`.
+    /// Next `{`, `;` or `}`, skipping object types.
     block_edge: Vec<Option<usize>>,
     /// Next `;` or statement start, skipping every bracket pair.
     binding: Vec<Option<usize>>,
@@ -207,13 +232,18 @@ impl Stops {
         // already filled in when `k` is reached.
         for k in (0..n).rev() {
             let after_close = (close[k] != usize::MAX).then(|| close[k] + 1);
+            let in_type = is_type_literal(toks, k);
             body_start[k] = match toks[k].kind {
+                Kind::Punct('{') if in_type => after_close.and_then(|a| body_start[a]),
                 Kind::Punct('{' | ';') => Some(k),
                 Kind::Punct('(' | '[') => after_close.and_then(|a| body_start[a]),
                 _ => body_start[k + 1],
             };
-            block_edge[k] =
-                if matches!(toks[k].kind, Kind::Punct('{' | ';' | '}')) { Some(k) } else { block_edge[k + 1] };
+            block_edge[k] = match toks[k].kind {
+                Kind::Punct('{') if in_type => after_close.and_then(|a| block_edge[a]),
+                Kind::Punct('{' | ';' | '}') => Some(k),
+                _ => block_edge[k + 1],
+            };
             binding[k] = match toks[k].kind {
                 Kind::Punct(';') => Some(k),
                 Kind::Punct('{' | '(' | '[') => after_close.and_then(|a| binding[a]),
@@ -287,6 +317,7 @@ mod tests {
         let mut k = start;
         while k < toks.len() {
             match toks[k].kind {
+                Kind::Punct('{') if is_type_literal(toks, k) => k = close[k],
                 Kind::Punct('{' | ';') => return Some(k),
                 Kind::Punct('(' | '[') => k = close[k],
                 _ => {}
@@ -294,6 +325,103 @@ mod tests {
             k += 1;
         }
         None
+    }
+
+    fn naive_block_edge(toks: &[Tok], close: &[usize], start: usize) -> Option<usize> {
+        let mut k = start;
+        while k < toks.len() {
+            match toks[k].kind {
+                Kind::Punct('{') if is_type_literal(toks, k) => k = close[k],
+                Kind::Punct('{' | ';' | '}') => return Some(k),
+                _ => {}
+            }
+            k += 1;
+        }
+        None
+    }
+
+    /// Name and lines of every symbol.
+    fn spans(src: &str) -> Vec<(String, u32, u32)> {
+        extract(src).symbols.into_iter().map(|s| (s.name, s.start, s.end)).collect()
+    }
+
+    #[test]
+    fn a_jsx_closing_tag_is_not_a_regex() {
+        // Read as a regex, `/b>}</p>;` hid the `}` and `A` ran to the end.
+        let src = "export function A({ x }: { x: boolean }) {\n  return <p>{x && <b>hi</b>}</p>;\n}\nexport const LIMIT = 5;\nexport function B() {\n  return 1;\n}\n";
+        assert_eq!(spans(src), [("A".into(), 1, 3), ("LIMIT".into(), 4, 4), ("B".into(), 5, 7)]);
+    }
+
+    #[test]
+    fn a_slash_after_a_closing_tag_is_text() {
+        let src = "export function Ratio({ done, items }: P) {\n  return (\n    <p><b>{done}</b> / {items.map((i) => (\n      <i key={i}>{i}</i>\n    ))}</p>\n  );\n}\n";
+        assert_eq!(spans(src), [("Ratio".into(), 1, 7)]);
+        for tag in ["</Ui.Name-x>", "</svg:b>", "</>", "</b >", "</b\n>", "<Icon />"] {
+            let src =
+                format!("function f() {{\n  return (<p>{tag} / {{a && (\n    1\n  )}}</p>);\n}}\nconst after = 1;\n");
+            let n = src.lines().count() as u32;
+            assert_eq!(spans(&src), [("f".into(), 1, n - 1), ("after".into(), n, n)], "{tag}");
+        }
+        // Real regexes and strings after `<`, `>` and `=>` still hide braces.
+        for code in [
+            "a < /\\{/.exec(s)",
+            "a</\\{/.exec(s).index",
+            "a</b{/.exec(s).index",
+            "a < /b>{/.exec(s).index",
+            "a > /\\{/.exec(s).index",
+            "x >> /\\{/.exec(s).index",
+            "<any>/\\{/.exec(s)",
+            "a < b / 2 && c > /\\{/.exec(q).index",
+            "xs.map((x) => /\\{/.test(x))",
+            "xs.map(() =>'{')",
+            "a > '{'",
+        ] {
+            let src = format!("function f() {{\n  return {code};\n}}\nconst after = 1;\n");
+            assert_eq!(spans(&src), [("f".into(), 1, 3), ("after".into(), 4, 4)], "{code}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_reads_like_a_type_word_keeps_its_body() {
+        for header in [
+            "class is {",
+            "class readonly {",
+            "interface is {",
+            "interface keyof {",
+            "class A extends is {",
+            "function f(): is {",
+        ] {
+            let src = format!("{header}\n  g;\n}}\nconst after = 1;\n");
+            let got = spans(&src);
+            assert_eq!((got[0].2, got.last().unwrap().1), (3, 4), "{header}");
+        }
+    }
+
+    #[test]
+    fn an_object_type_in_the_header_is_not_the_body() {
+        for header in [
+            "function f(e: E): { a: string } | null {",
+            "function f(): null | { a: string } {",
+            "function f(): Promise<{ a: string }> {",
+            "function f(): Map<string, { a: string }> {",
+            "function f(): A & { a: { b: string } } {",
+            "function f(): () => { a: string } {",
+            "function f(x: X): x is { a: string } {",
+            "function f(): keyof { a: string } {",
+            "function f(): readonly { a: string }[] {",
+            "function f<T>(x: T): T extends string ? { a: string } : { b: number } {",
+            "function f<T = {}>(x: T) {",
+            "function f<T extends { a: string }>(x: T): Promise<T> {",
+            "class f<T = {}> extends B<{ a: string }> {",
+            "interface f<T extends { a: string }> {",
+        ] {
+            let src = format!("{header}\n  g;\n}}\nconst after = 1;\n");
+            assert_eq!(spans(&src), [("f".into(), 1, 3), ("after".into(), 4, 4)], "{header}");
+        }
+        let class = "class C {\n  m(): { a: string } | null {\n    return null;\n  }\n  n() {}\n}\n";
+        assert_eq!(spans(class), [("C".into(), 1, 6), ("C.m".into(), 2, 4), ("C.n".into(), 5, 5)]);
+        // An overload has a type and no body.
+        assert_eq!(spans("function f(): { a: string };\nfunction f() {\n  g;\n}\n"), [("f".into(), 2, 4)]);
     }
 
     fn naive_binding_end(toks: &[Tok], close: &[usize], depth: &[u32], start: usize) -> usize {
@@ -321,8 +449,23 @@ mod tests {
     #[test]
     fn stops_and_from_memo_match_the_scans_they_replace() {
         let mut x: u64 = 0x2545_f491_4f6c_dd1d;
-        let pieces =
-            ["a ", "{ ", "} ", "( ", ") ", "; ", "\n", "import ", "export ", "from ", "'./m' ", "const ", "x.import "];
+        let pieces = [
+            "a ",
+            "{ ",
+            "} ",
+            "( ",
+            ") ",
+            "; ",
+            "\n",
+            "import ",
+            "export ",
+            "from ",
+            "'./m' ",
+            "const ",
+            "x.import ",
+            ": ",
+            "=> ",
+        ];
         for _ in 0..400 {
             let src: String = (0..40)
                 .map(|_| {
@@ -355,8 +498,7 @@ mod tests {
             for j in 0..toks.len() {
                 assert_eq!(stops.body_start[j], naive_body_start(&toks, &close, j), "{src:?} at {j}");
                 assert_eq!(stops.binding_end(j), naive_binding_end(&toks, &close, &depth, j), "{src:?} at {j}");
-                let edge = (j..toks.len()).find(|&k| toks[k].is_p('{') || toks[k].is_p(';') || toks[k].is_p('}'));
-                assert_eq!(stops.block_edge[j], edge);
+                assert_eq!(stops.block_edge[j], naive_block_edge(&toks, &close, j), "{src:?} at {j}");
             }
             for (j, got) in memo.iter().enumerate() {
                 if let Some(got) = got {

@@ -41,9 +41,7 @@ pub(super) fn extract(src: &str) -> Extraction {
         match &t.kind {
             Kind::Punct('#') if toks.get(i + 1).is_some_and(|n| n.is_p('[')) => {
                 let end = close[i + 1].min(toks.len() - 1);
-                if toks[i + 2..=end].iter().any(|x| x.is("test")) {
-                    out.has_inline_tests = true;
-                }
+                out.has_inline_tests |= names_test(&toks, &close, i + 2, end);
                 if toks[i + 2..=end].iter().any(|x| x.is("path")) && toks.get(i + 2).is_some_and(|x| x.is("path")) {
                     out.notes.push(format!("#[path] attribute on line {} moves a module file; not followed", t.line));
                 }
@@ -406,9 +404,41 @@ fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>, nest: usiz
     complete
 }
 
+/// True when an attribute's tokens `from..=end` name `test`, as `#[test]`
+/// and `#[cfg(test)]` do. What stands in `not(...)` is code for every build
+/// but the tests' (`#[cfg(not(test))]`), so it doesn't count.
+fn names_test(toks: &[Tok], close: &[usize], from: usize, end: usize) -> bool {
+    let mut k = from;
+    while k <= end {
+        if toks[k].is("test") {
+            return true;
+        }
+        let negated = toks[k].is("not") && toks.get(k + 1).is_some_and(|n| n.is_p('('));
+        k = if negated { close[k + 1].min(end) + 1 } else { k + 1 };
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_attributes_that_ask_for_tests_mark_a_file() {
+        for (attr, want) in [
+            ("#[test]", true),
+            ("#[cfg(test)]", true),
+            ("#[tokio::test]", true),
+            ("#[cfg(all(test, unix))]", true),
+            ("#[cfg(all(not(windows), test))]", true),
+            ("#[cfg(not(test))]", false),
+            ("#[cfg(all(unix, not(any(test, doc))))]", false),
+            ("#[cfg_attr(not(test), no_main)]", false),
+            ("#[cfg(not(test", false),
+        ] {
+            assert_eq!(extract(&format!("{attr}\npub fn f() {{}}\n")).has_inline_tests, want, "{attr}");
+        }
+    }
 
     #[test]
     fn items_spans_and_scopes() {
@@ -478,6 +508,15 @@ mod tests {
         let x = extract("// fn fake() {}\nlet s = \"struct Fake {}\"; /* mod hidden; */");
         assert!(x.symbols.is_empty() && x.imports.is_empty());
     }
+    #[test]
+    fn a_string_right_after_greater_than_is_still_a_string() {
+        // Only JSX has text after a `>`; here the odd quote opens a string
+        // that ends on a later line.
+        let x = extract("fn f(a: &str) -> bool {\n    a >\"{\n\"\n}\nfn g() {}\n");
+        let spans: Vec<_> = x.symbols.iter().map(|s| (s.name.as_str(), s.start, s.end)).collect();
+        assert_eq!(spans, [("f", 1, 4), ("g", 5, 5)]);
+    }
+
     #[test]
     fn impl_blocks_only_where_items_start() {
         let src = "unsafe impl Send for A {}\n#[cfg(test)]\nimpl B {}\nfn f(x: &impl T, y: Box<impl U>) {\n    let a = 1;\n    impl C {}\n}\n";

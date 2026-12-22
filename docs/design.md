@@ -103,10 +103,10 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
   Python, JavaScript and TypeScript: symbols with line ranges, imports,
   `mod` declarations, path references, inline tests.
 - Imports resolve to files: Rust module rules (`crate`, `self`, `super`,
-  `mod.rs`, inline modules, workspace crates), Python packages and relative
-  imports, JS relative paths, ESM `.js` to `.ts`, index files and workspace
-  packages. Third-party imports are recorded as external; anything else is
-  reported as unresolved.
+  `mod.rs`, inline modules, workspace crates), Python packages, relative
+  imports and scripts beside each other, JS relative paths, ESM `.js` to
+  `.ts`, index files and workspace packages. Third-party imports are
+  recorded as external; anything else is reported as unresolved.
 - Modules come from manifests (`Cargo.toml`, `pyproject.toml`,
   `package.json`); the deepest manifest wins.
 - Dependents are found by breadth-first search over reverse edges, with the
