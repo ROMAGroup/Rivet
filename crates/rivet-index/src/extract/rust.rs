@@ -509,6 +509,15 @@ mod tests {
         assert!(x.symbols.is_empty() && x.imports.is_empty());
     }
     #[test]
+    fn a_string_right_after_greater_than_is_still_a_string() {
+        // Only JSX has text after a `>`; here the odd quote opens a string
+        // that ends on a later line.
+        let x = extract("fn f(a: &str) -> bool {\n    a >\"{\n\"\n}\nfn g() {}\n");
+        let spans: Vec<_> = x.symbols.iter().map(|s| (s.name.as_str(), s.start, s.end)).collect();
+        assert_eq!(spans, [("f", 1, 4), ("g", 5, 5)]);
+    }
+
+    #[test]
     fn impl_blocks_only_where_items_start() {
         let src = "unsafe impl Send for A {}\n#[cfg(test)]\nimpl B {}\nfn f(x: &impl T, y: Box<impl U>) {\n    let a = 1;\n    impl C {}\n}\n";
         let names: Vec<String> = extract(src).symbols.into_iter().map(|s| s.name).collect();

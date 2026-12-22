@@ -83,6 +83,11 @@ impl Cursor<'_> {
     fn peek(&self, n: usize) -> Option<char> {
         self.c.get(self.i + n).copied()
     }
+    /// True when the quote coming next has a partner later on its line.
+    fn quote_closes(&self) -> bool {
+        let quote = self.peek(0);
+        self.c[self.i..].iter().skip(1).take_while(|c| **c != '\n').any(|c| Some(*c) == quote)
+    }
     /// The character before the next one.
     fn before(&self) -> Option<char> {
         self.i.checked_sub(1).and_then(|i| self.c.get(i)).copied()
@@ -216,8 +221,14 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
                 cur.bump();
             }
             push(&mut toks, Kind::Num);
-        } else if (ch == '"' || ch == '\'') && syntax == Syntax::Js && cur.before() == Some('>') && ends_a_tag(&toks) {
-            // JSX text right after a tag (`</b>'s`), not a string.
+        } else if (ch == '"' || ch == '\'')
+            && syntax == Syntax::Js
+            && cur.before() == Some('>')
+            && ends_a_tag(&toks)
+            && !cur.quote_closes()
+        {
+            // A lone quote in JSX text (`</b>'s`), not a string. A pair is
+            // read as one: `<b>"hi"</b>` comes out right either way.
             cur.bump();
             push(&mut toks, Kind::Punct(ch));
         } else if ch == '"' && syntax != Syntax::Python {

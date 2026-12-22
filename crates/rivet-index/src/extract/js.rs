@@ -359,6 +359,23 @@ mod tests {
     }
 
     #[test]
+    fn a_pair_of_quotes_after_a_tag_is_a_string() {
+        for body in [
+            "return <p>{x && <b>\"hi\"</b>}</p>;",
+            "return <p>{x && <b>'hi'</b>}</p>;",
+            "return <ul>{xs.map((i) => <li>\"{i}\"</li>)}</ul>;",
+            "return <p>\"quoted\" {xs.map((i) => (\n <Item i={i} /> ))}\n</p>;",
+            "if (c>'{') return 1;",
+            // The partner must be on the same line.
+            "return <p><b>{x}</b>' {xs.map((i) => (\n i ))}\n'</p>;",
+        ] {
+            let src = format!("function f() {{\n{body}\n}}\nconst after = 1;\n");
+            let n = src.lines().count() as u32;
+            assert_eq!(spans(&src), [("f".into(), 1, n - 1), ("after".into(), n, n)], "{body}");
+        }
+    }
+
+    #[test]
     fn an_object_type_in_the_header_is_not_the_body() {
         for header in [
             "function f(e: E): { a: string } | null {",
