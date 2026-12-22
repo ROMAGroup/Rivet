@@ -1,8 +1,11 @@
 # Hooking Rivet to the RivetGA GitHub App
 
-Rivet runs as the RivetGA GitHub App. The studio lead does the steps marked
-**(studio lead)**: they change org settings or handle the App's private key,
-which agents never do.
+Rivet runs as the RivetGA GitHub App. Agents do its settings steps in the
+studio lead's Chrome, under the Handbook's
+[browser steps](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/where-work-runs.md#browser-steps-do-them-in-chrome)
+rule, which also says what still needs a yes. Anything that handles the
+App's private key or webhook secret is marked **(studio lead)**: agents
+never do it.
 
 ## Permissions
 Least privilege for what Rivet reads and writes. Set under the App's settings, Permissions
@@ -29,18 +32,19 @@ events carry CI results into each passport. Pull request review events
 time reviews for `rivet flow`. A push to a branch that
 open pull requests target is indexed at once, to keep passports fast.
 
-## Steps **(studio lead)**
+## Steps
 1. Have a public HTTPS host for Rivet (see Hosting below). Rivet doesn't
    terminate TLS itself; the host or a proxy in front of it must.
 2. In RivetGA's settings, set:
    - Webhook: active.
    - Webhook URL: `https://<your host>/webhooks/github`.
    - Content type: `application/json`.
-   - Webhook secret: a new random value of at least 32 characters.
+   - Webhook secret **(studio lead)**: a new random value of at least 32
+     characters.
 3. Set the permissions and events above and save. Existing installations
    must accept the new permissions (GitHub asks the org owner).
-4. Generate a private key. GitHub downloads a `.pem` file once.
-5. Put the key and the webhook secret on the host as files readable only by
+4. **(studio lead)** Generate a private key. GitHub downloads a `.pem` file once.
+5. **(studio lead)** Put the key and the webhook secret on the host as files readable only by
    the Rivet process (for example mode `600`), or as the host's secrets.
    Never commit them or paste them into chat or an issue.
 6. Note the App's Client ID (shown on its settings page).

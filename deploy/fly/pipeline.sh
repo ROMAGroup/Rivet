@@ -1,5 +1,6 @@
 #!/bin/bash
-# Deploys one commit of Rivet to Fly and rolls back if it is not healthy.
+# Snapshots Rivet's database volume, deploys one commit of Rivet to Fly and
+# rolls back if it is not healthy.
 # Run by .github/workflows/deploy.yml after CI passes on main; see
 # docs/fly.md ("Automated deploys"). Never run it by hand.
 #
@@ -8,10 +9,12 @@
 #                     environment; flyctl reads it, this script never prints it)
 #   RIVET_DEPLOY      kill switch: anything but "on" stops before touching Fly
 #   DEPLOY_SHA        the commit to deploy (full 40-character id)
-#   ALLOW_MIGRATIONS  "yes" only for a hand-started run that may change the
-#                     database schema; anything else refuses such a deploy
+#   ALLOW_MIGRATIONS  "yes" only for a hand-started run: deploys even when the
+#                     running commit is unknown, when a migration it runs is
+#                     gone or edited, or when a schema change has no snapshot
 # Optional, for tests: FLY_CONFIG (default fly.toml), MAIN_REF (default
-# origin/main), PROBE_TRIES, PROBE_PAUSE, SETTLE_SECONDS, HEALTH_URL.
+# origin/main), PROBE_TRIES, PROBE_PAUSE, SETTLE_SECONDS, HEALTH_URL,
+# SNAPSHOT_TRIES, SNAPSHOT_PAUSE.
 #
 # Exit status: 0 deployed, or nothing to do; 1 deploy failed (rolled back
 # when that was safe); 2 refused before deploying.
@@ -22,6 +25,8 @@ main_ref="${MAIN_REF:-origin/main}"
 probe_tries="${PROBE_TRIES:-12}"
 probe_pause="${PROBE_PAUSE:-5}"
 settle="${SETTLE_SECONDS:-30}"
+snapshot_tries="${SNAPSHOT_TRIES:-60}"
+snapshot_pause="${SNAPSHOT_PAUSE:-10}"
 migrations_dir=crates/rivet-store/src/migrations
 store_lib=crates/rivet-store/src/lib.rs
 
@@ -52,6 +57,7 @@ health_url="${HEALTH_URL:-https://$app.fly.dev/healthz}"
 fly_cli="$(command -v flyctl || command -v fly || true)"
 [ -n "$fly_cli" ] || refuse "neither flyctl nor fly is on PATH"
 fly() { "$fly_cli" "$@"; }
+fly_soon() { timeout 60 "$fly_cli" "$@"; }   # for calls that answer at once
 
 # Rivet must run on exactly one Machine (one SQLite store on one volume).
 machines() { fly machine list --app "$app" --json; }
@@ -75,28 +81,95 @@ if [ -n "$prev_sha" ]; then
 fi
 
 # An older build refuses a newer database schema, so a schema change cannot
-# be rolled back by redeploying the old image. Such deploys are started by
-# hand with migrations=yes, and are not rolled back automatically. The
-# schema is the MIGRATIONS list in the store (SQL may be inline or in any
-# file), so a change to that list or to the migrations folder counts.
+# be rolled back by redeploying the old image: it needs a finished snapshot
+# first, and is not rolled back automatically. The schema is the MIGRATIONS
+# list in the store (SQL may be inline or in any file), so a change to that
+# list or to the migrations folder counts.
+#   same     no change
+#   added    only new migrations after the ones the running commit has
+#   unsafe   anything else: one is gone (a revert: the build would refuse the
+#            database and crash), or edited (it never runs again, so the
+#            database would differ from the code), or the list is unreadable
+#   unknown  the running commit is unknown
+# The list ends at a line starting with "];", as rustfmt writes it: SQL or a
+# comment inside it may hold those characters too.
 migrations_of() {
-    { git show "$1:$store_lib" 2>/dev/null || true; } | awk '/^(pub(\([a-z]+\))? )?const MIGRATIONS/ {on = 1} on {print} on && /\];/ {exit}'
+    { git show "$1:$store_lib" 2>/dev/null || true; } | awk '/^(pub(\([a-z]+\))? )?const MIGRATIONS/ {on = 1} on {print} on && /^\];/ {exit}'
 }
-if [ -z "$prev_sha" ]; then
-    schema="unknown"
-else
+schema=unknown
+if [ -n "$prev_sha" ]; then
     before="$(migrations_of "$prev_sha")"; after="$(migrations_of "$sha")"
-    if [ -z "$before" ] || [ -z "$after" ]; then
-        schema="unknown"
-    elif [ "$before" = "$after" ] && git diff --quiet "$prev_sha" "$sha" -- "$migrations_dir"; then
-        schema="same"
-    else
-        schema="changed"
+    files="$(git diff --no-renames --name-status "$prev_sha" "$sha" -- "$migrations_dir")"
+    schema=unsafe
+    if [ -n "$before" ] && [ -n "$after" ] && ! grep -qv '^A' <<< "${files:-A}"; then
+        if [ "$before" = "$after" ] && [ -z "$files" ]; then
+            schema=same
+        # The old list without its closing line starts the new one.
+        elif [[ "$after" == "${before%$'\n'*}"$'\n'* ]]; then
+            schema=added
+        fi
     fi
 fi
-if [ "$schema" != same ] && [ "${ALLOW_MIGRATIONS:-}" != yes ]; then
-    refuse "the database schema may change (running commit: ${prev_sha:-unknown}); start the deploy workflow by hand with migrations=yes"
+if [ "${ALLOW_MIGRATIONS:-}" != yes ]; then
+    [ "$schema" != unknown ] || refuse "the running commit is unknown; start the deploy workflow by hand with migrations=yes"
+    [ "$schema" != unsafe ] || refuse "a migration that $prev_sha runs is gone, edited or unreadable in $sha; add a new migration instead (docs/fly.md, Schema changes)"
 fi
+
+# Snapshot the volume before every deploy, not only before a schema change:
+# a backup step that rarely runs is one nobody knows is broken. Fly returns
+# as soon as a snapshot is scheduled; it is usable only once its status is
+# "created" (waiting, then running, before that) and it has an id.
+volume="$(jq -r '(.[0].config.mounts // []) | if length == 1 then .[0].volume // "" else "" end' <<< "$list")"
+snapshot=""
+take_snapshot() {
+    local i now busy known="" errors=0
+    [[ "$volume" == vol_* ]] || { say "the Machine does not have exactly one volume"; return 1; }
+    for ((i = 1; i <= snapshot_tries; i++)); do
+        [ "$i" = 1 ] || sleep "$snapshot_pause"
+        if ! now="$(fly_soon volumes snapshots list "$volume" --app "$app" --json)" \
+            || ! jq -e 'type == "array"' <<< "$now" > /dev/null 2>&1; then
+            say "could not list the snapshots of $volume"
+            errors=$((errors + 1)); [ "$errors" -lt 6 ] || return 1
+        elif [ -z "$known" ]; then
+            # One already under way (Fly's daily one) may have no id yet, so
+            # it could be taken for ours. Users report that Fly refuses a
+            # second one meanwhile.
+            busy="$(jq '[.[] | select(.status == "waiting" or .status == "running")] | length' <<< "$now")"
+            [ "$busy" = 0 ] || { say "waiting for another snapshot of $volume to finish"; continue; }
+            if fly_soon volumes snapshots create "$volume" --app "$app"; then
+                known="$(jq -c '[.[].id]' <<< "$now")"
+            else
+                say "could not start a snapshot of $volume"
+                errors=$((errors + 1)); [ "$errors" -lt 6 ] || return 1
+            fi
+        else
+            snapshot="$(jq -r --argjson known "$known" \
+                '[.[] | select(.status == "created" and (.id // "") != "") | .id] - $known | .[0] // empty' <<< "$now")"
+            [ -z "$snapshot" ] || return 0
+        fi
+    done
+    say "no finished snapshot of $volume after $snapshot_tries checks"
+    return 1
+}
+if take_snapshot; then
+    say "snapshot $snapshot of $volume is finished"
+    summary "Snapshot before this deploy: \`$snapshot\`."
+elif [ "$schema" = same ]; then
+    # The old image can still run on this database, so a rollback is safe.
+    echo "::warning::No snapshot was taken before this deploy; the next schema change will be refused until that works"
+    summary "Warning: no snapshot was taken before this deploy."
+elif [ "${ALLOW_MIGRATIONS:-}" = yes ]; then
+    say "no finished snapshot; going on because this run was started with migrations=yes"
+    summary "Warning: no snapshot was taken before this deploy, which may change the database schema."
+else
+    refuse "the database schema may change and there is no finished snapshot of the volume; see docs/fly.md (Schema changes)"
+fi
+
+# The wait can take minutes. If the Machine changed meanwhile, everything
+# decided above (never backwards, the schema, what to roll back to) is stale.
+list="$(machines)" || fail "could not list Machines"
+[ "$(jq -r 'if length == 1 then .[0].config.image // "" else "" end' <<< "$list")" = "$prev_image" ] \
+    || refuse "the running image changed during the snapshot"
 
 probe() { [ "$(curl -fsS --max-time 10 "$health_url" 2>/dev/null || true)" = ok ]; }
 # Up within the wait: a new Machine takes a while to start.
@@ -138,7 +211,7 @@ if fly deploy --app "$app" --config "$config" --ha=false --image-label "$sha" --
 fi
 
 if [ "$schema" != same ]; then
-    fail "$sha is not healthy, and the schema may have changed, so it was not rolled back automatically. Turn RIVET_DEPLOY off and follow docs/fly.md (Rolling back by hand)"
+    fail "$sha is not healthy, and the schema may have changed, so it was not rolled back automatically. Snapshot from before it: ${snapshot:-none taken by this run}. Turn RIVET_DEPLOY off and follow docs/fly.md (Rolling back by hand)"
 fi
 say "rolling back to $prev_sha"
 rollback_config="$(mktemp)" || fail "could not make a temporary file for the rollback"
