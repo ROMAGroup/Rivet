@@ -148,8 +148,11 @@ tests, so ranking single tests needs test reports, which Rivet doesn't
 read.
 
 ### Failure Forensics
-Every finished CI report is also logged in `ci_runs`, so a re-run that
-replaces a result in `ci_results` is not forgotten. For each failed check
+`ci_checks` keeps the latest state of each check in each check suite. A
+newer suite with every job of an older one is the same workflow run again,
+and replaces it; workflows that only share a job name both stand. Every
+finished report is also logged in `ci_runs`, so a re-run that replaces a
+result is not forgotten. For each failed check
 on a change request's head, the first that applies:
 1. It also passed on this commit in the same check suite, a re-run: flaky
    (high confidence).
@@ -231,7 +234,7 @@ one append.
 ## Data model
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and
 queue), `repositories`, `change_requests`, `analysis_cache`, `passports`,
-`ci_results`, `ci_runs`, `pushes`, `flow_marks`, `work_results`.
+`ci_checks`, `ci_runs`, `pushes`, `flow_marks`, `work_results`.
 One database per deployment. One worker process per data directory: Git
 mirrors are not locked against a second worker.
 

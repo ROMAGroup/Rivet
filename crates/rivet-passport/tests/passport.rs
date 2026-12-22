@@ -187,6 +187,9 @@ fn deletions_build_files_and_untested_code() {
     assert_eq!(p.required_validation[0].target, "full test suite");
     assert!(p.required_validation[0].reason.contains("alpha/Cargo.toml"));
     let no_test = p.unknowns.iter().find(|u| u.code == "no-test-found").unwrap();
+    let text = render_markdown(&p); // the merge tool looks for this line
+    let (_, gaps) = text.split_once("### What Rivet could not determine\n\n").unwrap();
+    assert!(gaps.lines().any(|l| l.starts_with("- No test file imports these changed files")), "{gaps}");
     assert!(no_test.summary.contains("web/src/a.ts"), "{}", no_test.summary);
     let removed = p.changed_symbols.iter().find(|s| s.name == "helper").unwrap();
     assert_eq!(removed.change, SymbolChange::Removed);
@@ -272,7 +275,12 @@ fn collisions_between_open_changes_that_share_no_file() {
     assert!(p.collisions[1].summary.contains("`beta/src/main.rs` (changed in #20)"), "{}", p.collisions[1].summary);
     let e: &Evidence = &p.collisions[0].evidence[0];
     assert_eq!(e.path.as_deref(), Some("alpha/src/store.rs"));
-    assert!(render_markdown(&p).contains("### Possible collisions with open changes"));
+    // Read by the handbook's merge tool: INTERFACES.md promises this form.
+    let text = render_markdown(&p);
+    let (_, rows) = text.split_once("### Possible collisions with open changes\n\n").unwrap();
+    let rows: Vec<&str> = rows.lines().take_while(|l| !l.is_empty()).collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].starts_with("- #21 Drop helper: ") && rows[1].starts_with("- #20 Beta main: "), "{rows:?}");
 }
 
 #[test]

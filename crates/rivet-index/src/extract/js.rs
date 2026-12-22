@@ -292,6 +292,22 @@ mod tests {
     }
 
     #[test]
+    fn tag_names_divisions_and_headers_that_look_alike() {
+        for tag in ["Ui.Name", "my-el", "svg:b", "$x", "_x"] {
+            let src = format!("function f() {{\n  return <p>{{x && <{tag}>hi</{tag}>}}</p>;\n}}\nconst after = 1;\n");
+            assert_eq!(spans(&src), [("f".into(), 1, 3), ("after".into(), 4, 4)], "{tag}");
+        }
+        for code in ["a / b > /\\{/.exec(s).index", "a < (b > /\\{/.exec(s).index)"] {
+            let src = format!("function f() {{\n  return {code};\n}}\nconst after = 1;\n");
+            assert_eq!(spans(&src), [("f".into(), 1, 3), ("after".into(), 4, 4)], "{code}");
+        }
+        for header in ["enum is {", "enum keyof {", "class A implements is {"] {
+            let src = format!("{header}\n  g\n}}\nconst after = 1;\n");
+            assert_eq!(spans(&src)[0].2, 3, "{header}");
+        }
+    }
+
+    #[test]
     fn symbols() {
         let src = "export function load(p: string): Data {\n  return {};\n}\nexport class Cache<T> extends Base {\n  get(key: string): T | undefined {\n    if (x) { return y; }\n  }\n  async refresh() {}\n}\ninterface Opts { a: number }\nexport const handler = async (req) => {\n  return 1;\n};\ntype Id = string\nenum Mode { A, B }\n";
         let x = extract(src);

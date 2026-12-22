@@ -552,6 +552,90 @@ fn suite_check_run(name: &str, head: &str, conclusion: &str, suite: u64, at: &st
     .unwrap()
 }
 
+/// Why `name` stands where it does in the passport: its CI rows, and the
+/// reasons given for its failures.
+fn ci_story(store: &Store, number: u64, head: &str, name: &str) -> (Vec<String>, Vec<String>) {
+    let p = store.passport(&RepoKey::parse("github:roma/fixture").unwrap(), number, head).unwrap().unwrap();
+    let rows = p.completed_validation.iter().filter(|v| v.target == name).map(|v| v.reason.clone()).collect();
+    let why = p.ci_failures.iter().filter(|v| v.target == name).map(|v| v.reason.clone()).collect();
+    (rows, why)
+}
+
+#[test]
+fn a_failed_job_is_not_hidden_by_another_workflows_pass() {
+    // AgentEvals' check and replays workflows each end in `budget / ci-budget`.
+    let s = Setup::new("two-budgets");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let budget = "budget / ci-budget";
+    for (i, (name, sha, conclusion, suite)) in [
+        ("check", &s.base, "success", 1),
+        (budget, &s.base, "success", 1),
+        ("replays", &s.base, "success", 2),
+        (budget, &s.base, "failure", 2),
+        ("check", &s.head, "success", 10),
+        (budget, &s.head, "failure", 10),
+        ("replays", &s.head, "success", 20),
+        (budget, &s.head, "failure", 20),
+        (budget, &s.head, "success", 20),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = format!("2026-12-13T10:0{i}:00Z");
+        deliver(&store, &format!("c{i}"), "check_run", &suite_check_run(name, sha, conclusion, suite, &at));
+    }
+    deliver(&store, "d1", "pull_request", &pr_event(41, "open", &s.base, &s.head, "2026-12-13T10:30:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let (rows, why) = ci_story(&store, 41, &s.head, budget);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].contains("failure") && rows[1].contains("success"), "{rows:?}");
+    // Not flaky: the re-run was the other workflow's. The base has a pass
+    // and a failure of that name, so it says nothing.
+    assert!(why.len() == 1 && why[0].starts_with("Cause unknown"), "{why:?}");
+    let title = forge.published.borrow().last().unwrap().title.clone();
+    assert!(title.contains("1 CI check(s) not passed"), "{title}");
+}
+
+#[test]
+fn after_a_force_push_back_the_answers_are_about_the_current_head() {
+    let s = Setup::new("force-back");
+    let newer = s.remote.commit(&[("src/extra.rs", "pub fn close() {}\n")], "more");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let cfg = WorkerConfig::new(s.data.clone());
+    let ask = |store: &Store| {
+        let call = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "get_validation_plan", "arguments": { "repo": "github:roma/fixture", "number": 5 } } });
+        rivet_cli::mcp::handle(store, &call.to_string()).unwrap()
+    };
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    for (i, head) in [&s.head, &newer, &s.head].into_iter().enumerate() {
+        let at = format!("2026-12-13T10:0{i}:00Z");
+        deliver(&store, &format!("d{i}"), "pull_request", &pr_event(5, "open", &s.base, head, &at));
+        drain(&mut store, &forge, &cfg).unwrap();
+        assert!(ask(&store).contains(head.as_str()), "push {i}: {}", ask(&store));
+    }
+    assert_eq!(store.latest_passport(&repo, 5).unwrap().unwrap().head_sha, newer, "the case this is about");
+
+    // Another change is compared with #5 as it is now, without src/extra.rs.
+    s.remote.git(&["checkout", "-q", "-b", "other", &s.base]);
+    let other = s.remote.commit(&[("src/extra.rs", "pub fn other() {}\n")], "other");
+    deliver(&store, "o1", "pull_request", &pr_event(6, "open", &s.base, &other, "2026-12-13T10:05:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let p = store.passport(&repo, 6, &other).unwrap().unwrap();
+    assert!(!format!("{:?}", p.related_changes).contains("extra.rs"), "{:?}", p.related_changes);
+
+    // A head Rivet has not analysed is said to be so.
+    let mut cr = store.change_request(&repo, 5).unwrap().unwrap();
+    cr.head_sha = "f".repeat(40);
+    cr.updated_at_ms += 3_600_000;
+    store.apply_change_request(&cr, None, 99).unwrap();
+    let answer = ask(&store);
+    assert!(answer.contains("not analysed yet") && answer.contains("\"isError\":true"), "{answer}");
+}
+
 /// A finished commit status.
 fn status_event(context: &str, sha: &str, state: &str, at: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({

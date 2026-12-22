@@ -55,6 +55,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("migrations/0004_ci_runs.sql")),
     (5, include_str!("migrations/0005_flow_marks.sql")),
     (6, include_str!("migrations/0006_work_results.sql")),
+    (7, include_str!("migrations/0007_ci_checks.sql")),
 ];
 
 /// A connection to the Rivet database. Not shared between threads: open
@@ -180,7 +181,7 @@ mod tests {
             store
                 .conn
                 .execute_batch(
-                    "DROP TABLE ci_results; DROP TABLE pushes; DROP TABLE ci_runs; DROP TABLE flow_marks; DROP TABLE work_results; DELETE FROM schema_migrations WHERE version > 1;",
+                    "DROP TABLE ci_checks; DROP TABLE pushes; DROP TABLE ci_runs; DROP TABLE flow_marks; DROP TABLE work_results; DELETE FROM schema_migrations WHERE version > 1;",
                 )
                 .unwrap();
             store.conn.execute("INSERT INTO repositories VALUES ('github:roma/fixture', 42, 1, 1)", []).unwrap();
@@ -192,6 +193,58 @@ mod tests {
         assert_eq!(store.installation_for(&key).unwrap(), Some(42));
         assert!(store.ci_results(&key, &"a".repeat(40)).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// CI results stored before check suites were kept survive the upgrade,
+    /// and give way to the next report of the same check.
+    #[test]
+    fn upgrades_ci_results_from_version_6() {
+        use rivet_core::{CiConclusion, CiResult, CiSource};
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL)",
+        )
+        .unwrap();
+        for (version, sql) in &MIGRATIONS[..6] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_migrations VALUES (?1, 0)", [version]).unwrap();
+        }
+        let sha = "a".repeat(40);
+        for (source, name, conclusion) in [
+            ("check_run", "test", Some("failure")),
+            ("check_run", "lint", None),
+            ("commit_status", "test", Some("success")),
+        ] {
+            conn.execute(
+                "INSERT INTO ci_results VALUES ('github:roma/fixture', ?1, ?2, ?3, 'ci', ?4, 10, 1)",
+                (&sha, source, name, conclusion),
+            )
+            .unwrap();
+        }
+        let store = Store::setup(conn).unwrap();
+        let repo = rivet_core::RepoKey::parse("github:roma/fixture").unwrap();
+        let got = |store: &Store| -> Vec<(String, CiSource, Option<CiConclusion>)> {
+            store.ci_results(&repo, &sha).unwrap().into_iter().map(|r| (r.name, r.source, r.conclusion)).collect()
+        };
+        let lint = ("lint".to_string(), CiSource::CheckRun, None);
+        let status = ("test".to_string(), CiSource::CommitStatus, Some(CiConclusion::Success));
+        let test = |c| ("test".to_string(), CiSource::CheckRun, Some(c));
+        assert_eq!(got(&store), [lint.clone(), test(CiConclusion::Failure), status.clone()]);
+        let mut rerun = CiResult {
+            repo: repo.clone(),
+            head_sha: sha.clone(),
+            name: "test".into(),
+            source: CiSource::CheckRun,
+            app: Some("ci".into()),
+            conclusion: Some(CiConclusion::Success),
+            updated_at_ms: 5,
+            check_suite: Some(9),
+        };
+        store.record_ci(&rerun, 2).unwrap();
+        assert_eq!(got(&store).len(), 4, "an older report doesn't replace it");
+        rerun.updated_at_ms = 10;
+        store.record_ci(&rerun, 3).unwrap();
+        assert_eq!(got(&store), [lint, test(CiConclusion::Success), status]);
     }
 
     // A number used twice, or out of order, would never run on a database
