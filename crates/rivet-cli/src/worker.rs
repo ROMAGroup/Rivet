@@ -245,10 +245,16 @@ fn refresh_ci(store: &Store, cfg: &WorkerConfig, p: &mut ChangePassport) -> Resu
     let mut facts = Vec::new();
     for r in &ci {
         let Some(conclusion) = r.conclusion.filter(|c| c.ran_and_failed()) else { continue };
-        let on_base = base.iter().find(|b| b.source == r.source && b.name == r.name).and_then(|b| b.conclusion);
-        let passed_here = store.ci_rerun_passes(&p.repo, &p.head_sha, r.source, &r.name)?;
+        let on_base = base.iter().filter(|b| b.source == r.source && b.name == r.name).filter_map(|b| b.conclusion);
+        let passed_here = store.ci_rerun_passes(&p.repo, &p.head_sha, r.source, &r.name, r.check_suite)?;
         let flaky_elsewhere = store.ci_flaky_commits(&p.repo, r.source, &r.name, &p.head_sha)?;
-        facts.push(FailureFacts { name: r.name.clone(), conclusion, base: on_base, passed_here, flaky_elsewhere });
+        facts.push(FailureFacts {
+            name: r.name.clone(),
+            conclusion,
+            base: on_base.collect(),
+            passed_here,
+            flaky_elsewhere,
+        });
     }
     explain_failures(p, &facts);
     Ok(())
@@ -414,7 +420,10 @@ fn build_passport(
         if other.number == state.number {
             continue;
         }
-        if let Some(p) = store.latest_passport(&state.repo, other.number)? {
+        // A force push can bring back an earlier head, whose passport is not
+        // the newest one. The newest stands in while a new head is analysed.
+        let current = store.passport(&state.repo, other.number, &other.head_sha)?;
+        if let Some(p) = current.map_or_else(|| store.latest_passport(&state.repo, other.number), |p| Ok(Some(p)))? {
             let modules = p.changed_files.iter().map(|f| f.module.clone()).collect::<std::collections::BTreeSet<_>>();
             open_changes.push(OpenChange {
                 number: other.number,

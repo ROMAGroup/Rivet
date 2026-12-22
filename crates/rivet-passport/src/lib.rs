@@ -233,8 +233,10 @@ pub struct FailureFacts {
     pub name: String,
     /// How it ended on the head.
     pub conclusion: CiConclusion,
-    /// Latest result of the same check on the base commit, if reported.
-    pub base: Option<CiConclusion>,
+    /// How the checks of this name ended on the base commit. Two workflows
+    /// can share a job name and reports don't say which is which, so the base
+    /// explains something only when they all agree.
+    pub base: Vec<CiConclusion>,
     /// Passing reports of the same check on the head in a check suite where
     /// it also failed (re-runs, not another workflow with the same job name).
     pub passed_here: u32,
@@ -255,10 +257,13 @@ pub fn explain_failures(p: &mut ChangePassport, facts: &[FailureFacts]) {
         .iter()
         .map(|f| {
             let mut evidence = vec![];
-            let on_base = match f.base {
-                Some(c) => format!("`{}` on the base commit {base}: {}", f.name, c.as_str()),
-                None => format!("no `{}` result was reported on the base commit {base}", f.name),
+            let ended: Vec<&str> = f.base.iter().map(|c| c.as_str()).collect();
+            let on_base = if ended.is_empty() {
+                format!("no `{}` result was reported on the base commit {base}", f.name)
+            } else {
+                format!("`{}` on the base commit {base}: {}", f.name, ended.join(", "))
             };
+            let agreed = f.base.first().copied().filter(|first| f.base.iter().all(|c| c == first));
             evidence.push(Evidence::note(EvidenceKind::CiResult, on_base));
             if f.passed_here > 0 {
                 evidence.push(Evidence::note(
@@ -277,8 +282,8 @@ pub fn explain_failures(p: &mut ChangePassport, facts: &[FailureFacts]) {
             }
             // Only a base run that really ran and passed or failed can be
             // compared with: skipped, cancelled or neutral says neither.
-            let base_failed = f.base.is_some_and(CiConclusion::ran_and_failed);
-            let base_passed = f.base == Some(CiConclusion::Success);
+            let base_failed = agreed.is_some_and(CiConclusion::ran_and_failed);
+            let base_passed = agreed == Some(CiConclusion::Success);
             let (reason, confidence) = if f.passed_here > 0 {
                 ("Flaky: it both passed and failed on this commit.".to_string(), Confidence::High)
             } else if base_failed {
@@ -1008,7 +1013,13 @@ mod ci_tests {
     }
 
     fn facts(base: Option<CiConclusion>, passed_here: u32, flaky_elsewhere: u32) -> FailureFacts {
-        FailureFacts { name: "test".into(), conclusion: CiConclusion::Failure, base, passed_here, flaky_elsewhere }
+        FailureFacts {
+            name: "test".into(),
+            conclusion: CiConclusion::Failure,
+            base: base.into_iter().collect(),
+            passed_here,
+            flaky_elsewhere,
+        }
     }
 
     #[test]

@@ -193,11 +193,22 @@ fn change_args(store: &Store, args: &Value) -> Result<(RepoKey, u64), String> {
     Ok((repo, number))
 }
 
+/// The passport of a change request's current head. After a force push the
+/// newest passport can be about another commit, so that one is never passed
+/// off as the current one.
 fn passport(store: &Store, repo: &RepoKey, number: u64) -> Result<ChangePassport, String> {
-    store
-        .latest_passport(repo, number)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Rivet has no passport for {repo}#{number}: it is not installed there, or the pull request was not analysed yet"))
+    let latest = store.latest_passport(repo, number).map_err(|e| e.to_string())?;
+    if let (Some(cr), Some(latest)) = (store.change_request(repo, number).map_err(|e| e.to_string())?, &latest)
+        && cr.head_sha != latest.head_sha
+    {
+        return store.passport(repo, number, &cr.head_sha).map_err(|e| e.to_string())?.ok_or_else(|| {
+            format!(
+                "{repo}#{number} is at {}, which Rivet has not analysed yet; its last passport is for {}. Try again in a minute",
+                cr.head_sha, latest.head_sha
+            )
+        });
+    }
+    latest.ok_or_else(|| format!("Rivet has no passport for {repo}#{number}: it is not installed there, or the pull request was not analysed yet"))
 }
 
 fn call(store: &Store, name: &str, args: &Value) -> Result<String, String> {

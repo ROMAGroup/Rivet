@@ -4,13 +4,20 @@ What this repo produces that other ROMA repos read. Rules:
 https://github.com/ROMAGroup/About/blob/main/working-across-repos.md
 
 ## Change Passport
-- Version: 1.4.1 (schema id `rivet.change-passport/1`)
+- Version: 1.4.2 (schema id `rivet.change-passport/1`)
 - What: JSON describing one change request's impact, with evidence and
   confidence on every item. Fields are in [docs/design.md](docs/design.md).
 - Where: `rivet passport --repo-dir DIR --base REV` prints it; the worker
   stores it per head and publishes its Markdown form as the
   `Rivet: Change Passport` check run.
-- Readers: Rivet's own MCP tools (below). Planned: AgentEvals.
+- Readers: Rivet's own MCP tools (below); the handbook's
+  `tools/merge_pr.py`, which reads the check run's text. Planned: AgentEvals.
+- In its `output.summary`, `### Possible collisions with open changes` holds one line
+  per open change, `- #<number> <title>: <why>`, and `### What Rivet could not
+  determine` one line per gap; the one about changed files without a test
+  starts with `No test file imports`. A list over 15 lines ends in `- ...and <n>
+  more`. Titles and reasons are Markdown-escaped. Text that changes this
+  breaks the merge tool, so it is a major version.
 
 Example (trimmed):
 
@@ -55,6 +62,11 @@ Example (trimmed):
   appear in `completed_validation`, `ci_risk` or `ci_failures`, nor hold
   back CI results with `ci-pending`, in passports computed from then on.
   Same fields.
+- 1.4.2: when two workflows each have a job of one name, `completed_validation`
+  and `ci_failures` hold both; before, the newer one hid the other. A run
+  replaces an older one on the same commit when it has all its jobs, so a
+  workflow whose jobs are all in a newer, different one still doesn't show.
+  The check run's text form is promised (above). Same fields.
 
 ## Flow Autopsy report
 - Version: 1.0.0 (schema id `rivet.flow-autopsy/1`)
@@ -69,7 +81,7 @@ Example (trimmed):
 - 1.0.0: first version.
 
 ## MCP tools
-- Version: 1.0.1 (protocol `2025-06-18`)
+- Version: 1.0.2 (protocol `2025-06-18`)
 - What: `rivet mcp --db FILE`, an MCP server on stdio with the tools
   `get_change_context`, `get_validation_plan`, `explain_finding` and
   `report_work_result`. Inputs: `repo` as `github:OWNER/NAME`, `number`.
@@ -78,3 +90,5 @@ Example (trimmed):
 ### Changes
 - 1.0.0: first version.
 - 1.0.1: `get_validation_plan` leaves review gates out of `ci_on_head`.
+- 1.0.2: after a force push, the tools answer about the current head, or say
+  that it is not analysed yet; before, they could answer about the old one.
