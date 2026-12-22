@@ -233,6 +233,17 @@ impl Store {
     /// The latest passport of each change request in a repository, newest
     /// first, at most `limit`.
     pub fn recent_passports(&self, repo: &RepoKey, limit: usize) -> Result<Vec<ChangePassport>> {
+        self.map_recent_passports(repo, limit, |p| p)
+    }
+
+    /// As [`Store::recent_passports`], keeping only what `keep` takes from
+    /// each: a few hundred whole passports can be a lot of memory.
+    pub fn map_recent_passports<T>(
+        &self,
+        repo: &RepoKey,
+        limit: usize,
+        mut keep: impl FnMut(ChangePassport) -> T,
+    ) -> Result<Vec<T>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
             "SELECT data FROM passports p WHERE repo = ?1 AND rowid = (
@@ -243,7 +254,7 @@ impl Store {
         let rows = stmt.query_map(params![repo.to_string(), limit], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for data in rows {
-            out.push(serde_json::from_str(&data?).map_err(|e| StoreError::Corrupt(format!("passport: {e}")))?);
+            out.push(keep(serde_json::from_str(&data?).map_err(|e| StoreError::Corrupt(format!("passport: {e}")))?));
         }
         Ok(out)
     }

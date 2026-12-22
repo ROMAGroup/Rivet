@@ -5,10 +5,10 @@
 //! user's Git config cannot change the output, and validates revisions so
 //! they can never be read as options.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use thiserror::Error;
 
 /// A Git failure.
@@ -52,6 +52,22 @@ pub struct TreeEntry {
 /// a file as having no changed lines).
 const NO_REPO_ATTRIBUTES: &str = "attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
+/// Most memory one Git process may allocate, in KiB. What Git needs depends
+/// on the repository, and the Machine also has to answer webhooks: past this
+/// Git fails and says so, instead of the system stopping Rivet.
+const GIT_MEMORY_KIB: u32 = 256 * 1024;
+
+/// Git output read from one command before the rest is left unread. Smaller
+/// in this crate's own unit tests, which have to go past it.
+pub(crate) const MAX_OUTPUT: u64 = if cfg!(test) { 2 * 1024 * 1024 } else { 64 * 1024 * 1024 };
+
+/// Files kept from one tree, besides the ones asked for by name.
+pub const MAX_TREE_FILES: usize = 40_000;
+/// Bytes of paths kept from one tree, besides the ones asked for by name.
+pub const MAX_TREE_PATH_BYTES: usize = 4 * 1024 * 1024;
+/// Longest path kept.
+pub const MAX_PATH_BYTES: usize = 1000;
+
 /// A repository on disk (working copy or bare).
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -70,11 +86,20 @@ impl GitRepo {
     }
 
     pub(crate) fn command(&self) -> Command {
-        let mut cmd = Command::new("git");
+        let mut cmd = if cfg!(target_os = "linux") {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", &format!("ulimit -d {GIT_MEMORY_KIB} 2>/dev/null; exec git \"$@\""), "git"]);
+            sh
+        } else {
+            Command::new("git")
+        };
         cmd.arg("-C")
             .arg(&self.dir)
             .args(["-c", "core.quotepath=off", "-c", "diff.noprefix=false", "-c", "color.ui=never"])
             .args(["-c", NO_REPO_ATTRIBUTES])
+            // Larger files are streamed, and compared as binary: Rivet reads
+            // none of them. The default cache for deltas is 96 MB.
+            .args(["-c", "core.bigFileThreshold=1m", "-c", "core.deltaBaseCacheLimit=16m"])
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_DIR")
@@ -83,14 +108,19 @@ impl GitRepo {
     }
 
     pub(crate) fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let out = self.command().args(args).stdin(Stdio::null()).output()?;
-        if !out.status.success() {
-            return Err(GitError::Failed {
-                args: args.join(" "),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().chars().take(500).collect(),
-            });
-        }
-        Ok(out.stdout)
+        self.stream(args, |out| {
+            let mut buf = Vec::new();
+            out.take(64 * 1024).read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+    }
+
+    /// Runs Git and gives `read` its output as it arrives. When `read`
+    /// leaves some of it, Git is stopped, and that is not a failure.
+    pub(crate) fn stream<T>(&self, args: &[&str], read: impl FnOnce(&mut dyn BufRead) -> Result<T>) -> Result<T> {
+        let mut cmd = self.command();
+        cmd.args(args);
+        stream(cmd, &args.join(" "), read)
     }
 
     /// Resolves a revision to a full commit id.
@@ -110,70 +140,191 @@ impl GitRepo {
     /// Every blob in a commit's tree, recursively. Submodules and symlinks
     /// are left out: they have no content to analyse.
     pub fn tree(&self, commit: &str) -> Result<Vec<TreeEntry>> {
+        Ok(self.tree_with(commit, &HashSet::new())?.0)
+    }
+
+    /// As [`GitRepo::tree`], with what was left out when the tree is larger
+    /// than Rivet keeps. The paths in `first` are kept whatever the size.
+    pub(crate) fn tree_with(&self, commit: &str, first: &HashSet<&str>) -> Result<(Vec<TreeEntry>, Option<String>)> {
         check_rev(commit)?;
-        let out = self.run(&["ls-tree", "-r", "-z", "--long", "--full-tree", "--end-of-options", commit])?;
-        let mut entries = Vec::new();
-        for rec in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-            let rec = String::from_utf8_lossy(rec);
-            let (meta, path) = rec.split_once('\t').ok_or_else(|| GitError::Parse(rec.to_string()))?;
-            let mut parts = meta.split_whitespace();
-            let (mode, kind, oid, size) = (parts.next(), parts.next(), parts.next(), parts.next());
-            if kind != Some("blob") || mode == Some("120000") {
-                continue;
+        let args = ["ls-tree", "-r", "-z", "--long", "--full-tree", "--end-of-options", commit];
+        self.stream(&args, |out| {
+            let mut out = out.take(MAX_OUTPUT);
+            let mut entries: Vec<TreeEntry> = Vec::new();
+            let (mut others, mut path_bytes, mut left_out) = (0, 0, 0usize);
+            let mut rec = Vec::new();
+            // Mode, type, id and size take under 100 bytes.
+            while let Some(whole) = read_record(&mut out, 0, MAX_PATH_BYTES + 100, &mut rec)? {
+                if out.limit() == 0 {
+                    break; // cut in the middle of a record
+                }
+                let rec = String::from_utf8_lossy(&rec);
+                let (meta, path) = rec.split_once('\t').ok_or_else(|| GitError::Parse(rec.to_string()))?;
+                let mut parts = meta.split_whitespace();
+                let (mode, kind, oid, size) = (parts.next(), parts.next(), parts.next(), parts.next());
+                if kind != Some("blob") || mode == Some("120000") {
+                    continue;
+                }
+                let (Some(oid), Some(size)) = (oid, size.and_then(|s| s.parse().ok())) else {
+                    return Err(GitError::Parse(rec.to_string()));
+                };
+                if !first.contains(path) {
+                    let fits = others < MAX_TREE_FILES && path_bytes + path.len() <= MAX_TREE_PATH_BYTES;
+                    if !whole || path.len() > MAX_PATH_BYTES || !fits {
+                        left_out += 1;
+                        continue;
+                    }
+                    others += 1;
+                    path_bytes += path.len();
+                }
+                entries.push(TreeEntry { path: path.to_string(), oid: oid.to_string(), size });
             }
-            let (Some(oid), Some(size)) = (oid, size.and_then(|s| s.parse().ok())) else {
-                return Err(GitError::Parse(rec.to_string()));
+            let cut = if out.limit() == 0 {
+                Some("the list of files was too long to read to its end".to_string())
+            } else {
+                (left_out > 0)
+                    .then(|| format!("{left_out} file(s) were left out: more files, or longer paths, than Rivet keeps"))
             };
-            entries.push(TreeEntry { path: path.to_string(), oid: oid.to_string(), size });
-        }
-        Ok(entries)
+            Ok((entries, cut))
+        })
     }
 
     /// Reads blobs by id with one `git cat-file --batch` process.
     pub fn read_blobs(&self, oids: &[&str]) -> Result<HashMap<String, Vec<u8>>> {
         let mut out = HashMap::with_capacity(oids.len());
-        if oids.is_empty() {
-            return Ok(out);
+        if !oids.is_empty() {
+            let mut reader = self.blob_reader()?;
+            for some in oids.chunks(BlobReader::AT_ONCE) {
+                out.extend(reader.read(some)?);
+            }
         }
+        Ok(out)
+    }
+
+    /// Starts a `git cat-file --batch` that blobs can be asked from.
+    pub(crate) fn blob_reader(&self) -> Result<BlobReader> {
+        let mut cmd = self.command();
+        cmd.args(["cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| GitError::Parse("no stdin".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| GitError::Parse("no stdout".into()))?;
+        Ok(BlobReader { child, stdin, stdout: BufReader::new(stdout) })
+    }
+}
+
+/// A running `git cat-file --batch`.
+pub(crate) struct BlobReader {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl BlobReader {
+    /// Blobs asked for in one go. Their ids fit in a pipe, so writing them
+    /// can't block while Git waits for its output to be read.
+    pub(crate) const AT_ONCE: usize = 64;
+
+    /// Reads up to [`BlobReader::AT_ONCE`] blobs. Missing ones, and objects
+    /// that aren't blobs, are left out.
+    pub(crate) fn read(&mut self, oids: &[&str]) -> Result<HashMap<String, Vec<u8>>> {
         if let Some(bad) = oids.iter().find(|o| !rivet_core::event::is_object_id(o)) {
             return Err(GitError::BadRevision(bad.to_string()));
         }
-        let mut child = self
-            .command()
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut stdin = child.stdin.take().ok_or_else(|| GitError::Parse("no stdin".into()))?;
         let input: Vec<u8> = oids.iter().flat_map(|o| format!("{o}\n").into_bytes()).collect();
-        // Write from another thread so a full stdout pipe cannot deadlock us.
-        let writer = std::thread::spawn(move || stdin.write_all(&input));
-        let mut reader = BufReader::new(child.stdout.take().ok_or_else(|| GitError::Parse("no stdout".into()))?);
+        self.stdin.write_all(&input)?;
+        let mut out = HashMap::with_capacity(oids.len());
         let mut header = String::new();
         for _ in oids {
             header.clear();
-            reader.read_line(&mut header)?;
+            self.stdout.read_line(&mut header)?;
             let fields: Vec<&str> = header.split_whitespace().collect();
             match fields.as_slice() {
                 [oid, "blob", size] => {
                     let size: usize = size.parse().map_err(|_| GitError::Parse(header.clone()))?;
                     let mut buf = vec![0; size + 1]; // content plus trailing newline
-                    reader.read_exact(&mut buf)?;
+                    self.stdout.read_exact(&mut buf)?;
                     buf.pop();
                     out.insert(oid.to_string(), buf);
                 }
                 [_, "missing"] => {}
                 [_, _, size] => {
                     let size: u64 = size.parse().map_err(|_| GitError::Parse(header.clone()))?;
-                    std::io::copy(&mut (&mut reader).take(size + 1), &mut std::io::sink())?;
+                    std::io::copy(&mut (&mut self.stdout).take(size + 1), &mut std::io::sink())?;
                 }
                 _ => return Err(GitError::Parse(header.clone())),
             }
         }
-        writer.join().map_err(|_| GitError::Parse("writer thread panicked".into()))??;
-        child.wait()?;
         Ok(out)
+    }
+}
+
+impl Drop for BlobReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Runs `cmd` as [`GitRepo::stream`] does; `args` names it in an error.
+pub(crate) fn stream<T>(mut cmd: Command, args: &str, read: impl FnOnce(&mut dyn BufRead) -> Result<T>) -> Result<T> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (Some(stdout), Some(mut stderr)) = (stdout, stderr) else { return Err(GitError::Parse("no output".into())) };
+    // Read on another thread, so a full pipe can't block Git; only the
+    // start is kept.
+    let messages = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let _ = (&mut stderr).take(4096).read_to_end(&mut kept);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        kept
+    });
+    let mut out = BufReader::new(stdout);
+    let got = read(&mut out);
+    let stopped = got.is_err() || !out.fill_buf().map_or(true, <[u8]>::is_empty);
+    drop(out);
+    if stopped {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let stderr = messages.join().unwrap_or_default();
+    if !stopped && !status.success() {
+        return Err(GitError::Failed {
+            args: args.to_string(),
+            stderr: String::from_utf8_lossy(&stderr).trim().chars().take(500).collect(),
+        });
+    }
+    got
+}
+
+/// True when Git failed for want of memory. Trying again would end the same.
+pub(crate) fn out_of_memory(e: &GitError) -> bool {
+    let GitError::Failed { stderr, .. } = e else { return false };
+    let said = stderr.to_ascii_lowercase();
+    said.contains("out of memory") || said.contains("cannot allocate memory")
+}
+
+/// Reads up to `end` (not included) into `rec`, keeping at most `max` bytes
+/// of it. Returns whether that was all of it, or `None` when there is no
+/// more input.
+pub(crate) fn read_record(from: &mut dyn BufRead, end: u8, max: usize, rec: &mut Vec<u8>) -> Result<Option<bool>> {
+    rec.clear();
+    let (mut any, mut whole) = (false, true);
+    loop {
+        let buf = from.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(any.then_some(whole));
+        }
+        any = true;
+        let at = buf.iter().position(|b| *b == end);
+        let part = &buf[..at.unwrap_or(buf.len())];
+        let keep = part.len().min(max - rec.len());
+        rec.extend_from_slice(&part[..keep]);
+        whole &= keep == part.len();
+        let used = part.len() + usize::from(at.is_some());
+        from.consume(used);
+        if at.is_some() {
+            return Ok(Some(whole));
+        }
     }
 }
 
@@ -290,6 +441,63 @@ mod tests {
         }
         assert!(git.read_blobs(&["--batch-all-objects"]).is_err());
         assert!(!git.has_commit(&"0".repeat(40)));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn git_runs_with_limited_memory() {
+        let t = TestRepo::new("git-limit");
+        let out = GitRepo::new(t.path()).run(&["-c", "alias.limit=!ulimit -d", "limit"]).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().trim(), GIT_MEMORY_KIB.to_string());
+    }
+
+    #[test]
+    fn records_are_kept_only_up_to_their_limit() {
+        let mut from = BufReader::with_capacity(4, &b"abcdefgh\0ij\0\0last"[..]);
+        let mut rec = Vec::new();
+        let mut got = Vec::new();
+        while let Some(whole) = read_record(&mut from, 0, 5, &mut rec).unwrap() {
+            got.push((String::from_utf8(rec.clone()).unwrap(), whole));
+        }
+        let want = [("abcde", false), ("ij", true), ("", true), ("last", true)];
+        assert_eq!(got, want.map(|(s, w)| (s.to_string(), w)));
+    }
+
+    /// Few objects, but a hundred million paths: neither the listing nor the
+    /// comparison may follow them to the end.
+    #[test]
+    #[cfg(target_os = "linux")] // where Git's memory is limited
+    fn a_tree_that_repeats_itself_is_not_read_to_its_end() {
+        let t = TestRepo::new("git-deep");
+        let base = t.commit(&[("d0/a.rs", "fn a() {}\n"), ("z.rs", "")], "base");
+        for _ in 0..8 {
+            let tree = t.git(&["rev-parse", "HEAD^{tree}"]);
+            let list: String = (0..10).map(|i| format!("040000 tree {tree}\td{i}\n")).collect();
+            let next = mktree(&t, &list);
+            let commit = t.git(&["commit-tree", &next, "-p", "HEAD", "-m", "level"]);
+            t.git(&["update-ref", "HEAD", &commit]);
+        }
+        let head = t.git(&["rev-parse", "HEAD"]);
+        let git = GitRepo::new(t.path());
+        let (files, cut) = git.tree_with(&head, &HashSet::new()).unwrap();
+        assert!(files.len() <= MAX_TREE_FILES);
+        assert!(cut.is_some_and(|c| c.contains("too long to read")));
+        let (changed, cut) = git.diff_with_cut(&base, &head).unwrap();
+        assert!(changed.is_empty());
+        assert!(cut.is_some_and(|c| c.contains("too large for Git")));
+    }
+
+    fn mktree(t: &TestRepo, list: &str) -> String {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(t.path())
+            .arg("mktree")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(list.as_bytes()).unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
     }
 
     #[test]

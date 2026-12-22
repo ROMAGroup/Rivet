@@ -143,10 +143,17 @@ impl Cursor<'_> {
 /// Splits `src` into tokens. Never fails: unterminated strings or comments
 /// run to the end of the input.
 pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
+    lex_up_to(src, syntax, usize::MAX)
+}
+
+/// As [`lex`], but stops once there are more than `max` tokens.
+pub(super) fn lex_up_to(src: &str, syntax: Syntax, max: usize) -> Vec<Tok> {
     let chars: Vec<char> = src.chars().collect();
     let mut cur = Cursor { c: &chars, i: 0, line: 1, col: 0 };
     let mut toks: Vec<Tok> = Vec::new();
-    while let Some(ch) = cur.peek(0) {
+    while let Some(ch) = cur.peek(0)
+        && toks.len() <= max
+    {
         let (line, col) = (cur.line, cur.col);
         let push = |toks: &mut Vec<Tok>, kind| toks.push(Tok { kind, line, col });
         if ch.is_whitespace() {

@@ -22,6 +22,9 @@ pub fn render_markdown(p: &ChangePassport) -> String {
         t.validation_targets,
         p.unknowns.len()
     );
+    if crate::counts_are_minimum(p) {
+        s.push_str("**Rivet did not read all of this repository, so these counts are minimums.**\n\n");
+    }
     if !p.affected_modules.is_empty() {
         let mods: Vec<String> =
             p.affected_modules.iter().map(|m| format!("`{}` ({})", code(&m.name), hops(m.distance))).collect();

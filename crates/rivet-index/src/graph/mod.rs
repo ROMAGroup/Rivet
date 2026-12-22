@@ -121,6 +121,9 @@ pub struct ChangeGraph {
     pub external: Vec<(usize, String)>,
     /// Imports that look internal but did not resolve.
     pub unresolved: Vec<Unresolved>,
+    /// What of this commit was left out for size, in plain words. Files
+    /// that are listed but weren't read say so in [`FileNode::skipped`].
+    pub left_out: Vec<String>,
     by_path: HashMap<String, usize>,
     incoming: Vec<Vec<usize>>,
 }
@@ -179,6 +182,7 @@ impl ChangeGraph {
             }
         }
         let resolver = Resolver::new(&g, manifests);
+        let names_cut = resolver.names_cut;
         let mut edges: Vec<Edge> = Vec::new();
         let mut seen: HashSet<(usize, usize)> = HashSet::new();
         let mut external: Vec<(usize, String)> = Vec::new();
@@ -224,24 +228,30 @@ impl ChangeGraph {
         g.edges = edges;
         g.external = external;
         g.unresolved = unresolved;
+        if names_cut {
+            g.left_out.push("some Python files are known by fewer names than they can be imported by".into());
+        }
         g
     }
 
     fn assign_modules(&mut self, manifests: &BTreeMap<String, Manifest>) {
-        let mut roots: Vec<(String, Module)> = manifests
-            .iter()
-            .filter_map(|(path, m)| {
-                let dir = parent(path).to_string();
-                m.name.as_ref().map(|n| (dir.clone(), Module { name: n.clone(), root: dir, manifest: Some(m.kind) }))
-            })
-            .collect();
-        // Deepest directory first, so the nearest manifest wins.
-        roots.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(&b.0)));
+        let mut roots: HashMap<&str, Module> = HashMap::new();
+        for (path, m) in manifests {
+            if let Some(name) = &m.name {
+                let root = parent(path);
+                roots.entry(root).or_insert_with(|| Module {
+                    name: name.clone(),
+                    root: root.to_string(),
+                    manifest: Some(m.kind),
+                });
+            }
+        }
         let mut index: HashMap<String, usize> = HashMap::new();
         for f in &mut self.files {
-            let found = roots.iter().find(|(dir, _)| dir.is_empty() || f.path.starts_with(&format!("{dir}/")));
+            // Deepest directory first, so the nearest manifest wins.
+            let found = parents(&f.path).find_map(|dir| roots.get(dir));
             let module = match found {
-                Some((_, m)) => m.clone(),
+                Some(m) => m.clone(),
                 None => {
                     let top = f.path.split_once('/').map(|(t, _)| t).unwrap_or("");
                     let name = if top.is_empty() { "(root)".to_string() } else { top.to_string() };
@@ -262,6 +272,11 @@ impl ChangeGraph {
 /// Directory part of a path, `""` at the root.
 pub(crate) fn parent(path: &str) -> &str {
     path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+/// Every directory a path is in, deepest first, ending with `""`.
+pub(crate) fn parents(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(parent(path)), |d| (!d.is_empty()).then(|| parent(d)))
 }
 
 /// Joins `rel` onto directory `dir`, resolving `.` and `..`. `None` when
@@ -480,7 +495,7 @@ mod tests {
     fn oversized_files_are_skipped_not_dropped() {
         let t = TestRepo::new("graph-size");
         let head = t.commit(&[("big.rs", "fn a() {}\n// padding padding padding\n")], "big");
-        let opts = IndexOptions { max_file_bytes: 10, threads: 1 };
+        let opts = IndexOptions { max_file_bytes: 10, threads: 1, ..Default::default() };
         let (g, stats) = index_commit(&GitRepo::new(t.path()), &head, &MemoryCache::default(), &opts).unwrap();
         assert_eq!(stats.skipped, 1);
         let f = &g.files[g.file("big.rs").unwrap()];

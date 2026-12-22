@@ -33,6 +33,9 @@ How Rivet is built, why, and what is built so far. For setup see
 - **Content-addressed cache.** Per-file results are keyed by Git blob id and
   analyzer version, so a result is never stale and unchanged files cost
   nothing on the next commit.
+- **Bounded by design.** What a commit holds is up to its author, so
+  everything kept of it is counted ("Limits" below), and what doesn't fit is
+  an unknown, never "no impact".
 - **One provider edge.** Only `rivet-github` knows GitHub shapes. Everything
   else uses `rivet-core` types, so another code host is a new adapter.
 
@@ -65,7 +68,8 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
 2. The delivery is inserted under `UNIQUE(provider, delivery_id)`. A repeat
    delivery answers `200` and is not queued again.
 3. `rivet worker` claims the oldest ready event with a lease. A crashed
-   worker's lease expires and the event is retried.
+   worker's lease expires and the event is retried; after six claims it is
+   parked as dead, however each one ended.
 4. The payload is normalized. Malformed or unsupported events complete with
    a recorded outcome; they are not retried forever.
 5. A change-request state is applied only if its `(updated_at, delivery seq)`
@@ -135,6 +139,25 @@ base, so unrelated base-branch changes are excluded). Schema
 Confidence by distance: the changed file is certain, a direct dependent
 high, distance 2 medium, further low. Depth is capped (default 3) and lists
 at 200 items; hitting either adds an unknown.
+
+### Limits
+Per commit, so the worker fits the Machine beside webhook intake
+([performance.md](performance.md#memory)):
+
+| What | Limit | Where |
+|------|-------|-------|
+| Source read | 32 MiB, 1 MiB per file, 1 MiB in memory at a time | `IndexOptions` |
+| Symbols and imports kept | 24 MiB; per file 8 MiB, or 32 bytes per byte of source | `IndexOptions`, `extract` |
+| Names and tokens in a file | 1,000 bytes each; 400,000 | `extract` |
+| Files in the tree | 40,000 and 4 MiB of paths, plus the changed ones | `git` |
+| Changed files, separate edits | 20,000 and 4 MiB of paths; 200,000 | `diff` |
+| Git's own memory (Linux), output read | 256 MiB; 64 MiB | `git` |
+
+Changed files are read first, on both sides, then manifests, then the rest by
+path. The choice depends on sizes, not on what is cached, so it is the same
+every time. A file that doesn't fit stays in the graph as not analysed; a
+changed one is listed as `file-not-analysed` and none of its symbols are
+called new or gone. `graph-incomplete` says that others weren't read.
 
 ### Adaptive Validation
 `required_validation` comes from the graph: tests that reach the change.

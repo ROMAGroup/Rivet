@@ -1,7 +1,7 @@
 //! Local bare mirrors of remote repositories, fetched with a short-lived
 //! credential that never touches disk or the command line.
 
-use crate::git::{GitError, GitRepo, Result};
+use crate::git::{GitError, GitRepo, Result, stream};
 use rivet_core::event::is_object_id;
 use std::path::Path;
 
@@ -73,13 +73,7 @@ impl GitRepo {
         if let Some(a) = auth {
             cmd.envs(auth_env(a));
         }
-        let out = cmd.stdin(std::process::Stdio::null()).output()?;
-        if !out.status.success() {
-            return Err(GitError::Failed {
-                args: "fetch".into(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().chars().take(500).collect(),
-            });
-        }
+        stream(cmd, "fetch", |out| Ok(std::io::copy(out, &mut std::io::sink())?))?;
         Ok(missing.len())
     }
 

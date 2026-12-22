@@ -8,15 +8,15 @@
 
 use anyhow::{Context, Result};
 use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiResult, DomainEvent};
-use rivet_core::passport::{ChangePassport, PassportStats};
+use rivet_core::passport::{ChangePassport, ChangedSymbol, PassportStats};
 use rivet_core::repo::RepoKey;
 use rivet_github::app::{AppClient, CheckRun};
 use rivet_index::git::GitRepo;
 use rivet_index::mirror::FetchAuth;
-use rivet_index::{IndexOptions, index_commit};
+use rivet_index::{Comparison, IndexOptions, compare, index_commit};
 use rivet_passport::{
     CiSample, FailureFacts, OpenChange, PassportInput, PassportOptions, apply_ci, apply_ci_history, ci_not_passed,
-    compute, explain_failures, render_markdown,
+    compute, counts_are_minimum, explain_failures, render_markdown,
 };
 use rivet_store::Store;
 use rivet_store::{ApplyOutcome, ClaimedEvent, FailOutcome, RetryPolicy};
@@ -225,13 +225,16 @@ const HISTORY_CHANGES: usize = 300;
 /// on it.
 fn ci_samples(store: &Store, repo: &RepoKey) -> Result<Vec<CiSample>> {
     let mut out = Vec::new();
-    for p in store.recent_passports(repo, HISTORY_CHANGES)? {
-        let Some(number) = p.number else { continue };
-        let results = ci_for(store, repo, &p.head_sha)?;
+    let recent = store.map_recent_passports(repo, HISTORY_CHANGES, |p| {
+        (p.number, p.head_sha, p.changed_files.into_iter().map(|f| f.module).collect())
+    })?;
+    for (number, head_sha, modules) in recent {
+        let Some(number) = number else { continue };
+        let results = ci_for(store, repo, &head_sha)?;
         if results.is_empty() {
             continue;
         }
-        out.push(CiSample { number, modules: p.changed_files.iter().map(|f| f.module.clone()).collect(), results });
+        out.push(CiSample { number, modules, results });
     }
     Ok(out)
 }
@@ -376,8 +379,9 @@ pub fn analyse(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, state: &Cha
 fn title(p: &ChangePassport) -> String {
     let failed = ci_not_passed(p);
     let ci = if failed > 0 { format!(", {failed} CI check(s) not passed") } else { String::new() };
+    let least = if counts_are_minimum(p) { "at least " } else { "" };
     format!(
-        "{} file(s) changed, {} downstream consumer(s), {} unknown(s){ci}",
+        "{least}{} file(s) changed, {} downstream consumer(s), {} unknown(s){ci}",
         p.changed_files.len(),
         p.downstream_consumers.len(),
         p.unknowns.len()
@@ -412,9 +416,8 @@ fn build_passport(
 ) -> Result<ChangePassport> {
     let base = base.to_string();
     let started = std::time::Instant::now();
-    let (base_graph, _) = index_commit(repo, &base, store, &cfg.index)?;
-    let (head_graph, stats) = index_commit(repo, &state.head_sha, store, &cfg.index)?;
-    let diff = repo.diff(&base, &state.head_sha)?;
+    let Comparison { base: base_graph, head: head_graph, diff, stats } =
+        compare(repo, &base, &state.head_sha, store, &cfg.index)?;
     let mut open_changes = Vec::new();
     for other in store.open_change_requests(&state.repo)? {
         if other.number == state.number {
@@ -425,12 +428,14 @@ fn build_passport(
         let current = store.passport(&state.repo, other.number, &other.head_sha)?;
         if let Some(p) = current.map_or_else(|| store.latest_passport(&state.repo, other.number), |p| Ok(Some(p)))? {
             let modules = p.changed_files.iter().map(|f| f.module.clone()).collect::<std::collections::BTreeSet<_>>();
+            // Only what changed is compared, not why Rivet said so.
+            let symbols = p.changed_symbols.into_iter().map(|s| ChangedSymbol { evidence: vec![], ..s });
             open_changes.push(OpenChange {
                 number: other.number,
                 title: other.title,
                 paths: p.changed_files.iter().map(|f| f.path.clone()).collect(),
                 modules: modules.into_iter().collect(),
-                symbols: p.changed_symbols.clone(),
+                symbols: symbols.collect(),
             });
         }
     }

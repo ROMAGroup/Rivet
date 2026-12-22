@@ -4,14 +4,20 @@
 //! misses are read from Git and analysed, in parallel. Indexing a commit
 //! close to one already indexed therefore costs roughly the size of the
 //! difference, not the size of the repository.
+//!
+//! What a commit holds is up to its author, so everything kept is counted
+//! against a budget. Changed files are read first; a file that no longer
+//! fits stays in the graph as not analysed, with the reason.
 
+use crate::diff::FileDiff;
 use crate::extract::{self, EXTRACTOR_VERSION, Extraction};
-use crate::git::{GitError, GitRepo};
+use crate::git::{BlobReader, GitError, GitRepo, TreeEntry};
 use crate::graph::{ChangeGraph, FileNode};
 use crate::lang::{Language, is_test_path};
 use crate::manifest::{self, MANIFEST_VERSION, Manifest, ManifestKind};
 use rivet_core::cache::BlobCache;
-use std::collections::{BTreeMap, HashMap};
+use rivet_core::passport::ChangeKind;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 /// Limits for one indexing run.
@@ -21,11 +27,23 @@ pub struct IndexOptions {
     pub max_file_bytes: u64,
     /// Worker threads for analysis. 0 means one per available CPU.
     pub threads: usize,
+    /// Source read for one commit, in bytes, cached or not.
+    pub max_source_bytes: u64,
+    /// Memory for the symbols and imports kept of one commit, in bytes.
+    pub max_facts_bytes: usize,
 }
+
+/// Source analysed at a time: only this much is in memory at once.
+const BATCH_BYTES: u64 = 1024 * 1024;
 
 impl Default for IndexOptions {
     fn default() -> Self {
-        IndexOptions { max_file_bytes: 1024 * 1024, threads: 0 }
+        IndexOptions {
+            max_file_bytes: 1024 * 1024,
+            threads: 0,
+            max_source_bytes: 32 * 1024 * 1024,
+            max_facts_bytes: 24 * 1024 * 1024,
+        }
     }
 }
 
@@ -40,8 +58,12 @@ pub struct IndexStats {
     pub cache_hits: usize,
     /// Analyses computed in this run.
     pub cache_misses: usize,
-    /// Analysable files skipped for size or encoding.
+    /// Analysable files skipped for size, encoding or the commit's budget.
     pub skipped: usize,
+    /// Bytes of source analysed or taken from the cache.
+    pub source_bytes: u64,
+    /// About how much memory the kept symbols and imports take.
+    pub facts_bytes: usize,
     /// Bytes read from Git.
     pub bytes_read: u64,
     /// Wall-clock time.
@@ -79,6 +101,39 @@ enum Output {
     Manifest(Manifest),
 }
 
+/// Two commits and what changed between them.
+#[derive(Debug)]
+pub struct Comparison {
+    /// Graph of the base commit.
+    pub base: ChangeGraph,
+    /// Graph of the head commit.
+    pub head: ChangeGraph,
+    /// Files changed from base to head.
+    pub diff: Vec<FileDiff>,
+    /// What indexing the head did.
+    pub stats: IndexStats,
+}
+
+/// Indexes `base` and `head` (full ids), reading the files that changed
+/// between them first.
+pub fn compare<C: BlobCache>(
+    repo: &GitRepo,
+    base: &str,
+    head: &str,
+    cache: &C,
+    opts: &IndexOptions,
+) -> Result<Comparison, IndexError> {
+    let (diff, cut) = repo.diff_with_cut(base, head)?;
+    let known = || diff.iter().filter(|d| d.unread != Some(crate::diff::LONG_PATH));
+    let before =
+        known().filter(|d| d.kind != ChangeKind::Added).map(|d| d.old_path.as_ref().unwrap_or(&d.path).as_str());
+    let after = known().filter(|d| d.kind != ChangeKind::Deleted).map(|d| d.path.as_str());
+    let (base, _) = index_first(repo, base, &before.collect(), cache, opts)?;
+    let (mut head, stats) = index_first(repo, head, &after.collect(), cache, opts)?;
+    head.left_out.extend(cut);
+    Ok(Comparison { base, head, diff, stats })
+}
+
 /// Indexes `commit` (already resolved to a full id) in `repo`.
 pub fn index_commit<C: BlobCache>(
     repo: &GitRepo,
@@ -86,94 +141,106 @@ pub fn index_commit<C: BlobCache>(
     cache: &C,
     opts: &IndexOptions,
 ) -> Result<(ChangeGraph, IndexStats), IndexError> {
+    index_first(repo, commit, &HashSet::new(), cache, opts)
+}
+
+fn index_first<C: BlobCache>(
+    repo: &GitRepo,
+    commit: &str,
+    first: &HashSet<&str>,
+    cache: &C,
+    opts: &IndexOptions,
+) -> Result<(ChangeGraph, IndexStats), IndexError> {
     let started = Instant::now();
-    let tree = repo.tree(commit)?;
+    let (tree, tree_cut) = repo.tree_with(commit, first)?;
     let mut stats = IndexStats { files: tree.len(), ..Default::default() };
 
-    // Which analyses each blob needs.
-    let mut wanted: HashMap<Analyzer, Vec<usize>> = HashMap::new();
+    // What to read, in order: changed files, then manifests (they decide
+    // what imports mean), then the rest by path. A path is one or the other.
+    let mut jobs: Vec<(Analyzer, usize)> = Vec::new();
     let mut skipped: HashMap<usize, String> = HashMap::new();
     for (i, e) in tree.iter().enumerate() {
-        let jobs = [
-            Language::from_path(&e.path).map(Analyzer::Extract),
-            manifest::manifest_kind(&e.path).map(Analyzer::Manifest),
-        ];
-        for job in jobs.into_iter().flatten() {
-            if e.size > opts.max_file_bytes {
-                skipped.insert(i, format!("larger than {} bytes", opts.max_file_bytes));
-                continue;
-            }
-            wanted.entry(job).or_default().push(i);
+        let extract = Language::from_path(&e.path).map(Analyzer::Extract);
+        let Some(job) = extract.or(manifest::manifest_kind(&e.path).map(Analyzer::Manifest)) else { continue };
+        if e.size > opts.max_file_bytes {
+            skipped.insert(i, format!("larger than {} bytes", opts.max_file_bytes));
+        } else {
+            jobs.push((job, i));
         }
     }
+    jobs.sort_by_key(|&(an, i)| (!first.contains(tree[i].path.as_str()), matches!(an, Analyzer::Extract(_)), i));
+    // By size and not by what is cached, so the answer is always the same.
+    jobs.retain(|&(_, i)| {
+        let fits = stats.source_bytes + tree[i].size <= opts.max_source_bytes;
+        if fits {
+            stats.source_bytes += tree[i].size;
+        } else {
+            skipped.insert(i, format!("the commit has more than {} bytes of code", opts.max_source_bytes));
+        }
+        fits
+    });
 
-    // Cache lookups, then one batched read of every miss.
-    let mut results: HashMap<(Analyzer, usize), Output> = HashMap::new();
-    let mut misses: Vec<(Analyzer, usize)> = Vec::new();
-    for (&an, idxs) in &wanted {
-        let (name, version) = an.key();
-        let ids: Vec<&str> = idxs.iter().map(|&i| tree[i].oid.as_str()).collect();
-        let hits = cache.get_many(&name, version, &ids).map_err(|e| IndexError::Cache(Box::new(e)))?;
-        for &i in idxs {
-            match hits.get(&tree[i].oid).and_then(|b| decode(an, b)) {
-                Some(out) => {
-                    results.insert((an, i), out);
-                    stats.cache_hits += 1;
+    let mut results: HashMap<usize, Output> = HashMap::new();
+    let mut blobs: Option<BlobReader> = None;
+    let mut rest = jobs.as_slice();
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let n = rest.iter().take(BlobReader::AT_ONCE).take_while(|&&(_, i)| {
+            bytes += tree[i].size;
+            bytes <= BATCH_BYTES
+        });
+        let (batch, later) = rest.split_at(n.count().max(1));
+        rest = later;
+        for (i, out) in analyse_batch(repo, cache, &mut blobs, batch, &tree, opts.threads, &mut stats)? {
+            let why = match out {
+                None => "not valid UTF-8".to_string(),
+                Some(Output::Extract(x)) if x.too_large => {
+                    "it holds more or longer names and imports than Rivet keeps for one file".to_string()
                 }
-                None => misses.push((an, i)),
-            }
+                Some(mut out) => {
+                    let mut cost = 0;
+                    if let Output::Extract(x) = &mut out {
+                        cost = x.cost();
+                        x.symbols.shrink_to_fit();
+                        x.imports.shrink_to_fit();
+                    }
+                    if stats.facts_bytes + cost <= opts.max_facts_bytes {
+                        stats.facts_bytes += cost;
+                        results.insert(i, out);
+                        continue;
+                    }
+                    "the commit holds more names and imports than Rivet keeps".to_string()
+                }
+            };
+            skipped.insert(i, why);
         }
     }
-    let mut need: Vec<&str> = misses.iter().map(|&(_, i)| tree[i].oid.as_str()).collect();
-    need.sort_unstable();
-    need.dedup();
-    let blobs = repo.read_blobs(&need)?;
-    stats.bytes_read = blobs.values().map(|b| b.len() as u64).sum();
-
-    let computed = analyse_parallel(&misses, &tree, &blobs, opts.threads);
-    let mut to_store: HashMap<Analyzer, Vec<(String, Vec<u8>)>> = HashMap::new();
-    for ((an, i), out) in misses.iter().copied().zip(computed) {
-        match out {
-            Some(out) => {
-                stats.cache_misses += 1;
-                to_store.entry(an).or_default().push((tree[i].oid.clone(), encode(&out)));
-                results.insert((an, i), out);
-            }
-            None => {
-                skipped.insert(i, "not valid UTF-8".into());
-            }
-        }
-    }
-    for (an, entries) in &to_store {
-        let (name, version) = an.key();
-        let refs: Vec<(&str, &[u8])> = entries.iter().map(|(id, b)| (id.as_str(), b.as_slice())).collect();
-        cache.put_many(&name, version, &refs).map_err(|e| IndexError::Cache(Box::new(e)))?;
-    }
+    drop(blobs);
 
     let mut manifests: BTreeMap<String, Manifest> = BTreeMap::new();
     let mut files = Vec::with_capacity(tree.len());
     for (i, e) in tree.into_iter().enumerate() {
         let language = Language::from_path(&e.path);
-        if let Some(k) = manifest::manifest_kind(&e.path)
-            && let Some(Output::Manifest(m)) = results.remove(&(Analyzer::Manifest(k), i))
-        {
-            manifests.insert(e.path.clone(), m);
-        }
-        let analysis = language.and_then(|l| match results.remove(&(Analyzer::Extract(l), i)) {
+        let analysis = match results.remove(&i) {
+            Some(Output::Manifest(m)) => {
+                manifests.insert(e.path.clone(), m);
+                None
+            }
             Some(Output::Extract(x)) => Some(x),
-            _ => None,
-        });
+            None => None,
+        };
         if analysis.is_some() {
             stats.analysed += 1;
         }
-        let skip = if language.is_some() { skipped.remove(&i) } else { None };
+        let skip = skipped.remove(&i);
         if skip.is_some() {
             stats.skipped += 1;
         }
         let is_test = is_test_path(&e.path);
         files.push(FileNode { path: e.path, oid: e.oid, language, module: 0, is_test, analysis, skipped: skip });
     }
-    let graph = ChangeGraph::build(commit, files, &manifests);
+    let mut graph = ChangeGraph::build(commit, files, &manifests);
+    graph.left_out.extend(tree_cut);
     stats.duration_ms = started.elapsed().as_millis() as u64;
     tracing::debug!(
         commit,
@@ -186,6 +253,65 @@ pub fn index_commit<C: BlobCache>(
     Ok((graph, stats))
 }
 
+/// Analyses one batch: from the cache, or read from Git and then cached.
+fn analyse_batch<C: BlobCache>(
+    repo: &GitRepo,
+    cache: &C,
+    blobs: &mut Option<BlobReader>,
+    batch: &[(Analyzer, usize)],
+    tree: &[TreeEntry],
+    threads: usize,
+    stats: &mut IndexStats,
+) -> Result<Vec<(usize, Option<Output>)>, IndexError> {
+    let mut by_analyzer: HashMap<Analyzer, Vec<usize>> = HashMap::new();
+    for &(an, i) in batch {
+        by_analyzer.entry(an).or_default().push(i);
+    }
+    let mut found: HashMap<usize, Option<Output>> = HashMap::new();
+    let mut misses: Vec<(Analyzer, usize)> = Vec::new();
+    for (&an, idxs) in &by_analyzer {
+        let (name, version) = an.key();
+        let ids: Vec<&str> = idxs.iter().map(|&i| tree[i].oid.as_str()).collect();
+        let hits = cache.get_many(&name, version, &ids).map_err(|e| IndexError::Cache(Box::new(e)))?;
+        for &i in idxs {
+            match hits.get(&tree[i].oid).and_then(|b| decode(an, b)) {
+                Some(out) => {
+                    found.insert(i, Some(out));
+                    stats.cache_hits += 1;
+                }
+                None => misses.push((an, i)),
+            }
+        }
+    }
+    if !misses.is_empty() {
+        let mut need: Vec<&str> = misses.iter().map(|&(_, i)| tree[i].oid.as_str()).collect();
+        need.sort_unstable();
+        need.dedup();
+        let reader = match blobs {
+            Some(r) => r,
+            None => blobs.insert(repo.blob_reader()?),
+        };
+        let contents = reader.read(&need)?;
+        stats.bytes_read += contents.values().map(|b| b.len() as u64).sum::<u64>();
+        let computed = analyse_parallel(&misses, tree, &contents, threads);
+        let mut to_store: HashMap<Analyzer, Vec<(&str, Vec<u8>)>> = HashMap::new();
+        for ((an, i), out) in misses.into_iter().zip(computed) {
+            if let Some(out) = &out {
+                stats.cache_misses += 1;
+                to_store.entry(an).or_default().push((&tree[i].oid, encode(out)));
+            }
+            found.insert(i, out);
+        }
+        for (an, entries) in &to_store {
+            let (name, version) = an.key();
+            let refs: Vec<(&str, &[u8])> = entries.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+            cache.put_many(&name, version, &refs).map_err(|e| IndexError::Cache(Box::new(e)))?;
+        }
+    }
+    // In the order asked for: it decides what the budget is spent on.
+    Ok(batch.iter().filter_map(|&(_, i)| found.remove(&i).map(|out| (i, out))).collect())
+}
+
 fn analyse_one(an: Analyzer, bytes: &[u8]) -> Option<Output> {
     let src = std::str::from_utf8(bytes).ok()?;
     Some(match an {
@@ -196,7 +322,7 @@ fn analyse_one(an: Analyzer, bytes: &[u8]) -> Option<Output> {
 
 fn analyse_parallel(
     jobs: &[(Analyzer, usize)],
-    tree: &[crate::git::TreeEntry],
+    tree: &[TreeEntry],
     blobs: &HashMap<String, Vec<u8>>,
     threads: usize,
 ) -> Vec<Option<Output>> {

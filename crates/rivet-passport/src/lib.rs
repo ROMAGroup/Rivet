@@ -14,8 +14,9 @@ use rivet_core::finding::{Confidence, Evidence, EvidenceKind};
 use rivet_core::passport::*;
 use rivet_core::repo::RepoKey;
 use rivet_index::diff::{FileDiff, Hunk};
-use rivet_index::graph::{ChangeGraph, Reach};
+use rivet_index::graph::{ChangeGraph, FileNode, Reach};
 use rivet_index::lang::is_build_file;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Another open change request, as recorded by its latest passport.
@@ -325,7 +326,8 @@ pub fn ci_not_passed(p: &ChangePassport) -> usize {
 pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassport {
     let mut unknowns = Vec::new();
     let changed_files = changed_files(input);
-    let changed_symbols = changed_symbols(input, &mut unknowns);
+    let mut unread_files = Vec::new();
+    let symbols = symbol_edits(input, opts.max_items, &mut unread_files);
 
     // Reverse dependencies: from changed files at head, and from deleted
     // or renamed-away files at base (their dependents are now broken).
@@ -352,16 +354,20 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
             evidence: vec![],
         });
     }
-    // path -> (distance, evidence chain), keeping the nearest.
-    let mut reached: BTreeMap<String, (u32, Vec<Evidence>, bool)> = BTreeMap::new();
-    for (g, reach) in [(input.head, &head_reach), (input.base, &base_reach)] {
-        let by_file: HashMap<usize, Reach> = reach.iter().map(|r| (r.file, *r)).collect();
-        for r in reach.iter() {
-            let f = &g.files[r.file];
-            let chain = evidence_chain(g, &by_file, r);
-            let entry = reached.entry(f.path.clone()).or_insert((r.distance, chain.clone(), f.is_test));
-            if r.distance < entry.0 {
-                *entry = (r.distance, chain, f.is_test);
+    // What each path was reached by, keeping the nearest. Evidence is written
+    // only for what is listed: it is many times the size of a path.
+    let routes: Vec<Routes<'_>> = [(input.head, head_reach), (input.base, base_reach)]
+        .into_iter()
+        .map(|(graph, reach)| Routes { graph, by_file: reach.into_iter().map(|r| (r.file, r)).collect() })
+        .collect();
+    let mut reached: BTreeMap<&str, Reached<'_>> = BTreeMap::new();
+    for via in &routes {
+        for r in via.by_file.values() {
+            let f = &via.graph.files[r.file];
+            let this = Reached { distance: r.distance, is_test: f.is_test, reach: *r, via };
+            let entry = reached.entry(f.path.as_str()).or_insert(this);
+            if r.distance < entry.distance {
+                *entry = this;
             }
         }
     }
@@ -369,26 +375,18 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
     // base graph but are not tests anyone can run.
     let gone = |path: &str| input.head.file(path).is_none();
 
-    let mut downstream: Vec<ImpactItem> = reached
-        .iter()
-        // A file gone at head is in the diff, so it is a start (distance 0).
-        .filter(|(_, (d, _, _))| *d > 0)
-        .map(|(p, (d, ev, _))| ImpactItem {
-            name: p.clone(),
-            distance: *d,
-            confidence: by_distance(*d),
-            evidence: ev.clone(),
-        })
-        .collect();
-    downstream.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.name.cmp(&b.name)));
+    // A file gone at head is in the diff, so it is a start (distance 0).
+    let mut downstream: Vec<(u32, &str)> =
+        reached.iter().filter(|(_, r)| r.distance > 0).map(|(p, r)| (r.distance, *p)).collect();
+    downstream.sort_unstable();
 
-    let affected_modules = affected_modules(input, &changed_files, &downstream);
-    let required_validation =
-        required_validation(input, &changed_files, &reached, &gone, opts.max_depth, &mut unknowns);
+    let (affected_modules, modules) = affected_modules(input, &changed_files, &downstream, &reached, opts.max_items);
+    let (required_validation, validation_targets) =
+        required_validation(input, &changed_files, &reached, &gone, opts, &mut unknowns);
     let related_changes = related_changes(input, &changed_files);
-    let collisions = collisions(input, &changed_files, &changed_symbols);
+    let collisions = collisions(input, &changed_files, &symbols);
 
-    graph_unknowns(input, &mut unknowns);
+    graph_unknowns(input, opts.max_items, &mut unknowns);
     unknowns.push(Unknown {
         code: "ci-not-ingested".into(),
         summary: "CI results are not read yet, so no validation is marked as completed.".into(),
@@ -399,7 +397,19 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
         summary: "Ownership, protected paths and policy rules are not read yet, so no constraints are listed.".into(),
         evidence: vec![],
     });
+    // Last, since there can be many and a check run shows only the first few.
+    unknowns.append(&mut unread_files);
 
+    let downstream_consumers = downstream
+        .iter()
+        .take(opts.max_items)
+        .map(|&(distance, name)| ImpactItem {
+            name: name.to_string(),
+            distance,
+            confidence: by_distance(distance),
+            evidence: reached[name].evidence(),
+        })
+        .collect();
     let mut p = ChangePassport {
         schema: PASSPORT_SCHEMA.into(),
         repo: input.repo.clone(),
@@ -407,9 +417,9 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
         base_sha: input.base.commit.clone(),
         head_sha: input.head.commit.clone(),
         changed_files,
-        changed_symbols,
+        changed_symbols: symbols.iter().take(opts.max_items).map(SymbolEdit::describe).collect(),
         affected_modules,
-        downstream_consumers: downstream,
+        downstream_consumers,
         related_changes,
         constraints: vec![],
         required_validation,
@@ -420,9 +430,41 @@ pub fn compute(input: &PassportInput<'_>, opts: &PassportOptions) -> ChangePassp
         unknowns,
         stats: input.stats.clone(),
     };
-    p.stats.totals = p.list_totals();
-    cap(&mut p, opts.max_items);
+    // The lists made only as far as they are shown count what they left out.
+    let totals = PassportTotals {
+        symbols_changed: count(symbols.len()),
+        downstream_consumers: count(downstream.len()),
+        validation_targets: count(validation_targets),
+        ..p.list_totals()
+    };
+    cap(&mut p, opts.max_items, &totals, modules);
+    p.stats.totals = totals;
     p
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// One graph's files reached from the change, by file.
+struct Routes<'a> {
+    graph: &'a ChangeGraph,
+    by_file: HashMap<usize, Reach>,
+}
+
+/// A path reached from the change, by its shortest route.
+#[derive(Clone, Copy)]
+struct Reached<'a> {
+    distance: u32,
+    is_test: bool,
+    reach: Reach,
+    via: &'a Routes<'a>,
+}
+
+impl Reached<'_> {
+    fn evidence(&self) -> Vec<Evidence> {
+        evidence_chain(self.via.graph, &self.via.by_file, &self.reach)
+    }
 }
 
 /// Evidence for how `r` was reached: one import edge per hop, from `r`
@@ -477,17 +519,85 @@ fn touches(h: &Hunk, start: u32, end: u32) -> bool {
     h.new_start <= end && last >= start
 }
 
-fn changed_symbols(input: &PassportInput<'_>, unknowns: &mut Vec<Unknown>) -> Vec<ChangedSymbol> {
-    let mut out = Vec::new();
-    for d in input.diff {
-        if d.binary {
-            continue;
+/// The first head-side hunk that touches lines `start..=end`. Hunks are in
+/// line order, so those before are skipped without a look at each.
+fn hunk_in(hunks: &[Hunk], start: u32, end: u32) -> Option<&Hunk> {
+    let from = hunks.partition_point(|h| h.new_start.saturating_add(h.new_len.max(1) - 1) < start);
+    hunks[from..].iter().take_while(|h| h.new_start <= end).find(|h| touches(h, start, end))
+}
+
+/// A changed symbol, borrowed from the graphs: a change can hold very many,
+/// and only the first are described in full.
+struct SymbolEdit<'a> {
+    path: &'a str,
+    name: &'a str,
+    kind: &'a str,
+    change: SymbolChange,
+    /// Its lines, on the side it exists on; at head when on both.
+    lines: (u32, u32),
+    /// The hunk that touched it, when modified.
+    hunk: Option<Hunk>,
+    /// Where it was, for a removed one.
+    base_path: &'a str,
+}
+
+impl SymbolEdit<'_> {
+    fn describe(&self) -> ChangedSymbol {
+        let (start, end) = self.lines;
+        let span = format!("`{}` (lines {start}-{end})", self.name);
+        let evidence = match (self.change, self.hunk) {
+            (SymbolChange::Modified, Some(h)) => Evidence::at(
+                EvidenceKind::DiffHunk,
+                self.path,
+                Some(h.new_start),
+                format!("changed lines {}-{} fall inside {span}", h.new_start, h.new_start + h.new_len.max(1) - 1),
+            ),
+            (SymbolChange::Removed, _) => Evidence::at(
+                EvidenceKind::SymbolSpan,
+                self.base_path,
+                Some(start),
+                format!("`{}` existed at base (lines {start}-{end}) and is gone at head", self.name),
+            ),
+            _ => Evidence::at(EvidenceKind::SymbolSpan, self.path, Some(start), format!("{span} is new at head")),
+        };
+        ChangedSymbol {
+            path: self.path.to_string(),
+            name: self.name.to_string(),
+            kind: self.kind.to_string(),
+            change: self.change,
+            confidence: Confidence::High,
+            evidence: vec![evidence],
         }
+    }
+}
+
+fn symbol_edits<'a>(input: &PassportInput<'a>, max_items: usize, unknowns: &mut Vec<Unknown>) -> Vec<SymbolEdit<'a>> {
+    let mut out = Vec::new();
+    let mut unread = 0;
+    for d in input.diff {
         let head =
             (d.kind != ChangeKind::Deleted).then(|| input.head.file(&d.path)).flatten().map(|i| &input.head.files[i]);
         let base_path = d.old_path.as_deref().unwrap_or(&d.path);
         let base =
             (d.kind != ChangeKind::Added).then(|| input.base.file(base_path)).flatten().map(|i| &input.base.files[i]);
+        // With one side unread, a symbol of the other side can't be called
+        // new, changed or gone.
+        let skipped =
+            [head, base].into_iter().flatten().find_map(|f: &FileNode| Some((&f.path, f.skipped.as_deref()?)));
+        if let Some((path, why)) = skipped.or(d.unread.map(|why| (&d.path, why))) {
+            unread += 1;
+            if unread <= max_items {
+                unknowns.push(Unknown {
+                    code: "file-not-analysed".into(),
+                    summary: format!("{path} was not analysed ({why}), so its symbols and imports are unknown."),
+                    evidence: vec![Evidence::at(EvidenceKind::AnalysisLimit, path, None, why)],
+                });
+            }
+            continue;
+        }
+        if d.binary {
+            continue;
+        }
         let head_syms = head.map(|f| f.symbols()).unwrap_or(&[]);
         let base_syms = base.map(|f| f.symbols()).unwrap_or(&[]);
         let base_names: HashSet<&str> = base_syms.iter().map(|s| s.name.as_str()).collect();
@@ -500,144 +610,136 @@ fn changed_symbols(input: &PassportInput<'_>, unknowns: &mut Vec<Unknown>) -> Ve
             if reported.contains(&(s.name.as_str(), s.kind.as_str())) {
                 continue;
             }
-            let span = format!("`{}` (lines {}-{})", s.name, s.start, s.end);
-            if !base_names.contains(s.name.as_str()) {
-                reported.insert((s.name.as_str(), s.kind.as_str()));
-                out.push(ChangedSymbol {
-                    path: d.path.clone(),
-                    name: s.name.clone(),
-                    kind: s.kind.clone(),
-                    change: SymbolChange::Added,
-                    confidence: Confidence::High,
-                    evidence: vec![Evidence::at(
-                        EvidenceKind::SymbolSpan,
-                        &d.path,
-                        Some(s.start),
-                        format!("{span} is new at head"),
-                    )],
-                });
-            } else if let Some(h) = d.hunks.iter().find(|h| touches(h, s.start, s.end)) {
-                reported.insert((s.name.as_str(), s.kind.as_str()));
-                out.push(ChangedSymbol {
-                    path: d.path.clone(),
-                    name: s.name.clone(),
-                    kind: s.kind.clone(),
-                    change: SymbolChange::Modified,
-                    confidence: Confidence::High,
-                    evidence: vec![Evidence::at(
-                        EvidenceKind::DiffHunk,
-                        &d.path,
-                        Some(h.new_start),
-                        format!(
-                            "changed lines {}-{} fall inside {span}",
-                            h.new_start,
-                            h.new_start + h.new_len.max(1) - 1
-                        ),
-                    )],
-                });
-            }
+            let (change, hunk) = if !base_names.contains(s.name.as_str()) {
+                (SymbolChange::Added, None)
+            } else if let Some(h) = hunk_in(&d.hunks, s.start, s.end) {
+                (SymbolChange::Modified, Some(*h))
+            } else {
+                continue;
+            };
+            reported.insert((s.name.as_str(), s.kind.as_str()));
+            out.push(SymbolEdit {
+                path: &d.path,
+                name: &s.name,
+                kind: &s.kind,
+                change,
+                lines: (s.start, s.end),
+                hunk,
+                base_path,
+            });
         }
         for s in base_syms {
             if !head_names.contains(s.name.as_str()) && reported.insert((s.name.as_str(), s.kind.as_str())) {
-                out.push(ChangedSymbol {
-                    path: d.path.clone(),
-                    name: s.name.clone(),
-                    kind: s.kind.clone(),
+                out.push(SymbolEdit {
+                    path: &d.path,
+                    name: &s.name,
+                    kind: &s.kind,
                     change: SymbolChange::Removed,
-                    confidence: Confidence::High,
-                    evidence: vec![Evidence::at(
-                        EvidenceKind::SymbolSpan,
-                        base_path,
-                        Some(s.start),
-                        format!("`{}` existed at base (lines {}-{}) and is gone at head", s.name, s.start, s.end),
-                    )],
+                    lines: (s.start, s.end),
+                    hunk: None,
+                    base_path,
                 });
-            }
-        }
-        for node in [head, base].into_iter().flatten() {
-            if let Some(why) = &node.skipped {
-                unknowns.push(Unknown {
-                    code: "file-not-analysed".into(),
-                    summary: format!("{} was not analysed ({why}), so its symbols and imports are unknown.", node.path),
-                    evidence: vec![Evidence::at(EvidenceKind::AnalysisLimit, &node.path, None, why.clone())],
-                });
-                break;
             }
         }
     }
-    out
-}
-
-fn affected_modules(input: &PassportInput<'_>, files: &[ChangedFile], downstream: &[ImpactItem]) -> Vec<ImpactItem> {
-    let mut best: BTreeMap<String, (u32, Vec<Evidence>)> = BTreeMap::new();
-    for f in files {
-        best.entry(f.module.clone()).or_insert_with(|| {
-            (0, vec![Evidence::at(EvidenceKind::DiffPath, &f.path, None, format!("{} changes in this module", f.path))])
+    if unread > max_items {
+        unknowns.push(Unknown {
+            code: "file-not-analysed".into(),
+            summary: format!("{} more changed file(s) were not analysed either.", unread - max_items),
+            evidence: vec![],
         });
     }
-    for item in downstream {
-        let Some(i) = input.head.file(&item.name) else { continue };
-        let module = input.head.modules[input.head.files[i].module].name.clone();
-        let entry = best.entry(module).or_insert((u32::MAX, vec![]));
-        if item.distance < entry.0 {
-            *entry = (item.distance, item.evidence.clone());
-        }
-    }
-    let mut out: Vec<ImpactItem> = best
-        .into_iter()
-        .map(|(name, (d, ev))| ImpactItem { name, distance: d, confidence: by_distance(d), evidence: ev })
-        .collect();
-    out.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.name.cmp(&b.name)));
     out
 }
 
+/// Modules the change is in or reaches, nearest first, and how many there
+/// are: only the first `max_items` are described.
+fn affected_modules(
+    input: &PassportInput<'_>,
+    files: &[ChangedFile],
+    downstream: &[(u32, &str)],
+    reached: &BTreeMap<&str, Reached<'_>>,
+    max_items: usize,
+) -> (Vec<ImpactItem>, usize) {
+    // Module to its distance and the file that says so. `downstream` is
+    // nearest first, so a module's first file is its nearest.
+    let mut best: BTreeMap<&str, (u32, &str)> = BTreeMap::new();
+    for f in files {
+        best.entry(&f.module).or_insert((0, &f.path));
+    }
+    for &(distance, path) in downstream {
+        let Some(i) = input.head.file(path) else { continue };
+        best.entry(&input.head.modules[input.head.files[i].module].name).or_insert((distance, path));
+    }
+    let mut nearest: Vec<(u32, &str, &str)> = best.into_iter().map(|(name, (d, path))| (d, name, path)).collect();
+    nearest.sort_unstable();
+    let describe = |&(distance, name, path): &(u32, &str, &str)| ImpactItem {
+        name: name.to_string(),
+        distance,
+        confidence: by_distance(distance),
+        evidence: if distance == 0 {
+            vec![Evidence::at(EvidenceKind::DiffPath, path, None, format!("{path} changes in this module"))]
+        } else {
+            reached[path].evidence()
+        },
+    };
+    (nearest.iter().take(max_items).map(describe).collect(), nearest.len())
+}
+
+/// What to validate, most certain first, and how many targets there are:
+/// only the first `opts.max_items` are described.
 fn required_validation(
     input: &PassportInput<'_>,
     files: &[ChangedFile],
-    reached: &BTreeMap<String, (u32, Vec<Evidence>, bool)>,
+    reached: &BTreeMap<&str, Reached<'_>>,
     gone: &dyn Fn(&str) -> bool,
-    max_depth: u32,
+    opts: &PassportOptions,
     unknowns: &mut Vec<Unknown>,
-) -> Vec<ValidationItem> {
+) -> (Vec<ValidationItem>, usize) {
     let mut out = Vec::new();
     let build: Vec<&ChangedFile> = files.iter().filter(|f| is_build_file(&f.path)).collect();
     if !build.is_empty() {
+        let mut names = build.iter().take(opts.max_items).map(|f| f.path.as_str()).collect::<Vec<_>>().join(", ");
+        if build.len() > opts.max_items {
+            names.push_str(&format!(" and {} more", build.len() - opts.max_items));
+        }
+        // The full-suite item stays on top.
         out.push(ValidationItem {
             target: "full test suite".into(),
-            reason: format!(
-                "build configuration changed ({}); its effect on the build is not modelled",
-                build.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join(", ")
-            ),
+            reason: format!("build configuration changed ({names}); its effect on the build is not modelled"),
             confidence: Confidence::High,
             evidence: build
                 .iter()
+                .take(opts.max_items)
                 .map(|f| Evidence::at(EvidenceKind::Manifest, &f.path, None, "build file changed"))
                 .collect(),
         });
     }
-    for (path, (d, ev, is_test)) in reached {
-        if !is_test || gone(path) {
-            continue;
-        }
-        let reason = if *d == 0 {
+    let mut tests: Vec<(Reverse<Confidence>, &str)> = reached
+        .iter()
+        .filter(|(path, r)| r.is_test && !gone(path))
+        .map(|(path, r)| (Reverse(by_distance(r.distance)), *path))
+        .collect();
+    tests.sort_unstable();
+    let targets = out.len() + tests.len();
+    for (Reverse(confidence), path) in tests.into_iter().take(opts.max_items) {
+        let d = reached[path].distance;
+        let reason = if d == 0 {
             if rivet_index::lang::is_test_path(path) {
                 "test file changed".to_string()
             } else {
                 "changed, and holds tests of its own".to_string()
             }
         } else {
-            format!("exercises changed code {d} import{} away", if *d == 1 { "" } else { "s" })
+            format!("exercises changed code {d} import{} away", if d == 1 { "" } else { "s" })
         };
-        let evidence = if *d == 0 {
+        let evidence = if d == 0 {
             vec![Evidence::at(EvidenceKind::DiffPath, path, None, "changed in this change request")]
         } else {
-            ev.clone()
+            reached[path].evidence()
         };
-        out.push(ValidationItem { target: path.clone(), reason, confidence: by_distance(*d), evidence });
+        out.push(ValidationItem { target: path.to_string(), reason, confidence, evidence });
     }
-    // Most certain first; the full-suite item (if any) stays on top.
-    let first_test = usize::from(!build.is_empty());
-    out[first_test..].sort_by(|a, b| b.confidence.cmp(&a.confidence).then(a.target.cmp(&b.target)));
     // A changed file is covered when some test reaches it. Checked per file,
     // because the shared walk above keeps only one route to each test.
     let g = input.head;
@@ -663,7 +765,7 @@ fn required_validation(
         .copied()
         .filter(|f| {
             let Some(i) = g.file(&f.path) else { return false };
-            let (reach, _) = g.dependents(&[i], max_depth);
+            let (reach, _) = g.dependents(&[i], opts.max_depth);
             !reach.iter().any(|r| g.files[r.file].is_test)
         })
         .collect();
@@ -671,13 +773,14 @@ fn required_validation(
         unknowns.push(Unknown {
             code: "no-test-found".into(),
             summary: format!(
-                "No test file imports these changed files within the followed depth: {}. Tests may still cover them indirectly.",
-                untested.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join(", ")
+                "No test file imports these changed files within the followed depth: {}. Tests may still cover them indirectly{}.",
+                untested.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join(", "),
+                if incomplete(input) { ", and not every file was read" } else { "" }
             ),
             evidence: untested.iter().map(|f| Evidence::at(EvidenceKind::DiffPath, &f.path, None, "changed")).collect(),
         });
     }
-    out
+    (out, targets)
 }
 
 /// Changed files checked individually for test coverage.
@@ -714,27 +817,8 @@ fn related_changes(input: &PassportInput<'_>, files: &[ChangedFile]) -> Vec<Rela
 /// sharing a file: either one changes a symbol in a file that the other's
 /// changed files import. Read from this change's head graph, so imports
 /// the other change adds are not seen.
-fn collisions(input: &PassportInput<'_>, files: &[ChangedFile], symbols: &[ChangedSymbol]) -> Vec<Collision> {
-    let g = input.head;
+fn collisions(input: &PassportInput<'_>, files: &[ChangedFile], symbols: &[SymbolEdit<'_>]) -> Vec<Collision> {
     let mine: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    // Files in `paths` that import `target`, with the line.
-    let importers = |target: &str, paths: &BTreeSet<&str>| -> Vec<(String, u32)> {
-        // A file this change deletes is gone from the head graph, and its
-        // symbols are all removed: who imported it is in the base graph.
-        let (g, t) = match (g.file(target), input.base.file(target)) {
-            (Some(t), _) => (g, t),
-            (None, Some(t)) => (input.base, t),
-            (None, None) => return vec![],
-        };
-        let mut v: Vec<(String, u32)> = g
-            .incoming(t)
-            .filter(|e| paths.contains(g.files[e.from].path.as_str()))
-            .map(|e| (g.files[e.from].path.clone(), e.line))
-            .collect();
-        v.sort();
-        v.dedup_by(|a, b| a.0 == b.0);
-        v
-    };
     let verb = |c: SymbolChange| match c {
         SymbolChange::Removed => "removes",
         SymbolChange::Modified => "changes",
@@ -747,47 +831,40 @@ fn collisions(input: &PassportInput<'_>, files: &[ChangedFile], symbols: &[Chang
             continue;
         }
         let theirs: BTreeSet<&str> = oc.paths.iter().map(String::as_str).collect();
-        let mut found: Vec<(Confidence, String, Evidence)> = Vec::new();
-        // They change something this change's files use.
-        for s in oc.symbols.iter().filter(|s| s.change != SymbolChange::Added && !mine.contains(s.path.as_str())) {
-            for (file, line) in importers(&s.path, &mine) {
-                found.push((
-                    confidence(s.change),
-                    format!(
-                        "#{} {} `{}` in `{}`, which `{file}` (changed here) imports",
-                        oc.number,
-                        verb(s.change),
-                        s.name,
-                        s.path
-                    ),
-                    Evidence::at(EvidenceKind::ImportEdge, &file, Some(line), format!("{file} imports {}", s.path)),
-                ));
+        // Every symbol one side changed counts once for each file of the
+        // other side that imports it. Those products are counted, and only
+        // the few that are shown are written out.
+        let uses = [
+            // They change something this change's files use.
+            used_by(input, oc.symbols.iter().map(|s| (s.change, s.name.as_str(), s.path.as_str())), &mine),
+            // This change changes something their files use.
+            used_by(input, symbols.iter().map(|s| (s.change, s.name, s.path)), &theirs),
+        ];
+        let n: usize = uses.iter().flatten().map(|u| u.importers.len()).sum();
+        let mut shown: Vec<(Confidence, String, Evidence)> = Vec::new();
+        for (side, used) in uses.iter().enumerate() {
+            for change in [SymbolChange::Removed, SymbolChange::Modified] {
+                let pairs =
+                    used.iter().filter(|u| u.change == change).flat_map(|u| u.importers.iter().map(move |i| (u, i)));
+                for (u, &(file, line)) in pairs.take(MAX_COLLISION_EVIDENCE) {
+                    let (name, path, verb) = (u.name, u.path, verb(change));
+                    let text = if side == 0 {
+                        format!("#{} {verb} `{name}` in `{path}`, which `{file}` (changed here) imports", oc.number)
+                    } else {
+                        format!(
+                            "This change {verb} `{name}` in `{path}`, which `{file}` (changed in #{}) imports",
+                            oc.number
+                        )
+                    };
+                    let evidence =
+                        Evidence::at(EvidenceKind::ImportEdge, file, Some(line), format!("{file} imports {path}"));
+                    shown.push((confidence(change), text, evidence));
+                }
             }
         }
-        // This change changes something their files use.
-        for s in symbols.iter().filter(|s| s.change != SymbolChange::Added && !theirs.contains(s.path.as_str())) {
-            for (file, line) in importers(&s.path, &theirs) {
-                found.push((
-                    confidence(s.change),
-                    format!(
-                        "This change {} `{}` in `{}`, which `{file}` (changed in #{}) imports",
-                        verb(s.change),
-                        s.name,
-                        s.path,
-                        oc.number
-                    ),
-                    Evidence::at(EvidenceKind::ImportEdge, &file, Some(line), format!("{file} imports {}", s.path)),
-                ));
-            }
-        }
-        if found.is_empty() {
-            continue;
-        }
-        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        found.dedup_by(|a, b| a.1 == b.1);
-        let n = found.len();
-        let confidence = found[0].0;
-        let mut summary = found[0].1.clone();
+        shown.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let Some((confidence, summary, _)) = shown.first() else { continue };
+        let mut summary = summary.clone();
         if n > 1 {
             summary.push_str(&format!(", and {} more", n - 1));
         }
@@ -795,8 +872,8 @@ fn collisions(input: &PassportInput<'_>, files: &[ChangedFile], symbols: &[Chang
             number: oc.number,
             title: oc.title.clone(),
             summary,
-            confidence,
-            evidence: found.into_iter().take(5).map(|f| f.2).collect(),
+            confidence: *confidence,
+            evidence: shown.into_iter().take(MAX_COLLISION_EVIDENCE).map(|f| f.2).collect(),
         });
     }
     // `cap` cuts the list to `max_items` and counts the rest as unknown.
@@ -804,15 +881,112 @@ fn collisions(input: &PassportInput<'_>, files: &[ChangedFile], symbols: &[Chang
     out
 }
 
+const MAX_COLLISION_EVIDENCE: usize = 5;
+
+/// A changed symbol whose file is imported by files of another change.
+struct Used<'a> {
+    change: SymbolChange,
+    name: &'a str,
+    path: &'a str,
+    /// Those files, with the line of the import.
+    importers: std::rc::Rc<Vec<(&'a str, u32)>>,
+}
+
+/// The symbols, in files outside `paths`, whose file is imported from
+/// `paths`. Added ones can't be used yet. Sorted, without repeats.
+fn used_by<'a>(
+    input: &PassportInput<'a>,
+    symbols: impl Iterator<Item = (SymbolChange, &'a str, &'a str)>,
+    paths: &BTreeSet<&str>,
+) -> Vec<Used<'a>> {
+    let mut importers: HashMap<&str, std::rc::Rc<Vec<(&'a str, u32)>>> = HashMap::new();
+    let mut out: Vec<Used<'a>> = Vec::new();
+    for (change, name, path) in symbols {
+        if change == SymbolChange::Added || paths.contains(path) {
+            continue;
+        }
+        let found = importers.entry(path).or_insert_with(|| {
+            // A file this change deletes is gone from the head graph, and its
+            // symbols are all removed: who imported it is in the base graph.
+            let (g, t) = match (input.head.file(path), input.base.file(path)) {
+                (Some(t), _) => (input.head, t),
+                (None, Some(t)) => (input.base, t),
+                (None, None) => return Default::default(),
+            };
+            let mut v: Vec<(&str, u32)> = g
+                .incoming(t)
+                .map(|e| (g.files[e.from].path.as_str(), e.line))
+                .filter(|(from, _)| paths.contains(from))
+                .collect();
+            v.sort_unstable();
+            v.dedup_by(|a, b| a.0 == b.0);
+            v.into()
+        });
+        if !found.is_empty() {
+            out.push(Used { change, name, path, importers: found.clone() });
+        }
+    }
+    let key = |u: &Used<'a>| (u.name, u.path, u.change == SymbolChange::Removed);
+    out.sort_unstable_by_key(key);
+    out.dedup_by_key(|u| key(u));
+    out
+}
+
 const NOT_CODE: &[&str] = &["md", "txt", "rst", "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "pdf"];
 
-fn graph_unknowns(input: &PassportInput<'_>, unknowns: &mut Vec<Unknown>) {
+/// Files that were not read, on either side.
+fn unread<'a>(input: &PassportInput<'a>) -> impl Iterator<Item = (&'a FileNode, &'a str)> {
+    let (base, head) = (input.base, input.head);
+    base.files.iter().chain(&head.files).filter_map(|f| Some((f, f.skipped.as_deref()?)))
+}
+
+/// Code of the unknown that says part of the repository was not read.
+const INCOMPLETE: &str = "graph-incomplete";
+
+/// True when Rivet did not read all of either commit: then every count in
+/// the passport is a minimum.
+pub fn counts_are_minimum(p: &ChangePassport) -> bool {
+    p.unknowns.iter().any(|u| u.code == INCOMPLETE)
+}
+
+/// True when part of either commit was not read.
+fn incomplete(input: &PassportInput<'_>) -> bool {
+    unread(input).next().is_some() || !(input.head.left_out.is_empty() && input.base.left_out.is_empty())
+}
+
+fn graph_unknowns(input: &PassportInput<'_>, max_items: usize, unknowns: &mut Vec<Unknown>) {
+    let changed: HashSet<&str> =
+        input.diff.iter().flat_map(|d| [Some(d.path.as_str()), d.old_path.as_deref()]).flatten().collect();
+    // Changed files that were not read are listed one by one already.
+    let others: BTreeMap<&str, &str> =
+        unread(input).map(|(f, why)| (f.path.as_str(), why)).filter(|(path, _)| !changed.contains(path)).collect();
+    let mut gaps: Vec<&str> = [input.base, input.head].iter().flat_map(|g| &g.left_out).map(String::as_str).collect();
+    gaps.sort_unstable();
+    gaps.dedup();
+    if !others.is_empty() || !gaps.is_empty() {
+        let files = format!("{} unchanged file(s) were not analysed", others.len());
+        let what: Vec<&str> = (!others.is_empty()).then_some(files.as_str()).into_iter().chain(gaps).collect();
+        // First, since only the first few are shown in a check run.
+        let gap = Unknown {
+            code: INCOMPLETE.into(),
+            summary: format!(
+                "Rivet did not read all of this repository: {}. What depends on the change through the unread part is missing from this passport.",
+                what.join("; ")
+            ),
+            evidence: others
+                .iter()
+                .take(max_items)
+                .map(|(path, why)| Evidence::at(EvidenceKind::AnalysisLimit, path, None, *why))
+                .collect(),
+        };
+        unknowns.insert(0, gap);
+    }
     let changed: HashSet<&str> = input.diff.iter().map(|d| d.path.as_str()).collect();
     let g = input.head;
-    let unresolved: Vec<Evidence> = g
-        .unresolved
+    let unresolved: Vec<_> = g.unresolved.iter().filter(|u| changed.contains(g.files[u.file].path.as_str())).collect();
+    let evidence = unresolved
         .iter()
-        .filter(|u| changed.contains(g.files[u.file].path.as_str()))
+        .take(max_items)
         .map(|u| {
             Evidence::at(
                 EvidenceKind::ImportEdge,
@@ -829,16 +1003,16 @@ fn graph_unknowns(input: &PassportInput<'_>, unknowns: &mut Vec<Unknown>) {
                 "{} import(s) in changed files could not be tied to a file, so what they reach is unknown.",
                 unresolved.len()
             ),
-            evidence: unresolved,
+            evidence,
         });
     }
-    let mut notes = Vec::new();
-    for d in input.diff {
-        let Some(i) = g.file(&d.path) else { continue };
-        for n in g.files[i].analysis.iter().flat_map(|a| a.notes.iter()) {
-            notes.push(Evidence::at(EvidenceKind::AnalysisLimit, &d.path, None, n.clone()));
-        }
-    }
+    let notes: Vec<Evidence> = input
+        .diff
+        .iter()
+        .filter_map(|d| g.files[g.file(&d.path)?].analysis.as_ref().map(|a| (d, a)))
+        .flat_map(|(d, a)| a.notes.iter().map(|n| Evidence::at(EvidenceKind::AnalysisLimit, &d.path, None, n.clone())))
+        .take(max_items)
+        .collect();
     if !notes.is_empty() {
         unknowns.push(Unknown {
             code: "analysis-limit".into(),
@@ -846,7 +1020,7 @@ fn graph_unknowns(input: &PassportInput<'_>, unknowns: &mut Vec<Unknown>) {
             evidence: notes,
         });
     }
-    let other: Vec<Evidence> = input
+    let other: Vec<&FileDiff> = input
         .diff
         .iter()
         .filter(|d| {
@@ -854,14 +1028,6 @@ fn graph_unknowns(input: &PassportInput<'_>, unknowns: &mut Vec<Unknown>) {
             rivet_index::lang::Language::from_path(&d.path).is_none()
                 && !is_build_file(&d.path)
                 && !NOT_CODE.contains(&ext.as_str())
-        })
-        .map(|d| {
-            Evidence::at(
-                EvidenceKind::DiffPath,
-                &d.path,
-                None,
-                if d.binary { "binary file" } else { "format not analysed" },
-            )
         })
         .collect();
     if !other.is_empty() {
@@ -871,26 +1037,37 @@ fn graph_unknowns(input: &PassportInput<'_>, unknowns: &mut Vec<Unknown>) {
                 "{} changed file(s) are in formats Rivet does not analyse; their impact is not traced.",
                 other.len()
             ),
-            evidence: other,
+            evidence: other
+                .iter()
+                .take(max_items)
+                .map(|d| {
+                    let what = if d.binary { "binary, or over 1 MiB" } else { "format not analysed" };
+                    Evidence::at(EvidenceKind::DiffPath, &d.path, None, what)
+                })
+                .collect(),
         });
     }
 }
 
-fn cap(p: &mut ChangePassport, max: usize) {
+/// Cuts the lists to `max`. Some were never written out in full, so how long
+/// each would be comes from `totals` and `modules`.
+fn cap(p: &mut ChangePassport, max: usize, totals: &PassportTotals, modules: usize) {
     let mut cut = Vec::new();
     macro_rules! trim {
-        ($field:ident, $label:expr) => {
-            if p.$field.len() > max {
-                cut.push(format!("{} of {} {}", p.$field.len() - max, p.$field.len(), $label));
+        ($field:ident, $total:expr, $label:expr) => {
+            let total = $total as usize;
+            if total > max {
+                cut.push(format!("{} of {total} {}", total - max, $label));
                 p.$field.truncate(max);
             }
         };
     }
-    trim!(changed_files, "changed files");
-    trim!(changed_symbols, "changed symbols");
-    trim!(downstream_consumers, "downstream consumers");
-    trim!(required_validation, "validation items");
-    trim!(collisions, "possible collisions");
+    trim!(changed_files, totals.files_changed, "changed files");
+    trim!(changed_symbols, totals.symbols_changed, "changed symbols");
+    trim!(affected_modules, modules, "affected modules");
+    trim!(downstream_consumers, totals.downstream_consumers, "downstream consumers");
+    trim!(required_validation, totals.validation_targets, "validation items");
+    trim!(collisions, p.collisions.len(), "possible collisions");
     if !cut.is_empty() {
         p.unknowns.push(Unknown {
             code: "list-truncated".into(),
@@ -1197,6 +1374,18 @@ mod tests {
     }
 
     #[test]
+    fn the_hunk_in_a_span_is_the_first_that_touches_it() {
+        // Insertions, deletions and edits, close enough to meet every edge.
+        let hunks = [hunk(0, 0), hunk(3, 2), hunk(6, 0), hunk(7, 1), hunk(9, 0), hunk(12, 5), hunk(20, 0)];
+        for start in 0..25 {
+            for end in start..25 {
+                let first = hunks.iter().find(|h| touches(h, start, end));
+                assert_eq!(hunk_in(&hunks, start, end), first, "{start}-{end}");
+            }
+        }
+    }
+
+    #[test]
     fn cap_cuts_lists_and_says_what_it_cut() {
         let file = |i: usize| ChangedFile {
             path: format!("f{i}.rs"),
@@ -1234,13 +1423,15 @@ mod tests {
             unknowns: vec![],
             stats: PassportStats::default(),
         };
-        cap(&mut p, 3);
+        let totals = p.list_totals();
+        cap(&mut p, 3, &totals, 0);
         assert_eq!(p.changed_files.len(), 3);
         assert_eq!(p.downstream_consumers.len(), 3);
         assert_eq!(p.unknowns.len(), 1);
         assert_eq!(p.unknowns[0].code, "list-truncated");
         assert_eq!(p.unknowns[0].summary, "Lists were cut to 3 items: 2 of 5 changed files not shown.");
-        cap(&mut p, 3);
+        let totals = p.list_totals();
+        cap(&mut p, 3, &totals, 0);
         assert_eq!(p.unknowns.len(), 1, "nothing more to cut, nothing more said");
     }
 }

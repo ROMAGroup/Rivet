@@ -2,16 +2,16 @@
 //! `import()`, functions, classes and their methods, top-level bindings,
 //! TypeScript interfaces, types and enums.
 
-use super::lex::{Kind, Syntax, Tok, lex};
-use super::{Extraction, Import, ImportKind, Symbol, match_brackets};
+use super::lex::{Kind, Tok};
+use super::{Budget, Extraction, Import, ImportKind, Symbol, match_brackets};
 
 const STATEMENT_KEYWORDS: &[&str] =
     &["import", "export", "const", "let", "var", "function", "class", "interface", "type", "enum", "async"];
 const NOT_METHODS: &[&str] = &["if", "for", "while", "switch", "catch", "return", "function", "super", "new", "typeof"];
 
-pub(super) fn extract(src: &str) -> Extraction {
-    let toks = lex(src, Syntax::Js);
-    let close = match_brackets(&toks);
+/// `None` when the results don't fit in `budget`.
+pub(super) fn extract(toks: &[Tok], budget: &mut Budget) -> Option<Extraction> {
+    let close = match_brackets(toks);
     let mut depth = vec![0u32; toks.len()];
     let mut d = 0u32;
     for (i, t) in toks.iter().enumerate() {
@@ -23,13 +23,13 @@ pub(super) fn extract(src: &str) -> Extraction {
             d += 1;
         }
     }
-    let stops = Stops::new(&toks, &close, &depth);
+    let stops = Stops::new(toks, &close, &depth);
     // The `from` clause of every `import`/`export`, from the end, so a run
     // of them on one line is scanned once rather than once each.
-    let mut from_memo: Vec<Option<Option<(String, u32)>>> = vec![None; toks.len()];
+    let mut from_memo: Vec<Option<Option<u32>>> = vec![None; toks.len()];
     for i in (0..toks.len()).rev() {
-        if (toks[i].is("import") || toks[i].is("export")) && !prev_is_dot(&toks, i) {
-            from_memo[i] = Some(from_clause(&toks, i, &from_memo));
+        if (toks[i].is("import") || toks[i].is("export")) && !prev_is_dot(toks, i) {
+            from_memo[i] = Some(from_clause(toks, i, &from_memo));
         }
     }
     let mut out = Extraction::default();
@@ -40,10 +40,13 @@ pub(super) fn extract(src: &str) -> Extraction {
         while classes.last().is_some_and(|(_, end, _)| i > *end) {
             classes.pop();
         }
+        if !budget.spend(&out) {
+            return None;
+        }
         let t = &toks[i];
         let next = toks.get(i + 1);
         match &t.kind {
-            Kind::Ident(w) if (w == "import" || w == "export") && !prev_is_dot(&toks, i) => {
+            Kind::Ident(w) if (w == "import" || w == "export") && !prev_is_dot(toks, i) => {
                 if w == "import" {
                     match next.map(|n| &n.kind) {
                         Some(Kind::Str(spec)) => push(&mut out, spec, t.line, ImportKind::Static),
@@ -58,18 +61,20 @@ pub(super) fn extract(src: &str) -> Extraction {
                         _ => {}
                     }
                 }
-                if let Some((spec, line)) = from_memo[i].clone().flatten() {
-                    push(&mut out, &spec, line, ImportKind::Static);
+                if let Some(from) = from_memo[i].flatten().map(|k| k as usize)
+                    && let Some(spec) = toks.get(from + 1).and_then(Tok::str)
+                {
+                    push(&mut out, spec, toks[from].line, ImportKind::Static);
                 }
             }
-            Kind::Ident(w) if w == "require" && next.is_some_and(|n| n.is_p('(')) && !prev_is_dot(&toks, i) => {
+            Kind::Ident(w) if w == "require" && next.is_some_and(|n| n.is_p('(')) && !prev_is_dot(toks, i) => {
                 match (toks.get(i + 2).and_then(Tok::str), toks.get(i + 3)) {
                     (Some(spec), Some(c)) if c.is_p(')') => push(&mut out, spec, t.line, ImportKind::Static),
                     _ => out.notes.push(format!("require() with a computed specifier on line {}", t.line)),
                 }
             }
             Kind::Ident(w)
-                if (w == "function" || w == "class" || w == "interface" || w == "enum") && !prev_is_dot(&toks, i) =>
+                if (w == "function" || w == "class" || w == "interface" || w == "enum") && !prev_is_dot(toks, i) =>
             {
                 let mut j = i + 1;
                 if toks.get(j).is_some_and(|x| x.is_p('*')) {
@@ -87,9 +92,7 @@ pub(super) fn extract(src: &str) -> Extraction {
                 }
             }
             Kind::Ident(w)
-                if matches!(w.as_str(), "const" | "let" | "var" | "type")
-                    && depth[i] == 0
-                    && !prev_is_dot(&toks, i) =>
+                if matches!(w.as_str(), "const" | "let" | "var" | "type") && depth[i] == 0 && !prev_is_dot(toks, i) =>
             {
                 if let (Some(name), Some(eq)) = (next.and_then(Tok::ident), toks.get(i + 2))
                     && (eq.is_p('=') || eq.is_p(':') || eq.is_p('<'))
@@ -114,7 +117,7 @@ pub(super) fn extract(src: &str) -> Extraction {
             _ => {}
         }
     }
-    out
+    budget.spend(&out).then_some(out)
 }
 
 fn push(out: &mut Extraction, spec: &str, line: u32, kind: ImportKind) {
@@ -136,10 +139,11 @@ fn prev_is_dot(toks: &[Tok], i: usize) -> bool {
     i > 0 && toks[i - 1].is_p('.')
 }
 
-/// For an `import`/`export` at `i`, the `from '...'` specifier of the same
-/// statement, if it has one. `memo` holds the answers for the
+/// For an `import`/`export` at `i`, the `from` before the `'...'` specifier
+/// of the same statement, if it has one: its token, since a run of these
+/// would otherwise copy one specifier once for each. `memo` holds the answers for the
 /// `import`/`export` tokens after `i`.
-fn from_clause(toks: &[Tok], i: usize, memo: &[Option<Option<(String, u32)>>]) -> Option<(String, u32)> {
+fn from_clause(toks: &[Tok], i: usize, memo: &[Option<Option<u32>>]) -> Option<u32> {
     let mut depth = 0i32;
     for k in i + 1..toks.len().min(i + 4000) {
         let t = &toks[k];
@@ -148,7 +152,7 @@ fn from_clause(toks: &[Tok], i: usize, memo: &[Option<Option<(String, u32)>>]) -
             Kind::Punct('}' | ')' | ']') => depth -= 1,
             Kind::Punct(';') if depth <= 0 => return None,
             Kind::Ident(w) if depth <= 0 && w == "from" => {
-                return toks.get(k + 1).and_then(Tok::str).map(|s| (s.to_string(), t.line));
+                return toks.get(k + 1).and_then(Tok::str).and_then(|_| u32::try_from(k).ok());
             }
             Kind::Ident(w)
                 if depth <= 0 && k > i + 1 && STATEMENT_KEYWORDS.contains(&w.as_str()) && t.line > toks[k - 1].line =>
@@ -169,7 +173,7 @@ fn from_clause(toks: &[Tok], i: usize, memo: &[Option<Option<(String, u32)>>]) -
             let next_starts_statement = toks
                 .get(k + 1)
                 .is_some_and(|n| n.line > t.line && n.ident().is_some_and(|w| STATEMENT_KEYWORDS.contains(&w)));
-            return if next_starts_statement { None } else { theirs.clone() };
+            return if next_starts_statement { None } else { *theirs };
         }
     }
     None
@@ -269,7 +273,12 @@ impl Stops {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lex::{Syntax, lex};
     use super::*;
+
+    fn extract(src: &str) -> Extraction {
+        crate::extract::extract(crate::lang::Language::JavaScript, src)
+    }
 
     #[test]
     fn imports_in_every_form() {

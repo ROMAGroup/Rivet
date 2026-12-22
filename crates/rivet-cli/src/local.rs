@@ -6,7 +6,7 @@ use rivet_core::cache::{BlobCache, MemoryCache};
 use rivet_core::passport::{ChangePassport, PassportStats};
 use rivet_core::repo::RepoKey;
 use rivet_index::git::GitRepo;
-use rivet_index::{IndexOptions, IndexStats, index_commit};
+use rivet_index::{Comparison, IndexOptions, IndexStats, index_commit};
 use rivet_passport::{PassportInput, PassportOptions, compute};
 use std::path::Path;
 
@@ -47,6 +47,8 @@ pub trait CacheRef {
         commit: &str,
         opts: &IndexOptions,
     ) -> Result<(rivet_index::ChangeGraph, IndexStats)>;
+    /// Compares two commits with this cache.
+    fn compare(&self, repo: &GitRepo, base: &str, head: &str, opts: &IndexOptions) -> Result<Comparison>;
 }
 
 impl<C: BlobCache> CacheRef for C {
@@ -57,6 +59,9 @@ impl<C: BlobCache> CacheRef for C {
         opts: &IndexOptions,
     ) -> Result<(rivet_index::ChangeGraph, IndexStats)> {
         Ok(index_commit(repo, commit, self, opts)?)
+    }
+    fn compare(&self, repo: &GitRepo, base: &str, head: &str, opts: &IndexOptions) -> Result<Comparison> {
+        Ok(rivet_index::compare(repo, base, head, self, opts)?)
     }
 }
 
@@ -94,10 +99,8 @@ pub fn passport(repo_dir: &Path, base: &str, head: &str, db: Option<&Path>) -> R
     let key = RepoKey::parse("github:local/repository")?;
     with_cache(db, |c| {
         let started = std::time::Instant::now();
-        let opts = IndexOptions::default();
-        let (bg, _) = c.index(&repo, &base, &opts)?;
-        let (hg, stats) = c.index(&repo, &head, &opts)?;
-        let diff = repo.diff(&base, &head)?;
+        let Comparison { base: bg, head: hg, diff, stats } =
+            c.compare(&repo, &base, &head, &IndexOptions::default())?;
         let input = PassportInput {
             repo: &key,
             number: None,

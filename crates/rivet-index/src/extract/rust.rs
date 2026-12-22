@@ -1,8 +1,8 @@
 //! Rust: items, `use` trees, `mod` declarations, path references and
 //! inline tests.
 
-use super::lex::{Kind, Syntax, Tok, lex};
-use super::{Extraction, Import, ImportKind, Symbol, match_brackets};
+use super::lex::{Kind, Tok};
+use super::{Budget, Extraction, Import, ImportKind, MAX_TEXT, Symbol, match_brackets};
 use std::collections::BTreeSet;
 
 const MAX_PATH_REFS: usize = 500;
@@ -14,10 +14,10 @@ const MAX_USE_NESTING: usize = 64;
 /// `mod a {` takes quadratic time and memory.
 const MAX_SCOPE_NESTING: usize = 64;
 
-pub(super) fn extract(src: &str) -> Extraction {
-    let toks = lex(src, Syntax::Rust);
-    let close = match_brackets(&toks);
-    let stops = Stops::new(&toks, &close);
+/// `None` when the results don't fit in `budget`.
+pub(super) fn extract(toks: &[Tok], budget: &mut Budget) -> Option<Extraction> {
+    let close = match_brackets(toks);
+    let stops = Stops::new(toks, &close);
     let mut out = Extraction::default();
     // (last token, name, is an inline `mod`)
     let mut scopes: Vec<(usize, String, bool)> = Vec::new();
@@ -27,6 +27,9 @@ pub(super) fn extract(src: &str) -> Extraction {
     let mut impl_header_end = 0usize;
     let mut i = 0;
     while i < toks.len() {
+        if !budget.spend(&out) {
+            return None;
+        }
         while scopes.last().is_some_and(|(end, _, _)| i > *end) {
             scopes.pop();
         }
@@ -41,7 +44,7 @@ pub(super) fn extract(src: &str) -> Extraction {
         match &t.kind {
             Kind::Punct('#') if toks.get(i + 1).is_some_and(|n| n.is_p('[')) => {
                 let end = close[i + 1].min(toks.len() - 1);
-                out.has_inline_tests |= names_test(&toks, &close, i + 2, end);
+                out.has_inline_tests |= names_test(toks, &close, i + 2, end);
                 if toks[i + 2..=end].iter().any(|x| x.is("path")) && toks.get(i + 2).is_some_and(|x| x.is("path")) {
                     out.notes.push(format!("#[path] attribute on line {} moves a module file; not followed", t.line));
                 }
@@ -51,7 +54,12 @@ pub(super) fn extract(src: &str) -> Extraction {
             Kind::Ident(kw) if kw == "use" && i >= skip_until => {
                 let end = stops.semi[i].unwrap_or(toks.len());
                 let mut paths = Vec::new();
-                if !use_tree(&toks[i + 1..end], &mut String::new(), &mut paths, 0) {
+                let mut room = budget.left;
+                let complete = use_tree(&toks[i + 1..end], &mut String::new(), &mut paths, 0, &mut room);
+                if room == 0 {
+                    return None;
+                }
+                if !complete {
                     out.notes.push(format!(
                         "use on line {} nests deeper than {MAX_USE_NESTING} levels; the deeper paths were not read",
                         t.line
@@ -97,7 +105,7 @@ pub(super) fn extract(src: &str) -> Extraction {
                                 i = end + 1;
                                 continue;
                             }
-                            out.symbols.push(sym(qualify(name), "mod", t.line, &toks, end));
+                            out.symbols.push(sym(qualify(name), "mod", t.line, toks, end));
                             scopes.push((end, name.to_string(), true));
                         }
                         _ => {}
@@ -107,7 +115,7 @@ pub(super) fn extract(src: &str) -> Extraction {
             Kind::Ident(kw) if matches!(kw.as_str(), "fn" | "struct" | "enum" | "trait" | "union") => {
                 if let Some(name) = toks.get(i + 1).and_then(Tok::ident) {
                     // `union` is also a plain identifier; require a body or generics after it.
-                    let body = stops.body(&toks, &close, i + 2);
+                    let body = stops.body(toks, &close, i + 2);
                     if (kw != "union" || toks.get(i + 2).is_some_and(|x| x.is_p('{') || x.is_p('<')))
                         && let Some(end) = body
                     {
@@ -117,7 +125,7 @@ pub(super) fn extract(src: &str) -> Extraction {
                             i = end + 1;
                             continue;
                         }
-                        out.symbols.push(sym(qualify(name), kw, t.line, &toks, end));
+                        out.symbols.push(sym(qualify(name), kw, t.line, toks, end));
                         if opens {
                             scopes.push((end, name.to_string(), false));
                         }
@@ -139,19 +147,19 @@ pub(super) fn extract(src: &str) -> Extraction {
                         next.is_p(':')
                     };
                     if fits && name != "_" && name != "fn" {
-                        let end = stops.statement_end(&toks, j + 1);
-                        out.symbols.push(sym(qualify(name), kw, t.line, &toks, end));
+                        let end = stops.statement_end(toks, j + 1);
+                        out.symbols.push(sym(qualify(name), kw, t.line, toks, end));
                     }
                 }
             }
             Kind::Ident(kw) if kw == "macro_rules" && toks.get(i + 1).is_some_and(|x| x.is_p('!')) => {
                 if let Some(name) = toks.get(i + 2).and_then(Tok::ident)
-                    && let Some(end) = stops.body(&toks, &close, i + 3)
+                    && let Some(end) = stops.body(toks, &close, i + 3)
                 {
-                    out.symbols.push(sym(qualify(name), "macro", t.line, &toks, end));
+                    out.symbols.push(sym(qualify(name), "macro", t.line, toks, end));
                 }
             }
-            Kind::Ident(kw) if kw == "impl" && i >= impl_header_end && at_item_start(&toks, i) => {
+            Kind::Ident(kw) if kw == "impl" && i >= impl_header_end && at_item_start(toks, i) => {
                 let body = stops.item_end[i].filter(|&b| toks[b].is_p('{'));
                 // Nothing up to the body can start another impl, so each
                 // header is read once even when it yields no name.
@@ -167,7 +175,7 @@ pub(super) fn extract(src: &str) -> Extraction {
                         i = end + 1;
                         continue;
                     }
-                    out.symbols.push(sym(qualify(&name), "impl", t.line, &toks, end));
+                    out.symbols.push(sym(qualify(&name), "impl", t.line, toks, end));
                     scopes.push((end, name, false));
                 }
             }
@@ -207,7 +215,7 @@ pub(super) fn extract(src: &str) -> Extraction {
     if path_refs.len() >= MAX_PATH_REFS {
         out.notes.push(format!("more than {MAX_PATH_REFS} distinct path references; the rest were not recorded"));
     }
-    out
+    budget.spend(&out).then_some(out)
 }
 
 /// Rewrites a path written inside `depth` inline modules so it is
@@ -347,8 +355,12 @@ fn impl_name(header: &[Tok]) -> Option<String> {
 
 /// Flattens a `use` tree: `a::{b, c::{d as e}, self}` -> `a::b`, `a::c::d`, `a`.
 /// Returns false when a group nested deeper than [`MAX_USE_NESTING`] was
-/// left out.
-fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>, nest: usize) -> bool {
+/// left out. Every path repeats what its group starts with, so they are
+/// counted against `room`, which is 0 when they didn't fit.
+fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>, nest: usize, room: &mut usize) -> bool {
+    if *room == 0 {
+        return true;
+    }
     if nest > MAX_USE_NESTING {
         return false;
     }
@@ -369,6 +381,10 @@ fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>, nest: usiz
             Kind::Ident(s) if s == "pub" => {}
             Kind::Ident(s) => push_seg(prefix, s),
             Kind::Punct('{') => {
+                if prefix.len() > MAX_TEXT {
+                    *room = 0;
+                    return true;
+                }
                 let mut depth = 0;
                 let mut item_start = k + 1;
                 for j in k + 1..toks.len() {
@@ -377,7 +393,7 @@ fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>, nest: usiz
                         Kind::Punct('}') if depth > 0 => depth -= 1,
                         Kind::Punct(',' | '}') if depth == 0 => {
                             let mut p = prefix.clone();
-                            complete &= use_tree(&toks[item_start..j], &mut p, out, nest + 1);
+                            complete &= use_tree(&toks[item_start..j], &mut p, out, nest + 1, room);
                             item_start = j + 1;
                             if toks[j].is_p('}') {
                                 break;
@@ -398,6 +414,7 @@ fn use_tree(toks: &[Tok], prefix: &mut String, out: &mut Vec<String>, nest: usiz
         k += 1;
     }
     if !prefix.is_empty() {
+        *room = room.saturating_sub(prefix.len() + 24);
         out.push(prefix.clone());
     }
     prefix.truncate(base_len);
@@ -421,7 +438,12 @@ fn names_test(toks: &[Tok], close: &[usize], from: usize, end: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lex::{Syntax, lex};
     use super::*;
+
+    fn extract(src: &str) -> Extraction {
+        crate::extract::extract(crate::lang::Language::Rust, src)
+    }
 
     #[test]
     fn only_attributes_that_ask_for_tests_mark_a_file() {
@@ -522,6 +544,14 @@ mod tests {
         let src = "unsafe impl Send for A {}\n#[cfg(test)]\nimpl B {}\nfn f(x: &impl T, y: Box<impl U>) {\n    let a = 1;\n    impl C {}\n}\n";
         let names: Vec<String> = extract(src).symbols.into_iter().map(|s| s.name).collect();
         assert_eq!(names, ["A", "B", "f", "f::C"]);
+    }
+
+    #[test]
+    fn a_use_group_stops_when_its_paths_fill_the_room() {
+        let toks = lex(&format!("{}::{{{}}}", "a".repeat(100), "b,".repeat(1000)), Syntax::Rust);
+        let (mut paths, mut room) = (Vec::new(), 1000);
+        use_tree(&toks, &mut String::new(), &mut paths, 0, &mut room);
+        assert!(room == 0 && paths.len() < 10, "{room} left, {} paths", paths.len());
     }
 
     #[test]

@@ -4,19 +4,23 @@
 //! Rules are per language and deliberately conservative: an import that
 //! cannot be tied to a file is reported, never guessed.
 
-use super::{ChangeGraph, Resolution, join, parent};
+use super::{ChangeGraph, Resolution, join, parent, parents};
 use crate::extract::Import;
 use crate::lang::Language;
 use crate::manifest::{Manifest, ManifestKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Bytes of Python module names kept. A file gets one for each project
+/// directory above it, so nested projects multiply them.
+const MAX_PY_NAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Where a Rust file sits in its crate's module tree.
 #[derive(Debug, Clone)]
 struct RustCtx {
     /// Directory module paths are relative to.
     base: String,
-    /// Module path below `base`; empty for a crate root.
-    path: Vec<String>,
+    /// Module path below `base`, `a/b`; empty for a crate root.
+    path: String,
     /// The crate root `crate::` refers to, when known.
     root: Option<usize>,
     /// Directory where this file's `mod x;` children live.
@@ -26,12 +30,19 @@ struct RustCtx {
 pub(super) struct Resolver<'g> {
     g: &'g ChangeGraph,
     rust: HashMap<usize, RustCtx>,
-    rust_modules: HashMap<(String, Vec<String>), usize>,
+    /// [`module_key`] to file.
+    rust_modules: HashMap<String, usize>,
     /// Library crate name (with `-` as `_`) to (src dir, lib.rs).
     crates: HashMap<String, (String, usize)>,
     py_modules: HashMap<String, usize>,
     py_top: HashSet<String>,
     npm: HashMap<String, String>,
+    /// True when [`MAX_PY_NAME_BYTES`] left names out.
+    pub(super) names_cut: bool,
+}
+
+fn module_key(base: &str, path: &str) -> String {
+    format!("{base}\0{path}")
 }
 
 impl<'g> Resolver<'g> {
@@ -44,13 +55,12 @@ impl<'g> Resolver<'g> {
             py_modules: HashMap::new(),
             py_top: HashSet::new(),
             npm: HashMap::new(),
+            names_cut: false,
         };
-        let cargo_dirs: Vec<(&str, Option<&str>)> = manifests
-            .iter()
-            .filter(|(_, m)| m.kind == ManifestKind::Cargo)
-            .map(|(p, m)| (parent(p), m.name.as_deref()))
-            .collect();
-        let mut py_roots: Vec<String> = vec![String::new(), "src".into()];
+        let cargo_dirs: HashSet<&str> =
+            manifests.iter().filter(|(_, m)| m.kind == ManifestKind::Cargo).map(|(p, _)| parent(p)).collect();
+        let mut py_roots: HashSet<String> = HashSet::from([String::new(), "src".into()]);
+        let mut py_name_bytes = 0;
         for (path, m) in manifests {
             let dir = parent(path);
             match m.kind {
@@ -69,8 +79,8 @@ impl<'g> Resolver<'g> {
                 }
                 ManifestKind::Python => {
                     if !dir.is_empty() {
-                        py_roots.push(dir.to_string());
-                        py_roots.push(prefixed(dir, "src"));
+                        py_roots.insert(dir.to_string());
+                        py_roots.insert(prefixed(dir, "src"));
                     }
                 }
             }
@@ -78,23 +88,20 @@ impl<'g> Resolver<'g> {
         for (i, f) in g.files.iter().enumerate() {
             match f.language {
                 Some(Language::Rust) => {
-                    let crate_dir = cargo_dirs
-                        .iter()
-                        .filter(|(d, _)| d.is_empty() || f.path.starts_with(&format!("{d}/")))
-                        .map(|(d, _)| *d)
-                        .max_by_key(|d| d.len());
+                    let crate_dir = parents(&f.path).find(|d| cargo_dirs.contains(d));
                     let ctx = rust_ctx(g, &f.path, crate_dir);
-                    r.rust_modules.entry((ctx.base.clone(), ctx.path.clone())).or_insert(i);
+                    r.rust_modules.entry(module_key(&ctx.base, &ctx.path)).or_insert(i);
                     r.rust.insert(i, ctx);
                 }
                 Some(Language::Python) => {
-                    for root in &py_roots {
-                        let rel = if root.is_empty() {
-                            Some(f.path.as_str())
-                        } else {
-                            f.path.strip_prefix(&format!("{root}/"))
-                        };
-                        let Some(name) = rel.and_then(py_module_name) else { continue };
+                    for root in parents(&f.path).filter(|d| py_roots.contains(*d)) {
+                        let rel = if root.is_empty() { f.path.as_str() } else { &f.path[root.len() + 1..] };
+                        let Some(name) = py_module_name(rel) else { continue };
+                        py_name_bytes += name.len();
+                        if py_name_bytes > MAX_PY_NAME_BYTES {
+                            r.names_cut = true;
+                            break;
+                        }
                         if let Some(top) = name.split('.').next() {
                             r.py_top.insert(top.to_string());
                         }
@@ -137,16 +144,19 @@ impl<'g> Resolver<'g> {
         }
         let Some(&first) = segs.first() else { return Resolution::Ignore };
         // (base dir, module path, root file for the empty path, remaining segments)
-        let (base, mut module, root, rest): (&str, Vec<String>, Option<usize>, &[&str]) = match first {
-            "crate" => (&ctx.base, vec![], ctx.root, &segs[1..]),
+        let (base, mut module, root, rest): (&str, String, Option<usize>, &[&str]) = match first {
+            "crate" => (&ctx.base, String::new(), ctx.root, &segs[1..]),
             "self" | "super" => {
                 let mut m = ctx.path.clone();
                 let mut i = 0;
                 while segs.get(i) == Some(&"super") || (i == 0 && segs[0] == "self") {
-                    if segs[i] == "super" && m.pop().is_none() {
-                        // Above the crate root: written inside an inline
-                        // module Rivet does not track, so it stays local.
-                        return Resolution::Ignore;
+                    if segs[i] == "super" {
+                        if m.is_empty() {
+                            // Above the crate root: written inside an inline
+                            // module Rivet does not track, so it stays local.
+                            return Resolution::Ignore;
+                        }
+                        m.truncate(parent(&m).len());
                     }
                     i += 1;
                 }
@@ -154,13 +164,12 @@ impl<'g> Resolver<'g> {
             }
             "std" | "core" | "alloc" | "proc_macro" | "test" => return Resolution::Ignore,
             name => {
-                let mut child = ctx.path.clone();
-                child.push(name.to_string());
+                let child = prefixed(&ctx.path, name);
                 let inline_mod = self.g.files[file].symbols().iter().any(|s| s.kind == "mod" && s.name == name);
-                if inline_mod || self.rust_modules.contains_key(&(ctx.base.clone(), child)) {
+                if inline_mod || self.rust_modules.contains_key(&module_key(&ctx.base, &child)) {
                     (&ctx.base, ctx.path.clone(), ctx.root, &segs[..])
                 } else if let Some((src, lib)) = self.crates.get(name) {
-                    (src.as_str(), vec![], Some(*lib), &segs[1..])
+                    (src.as_str(), String::new(), Some(*lib), &segs[1..])
                 } else if imp.kind == crate::extract::ImportKind::PathRef {
                     return Resolution::Ignore;
                 } else {
@@ -168,15 +177,14 @@ impl<'g> Resolver<'g> {
                 }
             }
         };
-        let start =
-            if module.is_empty() { root } else { self.rust_modules.get(&(base.to_string(), module.clone())).copied() };
+        let start = if module.is_empty() { root } else { self.rust_modules.get(&module_key(base, &module)).copied() };
         let mut best = start;
         // Longest prefix that is a module file. Intermediate segments may be
         // inline modules with no file of their own, so a gap does not stop
         // the walk.
         for seg in rest {
-            module.push((*seg).to_string());
-            if let Some(&f) = self.rust_modules.get(&(base.to_string(), module.clone())) {
+            module = prefixed(&module, seg);
+            if let Some(&f) = self.rust_modules.get(&module_key(base, &module)) {
                 best = Some(f);
             }
         }
@@ -361,12 +369,9 @@ fn rust_child_dir(path: &str) -> String {
     if is_root_like { dir.to_string() } else { prefixed(dir, file.trim_end_matches(".rs")) }
 }
 
-fn module_path(sub: &str) -> Vec<String> {
-    let mut parts: Vec<String> = sub.trim_end_matches(".rs").split('/').map(String::from).collect();
-    if parts.last().is_some_and(|p| p == "mod") {
-        parts.pop();
-    }
-    parts
+fn module_path(sub: &str) -> String {
+    let path = sub.trim_end_matches(".rs");
+    if path == "mod" { String::new() } else { path.strip_suffix("/mod").unwrap_or(path).to_string() }
 }
 
 fn rust_ctx(g: &ChangeGraph, path: &str, crate_dir: Option<&str>) -> RustCtx {
@@ -377,24 +382,28 @@ fn rust_ctx(g: &ChangeGraph, path: &str, crate_dir: Option<&str>) -> RustCtx {
     // module file's children sit in a directory named after it.
     let in_dir = || dir.clone();
     let below = || prefixed(&dir, file.trim_end_matches(".rs"));
-    let module = |base: String, path: Vec<String>, root: Option<usize>| {
+    let module = |base: String, path: String, root: Option<usize>| {
         let children = if file == "mod.rs" || path.is_empty() { in_dir() } else { below() };
         RustCtx { base, path, root, children }
     };
     // Outside a known crate the file's role is a guess.
-    let lone = || RustCtx { base: dir.clone(), path: vec![], root: me, children: rust_child_dir(path) };
+    let lone = || RustCtx { base: dir.clone(), path: String::new(), root: me, children: rust_child_dir(path) };
     let Some(cd) = crate_dir else { return lone() };
     let rel = if cd.is_empty() { path } else { &path[cd.len() + 1..] };
     if rel == "build.rs" {
-        return module(dir.clone(), vec![], me);
+        return module(dir.clone(), String::new(), me);
     }
     if let Some(sub) = rel.strip_prefix("src/bin/") {
         return match sub.split_once('/') {
-            None => module(dir.clone(), vec![], me),
+            None => module(dir.clone(), String::new(), me),
             Some((bin, inner)) => {
                 let base = prefixed(cd, &format!("src/bin/{bin}"));
                 let root = g.file(&format!("{base}/main.rs"));
-                if inner == "main.rs" { module(base, vec![], root) } else { module(base, module_path(inner), root) }
+                if inner == "main.rs" {
+                    module(base, String::new(), root)
+                } else {
+                    module(base, module_path(inner), root)
+                }
             }
         };
     }
@@ -402,7 +411,7 @@ fn rust_ctx(g: &ChangeGraph, path: &str, crate_dir: Option<&str>) -> RustCtx {
         let base = prefixed(cd, "src");
         let root = g.file(&format!("{base}/lib.rs")).or_else(|| g.file(&format!("{base}/main.rs")));
         if sub == "lib.rs" || sub == "main.rs" {
-            return module(base, vec![], me);
+            return module(base, String::new(), me);
         }
         return module(base, module_path(sub), root);
     }
@@ -411,9 +420,9 @@ fn rust_ctx(g: &ChangeGraph, path: &str, crate_dir: Option<&str>) -> RustCtx {
             let base = prefixed(cd, d);
             return match sub.split_once('/') {
                 // `tests/a.rs`: a crate of its own.
-                None => module(base, vec![], me),
+                None => module(base, String::new(), me),
                 // `tests/e2e/main.rs` and the module files it declares.
-                Some((dir, "main.rs")) => module(format!("{base}/{dir}"), vec![], me),
+                Some((dir, "main.rs")) => module(format!("{base}/{dir}"), String::new(), me),
                 Some((dir, inner)) if g.file(&format!("{base}/{dir}/main.rs")).is_some() => {
                     let base = format!("{base}/{dir}");
                     let root = g.file(&format!("{base}/main.rs"));
