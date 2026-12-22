@@ -4,7 +4,9 @@ The studio lead chose Fly.io on 2026-12-14. The repository has everything
 Fly needs: [`Dockerfile`](../Dockerfile), [`fly.toml`](../fly.toml) and the
 start script [`deploy/fly/start.sh`](../deploy/fly/start.sh). The steps
 below create an account, spend money and handle the App's private key, so
-the studio lead does them; agents don't.
+the studio lead does them; agents don't. Later changes to RivetGA's
+settings (steps 8 and 9, except the secret) follow
+[rivetga-setup.md](rivetga-setup.md).
 
 ## What runs
 One Fly Machine (shared-cpu-1x, 512 MB) in `iad` with one 3 GB volume at
