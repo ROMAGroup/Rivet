@@ -1,7 +1,7 @@
-# Deploys Rivet to Fly after CI passes on main, then checks it and rolls it
-# back if it is not healthy. All logic is in deploy/fly/pipeline.sh (tested
-# by deploy/fly/pipeline_test.sh in CI). Setup and the kill switch:
-# docs/fly.md, "Automated deploys".
+# Snapshots Rivet's database and deploys Rivet to Fly after CI passes on
+# main, then checks it and rolls it back if it is not healthy. All logic is
+# in deploy/fly/pipeline.sh (tested by deploy/fly/pipeline_test.sh in CI).
+# Setup and the kill switch: docs/fly.md, "Automated deploys".
 name: deploy
 on:
   workflow_run:
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       migrations:
-        description: Type "yes" to allow a deploy that may change the database schema. It is not rolled back automatically.
+        description: Type "yes" to deploy even if the running commit is unknown, or if a possible database schema change has no finished snapshot.
         required: false
         default: "no"
 permissions:

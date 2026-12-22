@@ -100,14 +100,19 @@ What a run does, in order:
 - Checks that CI passed on the commit after it landed on `main`.
 - Deploys only the newest commit on `main`, never one older than what runs.
 - Refuses unless exactly one Machine runs (the first deploy is by hand).
-- Refuses a schema change: any change to the store's `MIGRATIONS` list
-  or `crates/rivet-store/src/migrations/` (see below).
+- Refuses when the running commit is unknown: an image not labelled with a
+  commit id, such as a first deploy without `--image-label`.
+- Takes a snapshot of the volume and waits up to 10 minutes for Fly to
+  report it `created`. Without one it refuses a schema change (see below);
+  any other commit deploys with a warning on the run, since the old image
+  can still be put back.
 - Runs `fly deploy --ha=false`, labelling the image with the commit id.
 - Waits up to a minute for `/healthz` to answer `ok`, then after 30
   seconds needs `ok` three times in a row with no retries, and the Machine
   started on the new image.
-- If any check fails: deploys the previous image with the previous
-  commit's `fly.toml`, checks it the same way, and marks the run failed.
+- If any check fails, marks the run failed. When the schema did not change,
+  it first deploys the previous image with the previous commit's `fly.toml`
+  and checks it the same way.
 
 ### Setup (studio lead)
 These create a credential and change repository settings, so the studio
@@ -133,22 +138,30 @@ tab to stop it sooner. Turn it back to `on` to resume; the next commit on
 `main` deploys, or start the workflow by hand.
 
 ### Schema changes
-A build refuses a database newer than it knows, so a deploy that adds a
-migration cannot be undone by deploying the old image. The pipeline
-refuses such a commit, and any commit when the running one is unknown (an
-image not labelled with a commit id, such as a first deploy without
-`--image-label`). To deploy it, open Actions, **deploy**, **Run workflow**
-on `main` and type `yes` for migrations. Fly snapshots the volume daily;
-`fly volumes snapshots create <volume id>` takes one now. If that deploy
-is unhealthy it is not rolled back.
+A schema change is any change to the store's `MIGRATIONS` list or
+`crates/rivet-store/src/migrations/`. It deploys on merge like any other
+commit, but only after its snapshot is finished: a build refuses a database
+newer than it knows, so putting the old image back does not undo it. If the
+new build is unhealthy, the run fails, names the snapshot and leaves the
+restore to a person, because restoring drops every event stored since.
+
+The snapshot runs before every deploy, so a broken backup step shows up as
+a warning before a schema change needs it. Fly keeps each one 5 days and
+stores only what changed since the last.
+
+If a run is refused for want of a snapshot, its log says what Fly answered.
+If Fly says the token may not take one, the studio lead replaces the token.
+To deploy anyway, take one yourself (`fly volumes snapshots create <volume id>`),
+wait until `fly volumes snapshots list <volume id>` says `created`, then open
+Actions, **deploy**, **Run workflow** on `main` and type `yes` for
+migrations. The same `yes` deploys over an unknown running commit.
 
 ### Rolling back by hand
 1. Turn the kill switch off.
 2. `fly releases --image` lists past images; `fly deploy --ha=false --image <image>`
    puts one back. After a schema change, an older image refuses the newer
-   database; restore the volume from the snapshot taken before it instead
-   (`fly volumes snapshots list <volume id>`, then
-   `fly volumes create rivet_data --snapshot-id <id> --region iad`, and
+   database; restore the volume from the snapshot the failed run names instead
+   (`fly volumes create rivet_data --snapshot-id <id> --region iad`, and
    move the Machine to it), or fix forward.
 3. Turn the kill switch on when `main` is good again.
 

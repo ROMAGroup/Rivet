@@ -33,8 +33,9 @@ All seven milestones are built. Plan: [docs/design.md](docs/design.md).
 RivetGA is live and posts passports on installed repos. Host: Fly.io
 ([docs/fly.md](docs/fly.md)). The deploy token, `production` environment
 and `RIVET_DEPLOY` kill switch are set (studio lead, 2026-12-18), so
-`.github/workflows/deploy.yml` deploys each green commit on `main`; a
-schema change waits for the studio lead to run it with migrations=yes.
+`.github/workflows/deploy.yml` deploys each green commit on `main`, schema
+changes included: it snapshots the database volume first (studio lead,
+2026-12-21).
 
 ## Build and test
 ```sh
