@@ -367,6 +367,7 @@ mod tests {
             "a < /\\{/.exec(s)",
             "a</\\{/.exec(s).index",
             "a</b{/.exec(s).index",
+            "a < /b>{/.exec(s).index",
             "a > /\\{/.exec(s).index",
             "x >> /\\{/.exec(s).index",
             "<any>/\\{/.exec(s)",
