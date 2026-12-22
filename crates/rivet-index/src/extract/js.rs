@@ -194,7 +194,16 @@ fn is_type_literal(toks: &[Tok], k: usize) -> bool {
         Kind::Punct(':' | '|' | '&' | '<' | ',' | '=' | '?') => true,
         // `() => { a: string }`, but not the end of `Promise<X> {`.
         Kind::Punct('>') => k > 1 && toks[k - 2].is_p('='),
-        Kind::Ident(w) => matches!(w.as_str(), "extends" | "is" | "keyof" | "readonly"),
+        Kind::Ident(w) => {
+            // These words are also names: `class is {`, `class A extends is {`.
+            let before = k.checked_sub(2).and_then(|i| toks[i].ident());
+            match w.as_str() {
+                "extends" => true,
+                "keyof" | "readonly" => !matches!(before, Some("class" | "interface" | "enum")),
+                "is" => before.is_some_and(|b| !matches!(b, "class" | "interface" | "enum" | "extends" | "implements")),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -347,10 +356,43 @@ mod tests {
     fn a_slash_after_a_closing_tag_is_text() {
         let src = "export function Ratio({ done, items }: P) {\n  return (\n    <p><b>{done}</b> / {items.map((i) => (\n      <i key={i}>{i}</i>\n    ))}</p>\n  );\n}\n";
         assert_eq!(spans(src), [("Ratio".into(), 1, 7)]);
+        for tag in ["</Ui.Name-x>", "</svg:b>", "</>", "</b >", "</b\n>", "<Icon />"] {
+            let src =
+                format!("function f() {{\n  return (<p>{tag} / {{a && (\n    1\n  )}}</p>);\n}}\nconst after = 1;\n");
+            let n = src.lines().count() as u32;
+            assert_eq!(spans(&src), [("f".into(), 1, n - 1), ("after".into(), n, n)], "{tag}");
+        }
         // Real regexes and strings after `<`, `>` and `=>` still hide braces.
-        for code in ["a < /\\{/.exec(s)", "xs.map((x) => /\\{/.test(x))", "xs.map(() =>'{')", "a > '{'"] {
+        for code in [
+            "a < /\\{/.exec(s)",
+            "a</\\{/.exec(s).index",
+            "a</b{/.exec(s).index",
+            "a > /\\{/.exec(s).index",
+            "x >> /\\{/.exec(s).index",
+            "<any>/\\{/.exec(s)",
+            "a < b / 2 && c > /\\{/.exec(q).index",
+            "xs.map((x) => /\\{/.test(x))",
+            "xs.map(() =>'{')",
+            "a > '{'",
+        ] {
             let src = format!("function f() {{\n  return {code};\n}}\nconst after = 1;\n");
             assert_eq!(spans(&src), [("f".into(), 1, 3), ("after".into(), 4, 4)], "{code}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_reads_like_a_type_word_keeps_its_body() {
+        for header in [
+            "class is {",
+            "class readonly {",
+            "interface is {",
+            "interface keyof {",
+            "class A extends is {",
+            "function f(): is {",
+        ] {
+            let src = format!("{header}\n  g;\n}}\nconst after = 1;\n");
+            let got = spans(&src);
+            assert_eq!((got[0].2, got.last().unwrap().1), (3, 4), "{header}");
         }
     }
 

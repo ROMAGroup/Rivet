@@ -83,9 +83,14 @@ impl Cursor<'_> {
     fn peek(&self, n: usize) -> Option<char> {
         self.c.get(self.i + n).copied()
     }
-    /// The character before the next one.
-    fn before(&self) -> Option<char> {
-        self.i.checked_sub(1).and_then(|i| self.c.get(i)).copied()
+    /// True when the `/` coming next belongs to a JSX closing tag: right
+    /// after a `<`, with a name (none in `</>`) and a `>` after it.
+    fn in_closing_tag(&self) -> bool {
+        let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '-' | ':');
+        let after = self.c[self.i..].iter().skip(1).copied();
+        self.i > 0
+            && self.c[self.i - 1] == '<'
+            && after.skip_while(|c| name(*c)).find(|c| !c.is_whitespace()) == Some('>')
     }
     fn bump(&mut self) -> Option<char> {
         let ch = self.c.get(self.i).copied()?;
@@ -243,7 +248,7 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
             } else {
                 push(&mut toks, Kind::Punct('\''));
             }
-        } else if ch == '/' && syntax == Syntax::Js && regex_allowed(&toks, cur.before()) {
+        } else if ch == '/' && syntax == Syntax::Js && regex_allowed(&toks, &cur) {
             cur.bump();
             let mut in_class = false;
             while let Some(c) = cur.peek(0) {
@@ -287,10 +292,10 @@ fn python_string(cur: &mut Cursor<'_>) -> String {
     }
 }
 
-/// A `/` starts a regex unless it follows something that ends a value, or
-/// belongs to JSX: a closing tag (`</b>`), or text after a tag (`</b> / 2`).
-/// `before` is the character right before the `/`.
-fn regex_allowed(toks: &[Tok], before: Option<char>) -> bool {
+/// A `/`, the next character of `cur`, starts a regex unless it follows
+/// something that ends a value, or belongs to JSX: a closing tag (`</b>`),
+/// or the text after one (`</b> / 2`).
+fn regex_allowed(toks: &[Tok], cur: &Cursor) -> bool {
     match toks.last().map(|t| &t.kind) {
         None => true,
         Some(Kind::Ident(w)) => matches!(
@@ -298,16 +303,19 @@ fn regex_allowed(toks: &[Tok], before: Option<char>) -> bool {
             "return" | "typeof" | "case" | "do" | "else" | "in" | "of" | "void" | "yield" | "await"
         ),
         Some(Kind::Num | Kind::Str(_)) => false,
-        Some(Kind::Punct('<')) => before != Some('<'),
-        Some(Kind::Punct('>')) => !ends_a_tag(toks),
+        Some(Kind::Punct('<')) => !cur.in_closing_tag(),
+        Some(Kind::Punct('>')) => !after_closing_tag(toks),
         Some(Kind::Punct(c)) => !matches!(c, ')' | ']' | '}'),
     }
 }
 
-/// True when the last token is a `>` that is not the end of an `=>`.
-fn ends_a_tag(toks: &[Tok]) -> bool {
-    let n = toks.len();
-    n > 0 && toks[n - 1].is_p('>') && !(n > 1 && toks[n - 2].is_p('='))
+/// True when the last token, a `>`, ends `</name>`, `</>` or `<name />`:
+/// what follows is JSX text. After any other `>` it may be a comparison.
+fn after_closing_tag(toks: &[Tok]) -> bool {
+    let Some((_, rest)) = toks.split_last() else { return false };
+    let mut before = rest.iter().rev().skip_while(|t| matches!(t.kind, Kind::Ident(_) | Kind::Punct('.' | '-' | ':')));
+    before.next().is_some_and(|t| t.is_p('/'))
+        && (rest.last().is_some_and(|t| t.is_p('/')) || before.next().is_some_and(|t| t.is_p('<')))
 }
 
 #[cfg(test)]
