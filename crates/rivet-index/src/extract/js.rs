@@ -368,7 +368,7 @@ mod tests {
             "if (c>'{') return 1;",
             "if (c>'<{') return 1;",
             "return <p><b>Name:</b> \"{t}\"</p>;",
-            "return <p><b>Name:</b> \"{<i>{t}</i>}\"</p>;",
+            "return <p><b>Name:</b> \"{<i>{t}</i>}\" {x && (\n <A /> )}</p>;",
             "return <p>said <b>x</b> '{f({a: 'x'})}'</p>;",
             "return <p><Icon /> \"{t}\" <a href=\"#\" onClick={() => {\n go();\n }}>x</a></p>;",
             // The partner must be on the same line.
