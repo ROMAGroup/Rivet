@@ -63,10 +63,14 @@ Tests need `git` and `openssl` on PATH. Speed: [docs/performance.md](docs/perfor
   guess. Reason: the product's value is that findings can be trusted.
 - Acknowledge a webhook only after it is durably stored. Reason: GitHub does
   not resend a delivery it saw answered.
-- Agents never deploy by hand, start the deploy workflow, or touch the
-  deploy token, the `production` environment or the `RIVET_DEPLOY` kill
-  switch. A change reaches production only by merging to `main`. Reason:
-  the studio lead approved automated deploys, not agents deploying.
+- Agents update Rivet and deploy it without asking the studio lead first
+  (studio lead, 2026-12-21): merge to `main` and the pipeline deploys. What
+  the rule covers, and when an agent may restart a failed deploy: handbook's
+  [deploys.md](https://github.com/ROMAGroup/DevelopmentHandbook/blob/main/standards/deploys.md).
+- Agents never run `fly deploy` or `pipeline.sh` by hand, start the deploy
+  workflow with `migrations` set to `yes`, or touch the deploy token, the
+  `production` environment or the `RIVET_DEPLOY` kill switch. Reason: those
+  skip the pipeline's checks or control the live service.
 - A change to `deploy/fly/pipeline.sh` keeps `pipeline_test.sh` passing
   and adds a case for anything new it decides. Reason: a pipeline bug
   ships to production with nobody watching.
