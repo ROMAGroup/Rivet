@@ -344,67 +344,13 @@ mod tests {
     }
 
     #[test]
-    fn text_after_a_closing_tag_is_not_code() {
-        for (what, text) in [("a slash", " / "), ("an apostrophe", "'s "), ("a quote", "\" ")] {
-            let src = format!(
-                "export function Ratio({{ done, items }}: P) {{\n  return (\n    <p><b>{{done}}</b>{text}{{items.map((i) => (\n      <i key={{i}}>{{i}}</i>\n    ))}}</p>\n  );\n}}\n"
-            );
-            assert_eq!(spans(&src), [("Ratio".into(), 1, 7)], "{what}");
-        }
+    fn a_slash_after_a_closing_tag_is_text() {
+        let src = "export function Ratio({ done, items }: P) {\n  return (\n    <p><b>{done}</b> / {items.map((i) => (\n      <i key={i}>{i}</i>\n    ))}</p>\n  );\n}\n";
+        assert_eq!(spans(src), [("Ratio".into(), 1, 7)]);
         // Real regexes and strings after `<`, `>` and `=>` still hide braces.
         for code in ["a < /\\{/.exec(s)", "xs.map((x) => /\\{/.test(x))", "xs.map(() =>'{')", "a > '{'"] {
             let src = format!("function f() {{\n  return {code};\n}}\nconst after = 1;\n");
             assert_eq!(spans(&src), [("f".into(), 1, 3), ("after".into(), 4, 4)], "{code}");
-        }
-    }
-
-    #[test]
-    fn a_pair_of_quotes_after_a_tag_is_a_string() {
-        for body in [
-            "return <p>{x && <b>\"hi\"</b>}</p>;",
-            "return <p>{x && <b>'hi'</b>}</p>;",
-            "return <ul>{xs.map((i) => <li>\"{i}\"</li>)}</ul>;",
-            "return <p>\"quoted\" {xs.map((i) => (\n <Item i={i} /> ))}\n</p>;",
-            "if (c>'{') return 1;",
-            "if (c>'<{') return 1;",
-            "return <p><b>Name:</b> \"{t}\"</p>;",
-            "return <p><b>Name:</b> \"{<i>{t}</i>}\" {x && (\n <A /> )}</p>;",
-            "return <p>said <b>x</b> '{f({a: 'x'})}'</p>;",
-            "return <p><Icon /> \"{t}\" <a href=\"#\" onClick={() => {\n go();\n }}>x</a></p>;",
-            // The partner must be on the same line.
-            "return <p><b>{x}</b>' {xs.map((i) => (\n i ))}\n'</p>;",
-        ] {
-            let src = format!("function f() {{\n{body}\n}}\nconst after = 1;\n");
-            let n = src.lines().count() as u32;
-            assert_eq!(spans(&src), [("f".into(), 1, n - 1), ("after".into(), n, n)], "{body}");
-        }
-    }
-
-    #[test]
-    fn a_lone_quote_after_a_closing_tag_is_text_whatever_follows() {
-        for line in [
-            "<b>{name}</b>'s {kind === \"x\" && (",
-            "<svg:b>{name}</svg:b>'s {f({}) === 'x' && (",
-            "<b>{name}</b>'s {kind === 'x' && (",
-            "<Ui.Name-x>{name}</Ui.Name-x>'s {kind === 'x' && (",
-            "<>{name}</>'s {kind === 'x' && (",
-            "<Icon />'s {kind === 'x' && (",
-            "<b>5</b>\" {t(\"wide\") && (",
-            "<b>5</b>'<i title='{'>{a && (",
-            "<b>{name}</b>'s \"x\" {a && (",
-            "<b>{name}</b> 'tis {a === 'x' && (",
-            "Don't {a && (",
-            "It's 5\" {a && (",
-        ] {
-            let src = format!("function f() {{\n  return (<p>{line}\n    <A />\n  )}}</p>);\n}}\nconst after = 1;\n");
-            assert_eq!(spans(&src), [("f".into(), 1, 5), ("after".into(), 6, 6)], "{line}");
-        }
-        // Not a closing tag: `a / b>'{'` compares with a string. A string
-        // may go on after a line that ends in a backslash.
-        for code in ["a / b>'{'", "a>'{ \\\n'", "a>'{ \\\r\n'"] {
-            let src = format!("function f() {{\n  return {code};\n}}\nconst after = 1;\n");
-            let n = src.lines().count() as u32;
-            assert_eq!(spans(&src), [("f".into(), 1, n - 1), ("after".into(), n, n)], "{code}");
         }
     }
 
