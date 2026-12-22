@@ -142,23 +142,41 @@ impl Store {
     }
 }
 
+/// The jobs of one check suite, and when it last reported.
+#[derive(Default)]
+struct Suite<'a> {
+    jobs: BTreeSet<&'a str>,
+    last_ms: i64,
+}
+
 /// Leaves out the results a newer check suite replaced. GitHub's reports
 /// don't name the workflow a suite belongs to, but its jobs do: a newer suite
 /// of the same App with every job of an older one is that workflow run
-/// again. Two workflows that only share a job name both stand. A check run
-/// stored before suites were kept gives way to any newer one of its name.
+/// again, unless the older one reported after it (it ran on, or was re-run).
+/// Two workflows that only share a job name both stand. A check run stored
+/// before suites were kept gives way to any newer one of its name.
 fn standing(results: Vec<CiResult>) -> Vec<CiResult> {
-    let mut jobs: BTreeMap<(Option<&str>, u64), BTreeSet<&str>> = BTreeMap::new();
+    let mut suites: BTreeMap<(Option<&str>, u64), Suite> = BTreeMap::new();
     for r in &results {
         if let Some(suite) = r.check_suite {
-            jobs.entry((r.app.as_deref(), suite)).or_default().insert(&r.name);
+            let s = suites.entry((r.app.as_deref(), suite)).or_default();
+            s.jobs.insert(&r.name);
+            s.last_ms = s.last_ms.max(r.updated_at_ms);
         }
     }
+    // A job that calls a reusable workflow is `budget` while skipped and
+    // `budget / ci-budget` once it ran.
+    let has = |jobs: &BTreeSet<&str>, job: &str| {
+        let called = format!("{job} / ");
+        jobs.contains(job) || jobs.range(called.as_str()..).next().is_some_and(|j| j.starts_with(&called))
+    };
     let replaced = |r: &CiResult| match r.check_suite {
         Some(suite) => {
             let app = r.app.as_deref();
-            let mine = &jobs[&(app, suite)];
-            jobs.range((app, suite + 1)..=(app, u64::MAX)).any(|(_, newer)| mine.is_subset(newer))
+            let mine = &suites[&(app, suite)];
+            suites
+                .range((app, suite + 1)..=(app, u64::MAX))
+                .any(|(_, newer)| newer.last_ms >= mine.last_ms && mine.jobs.iter().all(|j| has(&newer.jobs, j)))
         }
         None => {
             r.source == CiSource::CheckRun
@@ -284,6 +302,41 @@ mod tests {
         // An older suite never replaces a newer one, nor one App another.
         assert_eq!(got(&[gha(5, "t", Some(Failure)), gha(4, "t", Some(Success))]), [row("t", 5, Some(Failure))]);
         assert_eq!(got(&[gha(4, "t", Some(Failure)), job("other", 5, "t", Some(Success))]).len(), 2);
+    }
+
+    /// The names and results are Dashboard's: its `ci` workflow runs again
+    /// when a label is added, which cancels the run before.
+    #[test]
+    fn a_cancelled_run_gives_way_to_its_rerun() {
+        use CiConclusion::{Cancelled, Failure, Skipped, Success};
+        let store = Store::open_in_memory().unwrap();
+        let mut seq = 0;
+        for (suite, jobs) in [
+            (1, [("guide", Failure), ("server", Cancelled), ("budget", Skipped)]),
+            (2, [("guide", Skipped), ("server", Success), ("budget / ci-budget", Success)]),
+        ] {
+            for (name, c) in jobs {
+                seq += 1;
+                let r = CiResult { check_suite: Some(suite), ..result(name, Some(c), seq) };
+                store.record_ci(&r, seq).unwrap();
+            }
+        }
+        let shown = || {
+            let all = store.ci_results(&result("x", None, 0).repo, &"a".repeat(40)).unwrap();
+            all.into_iter().map(|r| (r.name, r.check_suite.unwrap())).collect::<Vec<_>>()
+        };
+        let second = [("budget / ci-budget", 2), ("guide", 2), ("server", 2)].map(|(n, s)| (n.to_string(), s));
+        assert_eq!(shown(), second);
+        // The first run started again by hand has the newest word on its jobs.
+        let again = CiResult { check_suite: Some(1), ..result("guide", Some(Failure), 7) };
+        store.record_ci(&again, 7).unwrap();
+        assert!(shown().contains(&("guide".to_string(), 1)), "{:?}", shown());
+        // `budgets / x` is another job.
+        let other = CiResult { check_suite: Some(3), head_sha: "b".repeat(40), ..result("budget", Some(Failure), 1) };
+        store.record_ci(&other, 8).unwrap();
+        let newer = CiResult { check_suite: Some(4), name: "budgets / x".into(), updated_at_ms: 2, ..other.clone() };
+        store.record_ci(&newer, 9).unwrap();
+        assert_eq!(store.ci_results(&other.repo, &other.head_sha).unwrap().len(), 2);
     }
 
     #[test]

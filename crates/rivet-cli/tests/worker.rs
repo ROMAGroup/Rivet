@@ -594,6 +594,9 @@ fn a_failed_job_is_not_hidden_by_another_workflows_pass() {
     // Not flaky: the re-run was the other workflow's. The base has a pass
     // and a failure of that name, so it says nothing.
     assert!(why.len() == 1 && why[0].starts_with("Cause unknown"), "{why:?}");
+    let p = store.passport(&RepoKey::parse("github:roma/fixture").unwrap(), 41, &s.head).unwrap().unwrap();
+    let said = format!("{:?}", p.ci_failures[0].evidence);
+    assert!(said.contains("on the base commit") && said.contains(": success, failure"), "{said}");
     let title = forge.published.borrow().last().unwrap().title.clone();
     assert!(title.contains("1 CI check(s) not passed"), "{title}");
 }
@@ -634,6 +637,11 @@ fn after_a_force_push_back_the_answers_are_about_the_current_head() {
     store.apply_change_request(&cr, None, 99).unwrap();
     let answer = ask(&store);
     assert!(answer.contains("not analysed yet") && answer.contains("\"isError\":true"), "{answer}");
+    // Until it is, others are compared with the newest one there is.
+    deliver(&store, "o2", "pull_request", &pr_event(7, "open", &s.base, &other, "2026-12-13T12:00:00Z"));
+    drain(&mut store, &forge, &cfg).unwrap();
+    let p = store.passport(&repo, 7, &other).unwrap().unwrap();
+    assert!(p.related_changes.iter().any(|r| r.number == 5), "{:?}", p.related_changes);
 }
 
 /// A finished commit status.

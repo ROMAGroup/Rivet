@@ -245,13 +245,16 @@ fn refresh_ci(store: &Store, cfg: &WorkerConfig, p: &mut ChangePassport) -> Resu
     let mut facts = Vec::new();
     for r in &ci {
         let Some(conclusion) = r.conclusion.filter(|c| c.ran_and_failed()) else { continue };
-        // Two workflows can have a job of one name. Reports don't say which
-        // is which, so the base counts only when all of its name agree.
-        let mut same = base.iter().filter(|b| b.source == r.source && b.name == r.name).map(|b| b.conclusion);
-        let on_base = same.next().flatten().filter(|first| same.all(|c| c == Some(*first)));
+        let on_base = base.iter().filter(|b| b.source == r.source && b.name == r.name).filter_map(|b| b.conclusion);
         let passed_here = store.ci_rerun_passes(&p.repo, &p.head_sha, r.source, &r.name, r.check_suite)?;
         let flaky_elsewhere = store.ci_flaky_commits(&p.repo, r.source, &r.name, &p.head_sha)?;
-        facts.push(FailureFacts { name: r.name.clone(), conclusion, base: on_base, passed_here, flaky_elsewhere });
+        facts.push(FailureFacts {
+            name: r.name.clone(),
+            conclusion,
+            base: on_base.collect(),
+            passed_here,
+            flaky_elsewhere,
+        });
     }
     explain_failures(p, &facts);
     Ok(())

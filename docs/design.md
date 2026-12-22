@@ -150,7 +150,7 @@ read.
 ### Failure Forensics
 `ci_checks` keeps the latest state of each check in each check suite. A
 newer suite with every job of an older one is the same workflow run again,
-and replaces it; workflows that only share a job name both stand. Every
+and replaces it unless the older one reported last; workflows that only share a job name both stand. Every
 finished report is also logged in `ci_runs`, so a re-run that replaces a
 result is not forgotten. For each failed check
 on a change request's head, the first that applies:

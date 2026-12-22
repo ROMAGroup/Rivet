@@ -12,7 +12,7 @@ https://github.com/ROMAGroup/About/blob/main/working-across-repos.md
   `Rivet: Change Passport` check run.
 - Readers: Rivet's own MCP tools (below); the handbook's
   `tools/merge_pr.py`, which reads the check run's text. Planned: AgentEvals.
-- In that text, `### Possible collisions with open changes` holds one line
+- In its `output.summary`, `### Possible collisions with open changes` holds one line
   per open change, `- #<number> <title>: <why>`, and `### What Rivet could not
   determine` one line per gap; the one about changed files without a test
   starts with `No test file imports`. A list over 15 lines ends in `- ...and <n>
@@ -63,8 +63,10 @@ Example (trimmed):
   back CI results with `ci-pending`, in passports computed from then on.
   Same fields.
 - 1.4.2: when two workflows each have a job of one name, `completed_validation`
-  and `ci_failures` hold both; before, the newer one hid the other. The check
-  run's text form is promised (above). Same fields.
+  and `ci_failures` hold both; before, the newer one hid the other. A run
+  replaces an older one on the same commit when it has all its jobs, so a
+  workflow whose jobs are all in a newer, different one still doesn't show.
+  The check run's text form is promised (above). Same fields.
 
 ## Flow Autopsy report
 - Version: 1.0.0 (schema id `rivet.flow-autopsy/1`)

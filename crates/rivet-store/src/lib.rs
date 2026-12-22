@@ -216,7 +216,7 @@ mod tests {
             ("commit_status", "test", Some("success")),
         ] {
             conn.execute(
-                "INSERT INTO ci_results VALUES ('github:roma/fixture', ?1, ?2, ?3, 'ci', ?4, 10, 1)",
+                "INSERT INTO ci_results VALUES ('github:roma/fixture', ?1, ?2, ?3, 'ci', ?4, 10, 5)",
                 (&sha, source, name, conclusion),
             )
             .unwrap();
@@ -230,6 +230,9 @@ mod tests {
         let status = ("test".to_string(), CiSource::CommitStatus, Some(CiConclusion::Success));
         let test = |c| ("test".to_string(), CiSource::CheckRun, Some(c));
         assert_eq!(got(&store), [lint.clone(), test(CiConclusion::Failure), status.clone()]);
+        let old = store.ci_results(&repo, &sha).unwrap().remove(1);
+        assert_eq!((old.app.as_deref(), old.updated_at_ms), (Some("ci"), 10));
+        assert_eq!(store.record_ci(&old, 4).unwrap(), ApplyOutcome::Stale, "its place in the event order is kept");
         let mut rerun = CiResult {
             repo: repo.clone(),
             head_sha: sha.clone(),
@@ -240,10 +243,10 @@ mod tests {
             updated_at_ms: 5,
             check_suite: Some(9),
         };
-        store.record_ci(&rerun, 2).unwrap();
+        store.record_ci(&rerun, 6).unwrap();
         assert_eq!(got(&store).len(), 4, "an older report doesn't replace it");
         rerun.updated_at_ms = 10;
-        store.record_ci(&rerun, 3).unwrap();
+        store.record_ci(&rerun, 7).unwrap();
         assert_eq!(got(&store), [lint, test(CiConclusion::Success), status]);
     }
 
