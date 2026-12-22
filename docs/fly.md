@@ -128,8 +128,9 @@ lead does them. Until all three exist, the workflow does nothing.
    deployment branches allow only `main`. Add the secret `FLY_API_TOKEN`
    with the token from step 1. Optional: add yourself as a required
    reviewer to approve each deploy. Without it, anyone with write access,
-   the agents' account included, could start a deploy by hand; agents
-   don't, by rule ([AGENTS.md](../AGENTS.md)).
+   the agents' account included, could start a deploy by hand; by rule,
+   agents only restart one that hit a passing error, with `migrations` left
+   at `no` ([AGENTS.md](../AGENTS.md)).
 3. Under Settings, Secrets and variables, Actions, Variables, add the
    repository variable `RIVET_DEPLOY` with the value `on`.
 
