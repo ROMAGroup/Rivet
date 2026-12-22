@@ -194,6 +194,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // A number used twice, or out of order, would never run on a database
+    // that already has it, and deploys apply migrations unattended.
+    #[test]
+    fn migration_numbers_count_up_from_one() {
+        let numbers: Vec<i64> = MIGRATIONS.iter().map(|m| m.0).collect();
+        assert_eq!(numbers, (1..=MIGRATIONS.len() as i64).collect::<Vec<_>>());
+    }
+
     #[test]
     fn refuses_a_newer_schema() {
         let store = Store::open_in_memory().unwrap();

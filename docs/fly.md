@@ -162,9 +162,9 @@ stores only what changed since the last.
 
 If a run is refused for want of a snapshot, its log says what Fly answered.
 If Fly says the token may not take one, the studio lead replaces the token.
-To deploy anyway, take one yourself (`fly volumes snapshots create <volume id>`),
-wait until `fly volumes snapshots list <volume id>` says `created`, then open
-Actions, **deploy**, **Run workflow** on `main` and type `yes` for
+To deploy anyway, the studio lead takes one (`fly volumes snapshots create <volume id>`),
+waits until `fly volumes snapshots list <volume id>` says `created`, then opens
+Actions, **deploy**, **Run workflow** on `main` and types `yes` for
 migrations. The same `yes` deploys over an unknown running commit or
 a dropped or edited migration.
 

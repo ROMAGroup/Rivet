@@ -91,8 +91,10 @@ fi
 #            database and crash), or edited (it never runs again, so the
 #            database would differ from the code), or the list is unreadable
 #   unknown  the running commit is unknown
+# The list ends at a line starting with "];", as rustfmt writes it: SQL or a
+# comment inside it may hold those characters too.
 migrations_of() {
-    { git show "$1:$store_lib" 2>/dev/null || true; } | awk '/^(pub(\([a-z]+\))? )?const MIGRATIONS/ {on = 1} on {print} on && /\];/ {exit}'
+    { git show "$1:$store_lib" 2>/dev/null || true; } | awk '/^(pub(\([a-z]+\))? )?const MIGRATIONS/ {on = 1} on {print} on && /^\];/ {exit}'
 }
 schema=unknown
 if [ -n "$prev_sha" ]; then
