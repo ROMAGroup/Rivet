@@ -14,7 +14,7 @@ use crate::lang::Language;
 use serde::{Deserialize, Serialize};
 
 /// Bump when extraction output changes, so cached results are recomputed.
-pub const EXTRACTOR_VERSION: u32 = 1;
+pub const EXTRACTOR_VERSION: u32 = 2;
 
 /// A named definition and its lines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

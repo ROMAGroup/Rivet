@@ -283,7 +283,8 @@ fn python_string(cur: &mut Cursor<'_>) -> String {
     }
 }
 
-/// A `/` starts a regex unless it follows something that ends a value.
+/// A `/` starts a regex unless it follows something that ends a value, or
+/// the `<` of a JSX closing tag (`</b>`).
 fn regex_allowed(prev: Option<&Tok>) -> bool {
     match prev.map(|t| &t.kind) {
         None => true,
@@ -292,7 +293,7 @@ fn regex_allowed(prev: Option<&Tok>) -> bool {
             "return" | "typeof" | "case" | "do" | "else" | "in" | "of" | "void" | "yield" | "await"
         ),
         Some(Kind::Num | Kind::Str(_)) => false,
-        Some(Kind::Punct(c)) => !matches!(c, ')' | ']' | '}'),
+        Some(Kind::Punct(c)) => !matches!(c, ')' | ']' | '}' | '<'),
     }
 }
 

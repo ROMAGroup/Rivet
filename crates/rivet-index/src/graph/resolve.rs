@@ -197,19 +197,19 @@ impl<'g> Resolver<'g> {
                 }
                 dir = parent(&dir).to_string();
             }
-            let rest = imp.spec[dots..].replace('.', "/");
-            let module_dir = prefixed(&dir, &rest);
-            let mut found = Vec::new();
-            for n in &imp.names {
-                if let Some(f) = self.py_file(&prefixed(&module_dir, n)) {
-                    found.push(f);
-                }
+            let found = self.py_in(&dir, &imp.spec[dots..], &imp.names);
+            return if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(found) };
+        }
+        // Python looks in a script's own folder first, so `tools/a.py` finds
+        // `tools/b.py` with `import b`. A folder with an `__init__.py` is a
+        // package: its files are imported, not run, and there `import json`
+        // means the standard library even beside a `json.py`.
+        let dir = parent(path);
+        if self.py_file_init(dir).is_none() {
+            let found = self.py_in(dir, &imp.spec, &imp.names);
+            if !found.is_empty() {
+                return Resolution::Files(found);
             }
-            if found.len() < imp.names.len() || imp.names.is_empty() {
-                let module = if rest.is_empty() { self.py_file_init(&dir) } else { self.py_file(&module_dir) };
-                found.extend(module);
-            }
-            return if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(dedup(found)) };
         }
         let top = imp.spec.split('.').next().unwrap_or_default();
         if !self.py_top.contains(top) {
@@ -235,6 +235,19 @@ impl<'g> Resolver<'g> {
             }
         }
         if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(dedup(found)) }
+    }
+
+    /// The files `from spec import names` (or `import spec`) reads, with
+    /// `spec` a dotted path below `dir`.
+    fn py_in(&self, dir: &str, spec: &str, names: &[String]) -> Vec<usize> {
+        let rest = spec.replace('.', "/");
+        let module_dir = prefixed(dir, &rest);
+        let mut found: Vec<usize> = names.iter().filter_map(|n| self.py_file(&prefixed(&module_dir, n))).collect();
+        if found.len() < names.len() || names.is_empty() {
+            let module = if rest.is_empty() { self.py_file_init(dir) } else { self.py_file(&module_dir) };
+            found.extend(module);
+        }
+        dedup(found)
     }
 
     fn py_file(&self, base: &str) -> Option<usize> {

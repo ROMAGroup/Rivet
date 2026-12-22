@@ -330,6 +330,43 @@ mod tests {
     }
 
     #[test]
+    fn python_scripts_find_their_neighbours() {
+        let t = TestRepo::new("graph-scripts");
+        let head = t.commit(
+            &[
+                // A folder of scripts, like the handbook's `tools/`.
+                ("tools/gate.py", "import json\n\ndef decide():\n    return 1\n"),
+                ("tools/merge.py", "import argparse\nimport gate\nfrom lib import paths, NAME\n"),
+                ("tools/test_gate.py", "import gate as g\nfrom gate import decide\n"),
+                ("tools/lib/__init__.py", "NAME = 1\n"),
+                ("tools/lib/paths.py", ""),
+                // Another folder's script is not a neighbour.
+                ("other/run.py", "import gate\n"),
+                // In a package, `import json` is the standard library.
+                ("pkg/__init__.py", ""),
+                ("pkg/json.py", ""),
+                ("pkg/core.py", "import json\n"),
+            ],
+            "scripts",
+        );
+        let (g, _) =
+            index_commit(&GitRepo::new(t.path()), &head, &MemoryCache::default(), &IndexOptions::default()).unwrap();
+        let mut edges: Vec<(&str, &str)> =
+            g.edges.iter().map(|e| (g.files[e.from].path.as_str(), g.files[e.to].path.as_str())).collect();
+        edges.sort();
+        edges.dedup();
+        assert_eq!(
+            edges,
+            [
+                ("tools/merge.py", "tools/gate.py"),
+                ("tools/merge.py", "tools/lib/__init__.py"),
+                ("tools/merge.py", "tools/lib/paths.py"),
+                ("tools/test_gate.py", "tools/gate.py"),
+            ]
+        );
+    }
+
+    #[test]
     fn edges_across_languages() {
         let (_t, g) = build();
         let mut edges: Vec<(String, String)> =
