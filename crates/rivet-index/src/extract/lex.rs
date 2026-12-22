@@ -83,18 +83,23 @@ impl Cursor<'_> {
     fn peek(&self, n: usize) -> Option<char> {
         self.c.get(self.i + n).copied()
     }
-    /// True when the quote coming next has a partner later on its line, and
-    /// before any of `stops`; or the line ends in a `\`, which carries a
-    /// string on to the next.
-    fn quote_closes(&self, stops: &[char]) -> bool {
+    /// True when the quote coming next has a partner later on its line; or
+    /// the line ends in a `\`, which carries a string on to the next. In JSX
+    /// `text`, the partner is outside `{...}` and before the next tag.
+    fn quote_closes(&self, text: bool) -> bool {
         let quote = self.peek(0);
         let mut last = None;
+        let mut depth = 0u32;
         for &c in self.c[self.i..].iter().skip(1) {
-            if Some(c) == quote {
+            if Some(c) == quote && depth == 0 {
                 return true;
             }
-            if c == '\n' || stops.contains(&c) {
-                return last == Some('\\');
+            match c {
+                '\n' => return last == Some('\\'),
+                '<' if text && depth == 0 => return false,
+                '{' if text => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
             }
             if c != '\r' {
                 last = Some(c);
@@ -238,12 +243,11 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
         } else if (ch == '"' || ch == '\'')
             && syntax == Syntax::Js
             && (ends_a_tag(&toks) || cur.before().is_some_and(char::is_alphanumeric))
-            && !cur.quote_closes(if after_closing_tag(&toks) { &['{', '<'] } else { &[] })
+            && !cur.quote_closes(after_closing_tag(&toks))
         {
             // A lone quote after a tag or a letter is JSX text (`</b>'s`,
-            // `Don't`), not a string. A pair is read as a string: `<b>"hi"</b>`
-            // comes out right either way. After a closing tag it is text for
-            // certain, so a quote inside the next `{...}` is no partner.
+            // `Don't`), not a string. A pair is read as a string, which
+            // comes out right either way: `<b>"hi"</b>`, `</b> "{name}"`.
             cur.bump();
             push(&mut toks, Kind::Punct(ch));
         } else if ch == '"' && syntax != Syntax::Python {

@@ -366,6 +366,11 @@ mod tests {
             "return <ul>{xs.map((i) => <li>\"{i}\"</li>)}</ul>;",
             "return <p>\"quoted\" {xs.map((i) => (\n <Item i={i} /> ))}\n</p>;",
             "if (c>'{') return 1;",
+            "if (c>'<{') return 1;",
+            "return <p><b>Name:</b> \"{t}\"</p>;",
+            "return <p><b>Name:</b> \"{<i>{t}</i>}\"</p>;",
+            "return <p>said <b>x</b> '{f({a: 'x'})}'</p>;",
+            "return <p><Icon /> \"{t}\" <a href=\"#\" onClick={() => {\n go();\n }}>x</a></p>;",
             // The partner must be on the same line.
             "return <p><b>{x}</b>' {xs.map((i) => (\n i ))}\n'</p>;",
         ] {
@@ -379,6 +384,7 @@ mod tests {
     fn a_lone_quote_after_a_closing_tag_is_text_whatever_follows() {
         for line in [
             "<b>{name}</b>'s {kind === \"x\" && (",
+            "<svg:b>{name}</svg:b>'s {f({}) === 'x' && (",
             "<b>{name}</b>'s {kind === 'x' && (",
             "<Ui.Name-x>{name}</Ui.Name-x>'s {kind === 'x' && (",
             "<>{name}</>'s {kind === 'x' && (",
