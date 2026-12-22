@@ -70,7 +70,7 @@ Tests need `git` and `openssl` on PATH. Speed: [docs/performance.md](docs/perfor
 - Agents never run `fly deploy` or `pipeline.sh` by hand, start the deploy
   workflow with `migrations` set to `yes`, or touch the deploy token, the
   `production` environment or the `RIVET_DEPLOY` kill switch. Reason: those
-  skip the pipeline's checks or control the live service.
+  skip checks or control the live service.
 - A change to `deploy/fly/pipeline.sh` keeps `pipeline_test.sh` passing
   and adds a case for anything new it decides. Reason: a pipeline bug
   ships to production with nobody watching.
