@@ -40,7 +40,8 @@ case "$1 $2" in
         n="$(cat "$S/create-fails" 2>/dev/null || echo 0)"
         [ "$n" -gt 0 ] && { echo $((n - 1)) > "$S/create-fails"; echo "Error: unauthorized" >&2; exit 1; }
         grep -qE 'waiting|running' "$f" && { echo "Error: snapshot is already scheduled" >&2; exit 1; }
-        echo "- waiting" >> "$f"; echo "Scheduled to snapshot volume $4"; exit 0 ;;
+        [ -e "$S/swap" ] && echo "registry.fly.io/roma-rivet:$(cat "$S/swap")" > "$S/image"
+        cat "$S/create-as" 2>/dev/null >> "$f" || echo "- waiting" >> "$f"; echo "Scheduled to snapshot volume $4"; exit 0 ;;
     esac ;;
 esac
 [ "$1" = deploy ] || { echo "stub fly: unexpected $*" >&2; exit 9; }
@@ -78,7 +79,8 @@ grep -qx "$l" "$S/flaky" 2>/dev/null && [ "$p" -eq 2 ] && exit 22   # down once,
 grep -qx "$l" "$S/slow" 2>/dev/null && [ "$p" -eq 1 ] && exit 22    # not up at the first answer
 echo ok
 STUB
-chmod 755 "$work/bin/flyctl" "$work/bin/curl"
+printf '#!/bin/bash\necho "$1" >> "$S/sleeps"\n' > "$work/bin/sleep"   # waits are recorded, not waited
+chmod 755 "$work/bin/flyctl" "$work/bin/curl" "$work/bin/sleep"
 # Other PATH layouts: only `fly` (a desktop install), and neither.
 mkdir -p "$work/fly-only" "$work/no-fly"
 ln -s "$work/bin/flyctl" "$work/fly-only/fly"
@@ -120,6 +122,16 @@ git add -A; git commit -qm c6; c6="$(git rev-parse HEAD)"
 git checkout -q -b side "$c4"
 echo "create table a2;" > crates/rivet-store/src/migrations/0001_initial.sql
 git add -A; git commit -qm c7; c7="$(git rev-parse HEAD)"
+# c8, after c4: the schema change reverted, so the database is newer than it.
+git checkout -q -b reverted "$c4"
+git rm -q crates/rivet-store/src/migrations/0002_more.sql; sed -i '/0002_more/d' $lib
+git add -A; git commit -qm c8; c8="$(git rev-parse HEAD)"
+# c9, after c4: a new migration listed before an old one.
+git checkout -q -b reordered "$c4"
+sed -i 's|^    (2,|    (3, "ALTER TABLE a ADD d;"),\n    (2,|' $lib
+git add -A; git commit -qm c9; c9="$(git rev-parse HEAD)"
+# c4b, after c4 on another branch: no schema change, so without c5's.
+git checkout -q -b sibling "$c4"; echo b >> code.rs; git commit -qam c4b; c4b="$(git rev-parse HEAD)"
 git checkout -q main
 
 fails=0
@@ -194,18 +206,32 @@ check "plain change after a schema change, store code edited: deployed" '[ $code
 check "plain change: snapshot taken too" '[ "$(creates)" = 1 ] && backed_up 2'
 
 # Each kind of schema change needs the snapshot: with none, it is refused.
-for change in "SQL in migrations/:$c2:$c3" "inline SQL outside migrations/:$c4:$c5" \
-    "MIGRATIONS list not found:$c5:$c6" "migration file edited, list unchanged:$c4:$c7"; do
+for change in "SQL in migrations/:$c2:$c3" "inline SQL outside migrations/:$c4:$c5"; do
     IFS=: read -r what from to <<< "$change"
     reset "$from"; echo 99 > "$S/create-fails"; run "$to"
     check "$what, snapshot denied: refused, nothing deployed" '[ $code = 2 ] && [ "$(deploys)" = 0 ] && [ "$(creates)" = 6 ]'
     reset "$from"; run "$to"
     check "$what: deployed after a finished snapshot" '[ $code = 0 ] && [ "$(running)" = "$to" ] && backed_up 2'
 done
+# A migration the running commit has must still be there, unchanged.
+for change in "migration reverted:$c4:$c8" "running commit has a migration main lacks:$c5:$c4b" \
+    "MIGRATIONS list not found:$c5:$c6" "migration file edited, list unchanged:$c4:$c7" "migration added before an old one:$c4:$c9"; do
+    IFS=: read -r what from to <<< "$change"
+    reset "$from"; run "$to"
+    check "$what: refused before the snapshot" '[ $code = 2 ] && [ "$(deploys)" = 0 ] && [ "$(creates)" = 0 ] && grep -q "gone, edited or unreadable" "$work/out"'
+    reset "$from"; run "$to" "$to" ALLOW_MIGRATIONS=yes
+    check "$what, started by hand: deployed after a snapshot" '[ $code = 0 ] && [ "$(running)" = "$to" ] && backed_up 2'
+done
+reset "$c2"; : > "$S/stuck"; echo "vs_new running" > "$S/create-as"; run "$c3"
+check "schema change, snapshot has an id but is still running: refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
+reset "$c1"; echo "$c4" > "$S/swap"; run "$c2"
+check "another image put on the Machine during the snapshot: refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ] && [ "$(running)" = "$c4" ]'
+reset "$c2"; : > "$S/stuck"; run "$c3" "$c3" SNAPSHOT_TRIES= SNAPSHOT_PAUSE=
+check "by default checks 60 times, 10 seconds apart" '[ $code = 2 ] && [ "$(grep -cx 10 "$S/sleeps")" = 59 ]'
 reset "$c2"; : > "$S/stuck"; run "$c3"
 check "schema change, snapshot never finishes: refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ] && [ "$(creates)" = 1 ]'
 reset "$c2"; echo 99 > "$S/list-fails"; run "$c3"
-check "schema change, snapshots cannot be listed: refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
+check "schema change, snapshots cannot be listed: refused after 6 tries" '[ $code = 2 ] && [ "$(deploys)" = 0 ] && [ "$(grep -c "snapshots list" "$S/calls")" = 6 ]'
 reset "$c2"; : > "$S/list-garbage"; run "$c3"
 check "schema change, snapshot list unreadable: refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
 reset "$c2"; echo '[]' > "$S/mounts"; run "$c3"
@@ -218,6 +244,8 @@ reset "$c2"; echo 2 > "$S/list-fails"; run "$c3"
 check "snapshot list fails twice, then works: deployed" '[ $code = 0 ] && backed_up 2'
 reset "$c2"; echo "- running" >> "$S/snapshots"; run "$c3"
 check "another snapshot under way: waits, then takes its own" '[ $code = 0 ] && [ "$(creates)" = 1 ] && backed_up 3'
+reset "$c2"; echo "- waiting" >> "$S/snapshots"; run "$c3"
+check "another snapshot scheduled: waits, asks once" '[ $code = 0 ] && [ "$(creates)" = 1 ] && backed_up 3'
 reset "$c2"; echo "vs_bad failed" >> "$S/snapshots"; run "$c3"
 check "an older failed snapshot is ignored" '[ $code = 0 ] && backed_up 3'
 reset "$c2"; : > "$S/snapshots"; run "$c3"
@@ -225,7 +253,7 @@ check "no earlier snapshots: deployed" '[ $code = 0 ] && backed_up 1'
 reset "$c2"; echo 99 > "$S/create-fails"; run "$c3" "$c3" ALLOW_MIGRATIONS=yes
 check "schema change, snapshot denied, started by hand: deployed" '[ $code = 0 ] && [ "$(running)" = "$c3" ] && grep -q "Warning: no snapshot" "$S/summary"'
 reset "$c1"; echo 99 > "$S/create-fails"; run "$c2"
-check "plain change, snapshot denied: deployed with a warning" '[ $code = 0 ] && [ "$(running)" = "$c2" ] && grep -q "^::warning::No snapshot" "$work/out"'
+check "plain change, snapshot denied: deployed with a warning" '[ $code = 0 ] && [ "$(running)" = "$c2" ] && grep -q "^::warning::No snapshot" "$work/out" && grep -q "Warning: no snapshot" "$S/summary"'
 
 reset "$c1"; echo "$c2" > "$S/unhealthy"; run "$c2"
 check "unhealthy: rolled back to the running image" '[ $code = 1 ] && [ "$(running)" = "$c1" ] && [ "$(deploys)" = 2 ]'

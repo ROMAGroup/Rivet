@@ -102,10 +102,13 @@ What a run does, in order:
 - Refuses unless exactly one Machine runs (the first deploy is by hand).
 - Refuses when the running commit is unknown: an image not labelled with a
   commit id, such as a first deploy without `--image-label`.
-- Takes a snapshot of the volume and waits up to 10 minutes for Fly to
-  report it `created`. Without one it refuses a schema change (see below);
+- Refuses a commit that drops or edits a migration the running one has
+  (see "Schema changes").
+- Takes a snapshot of the volume and checks for up to 10 minutes or so
+  until Fly reports it `created`. Without one it refuses a schema change;
   any other commit deploys with a warning on the run, since the old image
   can still be put back.
+- Refuses if the Machine's image changed during that wait.
 - Runs `fly deploy --ha=false`, labelling the image with the commit id.
 - Waits up to a minute for `/healthz` to answer `ok`, then after 30
   seconds needs `ok` three times in a row with no retries, and the Machine
@@ -145,6 +148,12 @@ newer than it knows, so putting the old image back does not undo it. If the
 new build is unhealthy, the run fails, names the snapshot and leaves the
 restore to a person, because restoring drops every event stored since.
 
+Only new migrations after the existing ones deploy by themselves. The
+pipeline refuses a commit where a migration the running build has is gone or
+edited: after a revert, the older build would refuse the database and crash,
+and an edited migration never runs again. Undo a schema change by adding
+another migration.
+
 The snapshot runs before every deploy, so a broken backup step shows up as
 a warning before a schema change needs it. Fly keeps each one 5 days and
 stores only what changed since the last.
@@ -154,7 +163,8 @@ If Fly says the token may not take one, the studio lead replaces the token.
 To deploy anyway, take one yourself (`fly volumes snapshots create <volume id>`),
 wait until `fly volumes snapshots list <volume id>` says `created`, then open
 Actions, **deploy**, **Run workflow** on `main` and type `yes` for
-migrations. The same `yes` deploys over an unknown running commit.
+migrations. The same `yes` deploys over an unknown running commit or
+a dropped or edited migration.
 
 ### Rolling back by hand
 1. Turn the kill switch off.

@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       migrations:
-        description: Type "yes" to deploy even if the running commit is unknown, or if a possible database schema change has no finished snapshot.
+        description: Type "yes" to deploy even if the running commit is unknown, a migration it runs is gone or edited, or a schema change has no finished snapshot.
         required: false
         default: "no"
 permissions:

@@ -22,7 +22,7 @@ Rivet works alongside your existing tools and CI infrastructure. It does not req
 
 ## Status
 
-All seven milestones are built. Rivet receives RivetGA webhooks, stores them durably, indexes the pull request's base and head, and publishes a **Change Passport** check run listing changed files and symbols, downstream code with evidence, tests to run, related open pull requests, and what it couldn't determine. It also reads CI results, ranks CI checks by history, explains failed checks, warns of collisions with open pull requests, times review and CI waits (`rivet flow`) and serves its findings to agents (`rivet mcp`). It runs on Fly.io ([docs/fly.md](docs/fly.md)); each merge to `main` deploys by itself once CI passes, after a snapshot of the database.
+All seven milestones are built. Rivet receives RivetGA webhooks, stores them durably, indexes the pull request's base and head, and publishes a **Change Passport** check run listing changed files and symbols, downstream code with evidence, tests to run, related open pull requests, and what it couldn't determine. It also reads CI results, ranks CI checks by history, explains failed checks, warns of collisions with open pull requests, times review and CI waits (`rivet flow`) and serves its findings to agents (`rivet mcp`). It runs on Fly.io ([docs/fly.md](docs/fly.md)); each merge to `main` deploys by itself once CI passes, schema changes included.
 
 - How it works: [docs/design.md](docs/design.md)
 - Connecting RivetGA and hosting options: [docs/rivetga-setup.md](docs/rivetga-setup.md)
