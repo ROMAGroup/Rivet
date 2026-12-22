@@ -228,6 +228,8 @@ reset "deployment-01JF0000"; run "$c2" "$c2" ALLOW_MIGRATIONS=yes
 check "running commit unknown, started by hand: deployed" '[ $code = 0 ] && [ "$(running)" = "$c2" ]'
 reset "deployment-01JF0000"; run "$c2" "$c2" ALLOW_MIGRATIONS=true
 check "ALLOW_MIGRATIONS other than yes: refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
+reset "$c2"; echo 99 > "$S/create-fails"; run "$c3" "$c3" ALLOW_MIGRATIONS=true
+check "ALLOW_MIGRATIONS other than yes, snapshot denied: refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
 
 reset "$c2"; run "$c3"
 check "schema change: snapshot finished first, then deployed" '[ $code = 0 ] && [ "$(running)" = "$c3" ] && [ "$(creates)" = 1 ] && backed_up 2'
@@ -295,6 +297,11 @@ reset "$c1"; echo "$c2" > "$S/unhealthy"; run "$c2"
 check "unhealthy: rolled back to the running image" '[ $code = 1 ] && [ "$(running)" = "$c1" ] && [ "$(deploys)" = 2 ]'
 check "rollback uses the running commit's fly.toml" 'grep -q "RIVET_LOG = \"info\"" "$S/last-config"'
 check "rollback is reported" 'grep -q "rolled back to $c1" "$work/out"'
+
+sed 's/debug/new/' fly.toml > untracked.toml
+reset "$c1"; echo "$c2" > "$S/unhealthy"; run "$c2" "$c2" FLY_CONFIG=untracked.toml
+check "running commit's config cannot be read: failed, no rollback with another" '[ $code = 1 ] && [ "$(deploys)" = 1 ] && grep -q "could not read untracked.toml at $c1" "$work/out"'
+rm untracked.toml
 
 reset "$c1"; echo "$c2" > "$S/crashes"; run "$c2"
 check "healthy at first, then crashing: rolled back" '[ $code = 1 ] && [ "$(running)" = "$c1" ]'
