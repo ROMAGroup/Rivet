@@ -376,6 +376,33 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_quote_after_a_closing_tag_is_text_whatever_follows() {
+        for line in [
+            "<b>{name}</b>'s {kind === \"x\" && (",
+            "<b>{name}</b>'s {kind === 'x' && (",
+            "<Ui.Name-x>{name}</Ui.Name-x>'s {kind === 'x' && (",
+            "<>{name}</>'s {kind === 'x' && (",
+            "<Icon />'s {kind === 'x' && (",
+            "<b>5</b>\" {t(\"wide\") && (",
+            "<b>5</b>'<i title='{'>{a && (",
+            "<b>{name}</b>'s \"x\" {a && (",
+            "<b>{name}</b> 'tis {a === 'x' && (",
+            "Don't {a && (",
+            "It's 5\" {a && (",
+        ] {
+            let src = format!("function f() {{\n  return (<p>{line}\n    <A />\n  )}}</p>);\n}}\nconst after = 1;\n");
+            assert_eq!(spans(&src), [("f".into(), 1, 5), ("after".into(), 6, 6)], "{line}");
+        }
+        // Not a closing tag: `a / b>'{'` compares with a string. A string
+        // may go on after a line that ends in a backslash.
+        for code in ["a / b>'{'", "a>'{ \\\n'", "a>'{ \\\r\n'"] {
+            let src = format!("function f() {{\n  return {code};\n}}\nconst after = 1;\n");
+            let n = src.lines().count() as u32;
+            assert_eq!(spans(&src), [("f".into(), 1, n - 1), ("after".into(), n, n)], "{code}");
+        }
+    }
+
+    #[test]
     fn an_object_type_in_the_header_is_not_the_body() {
         for header in [
             "function f(e: E): { a: string } | null {",

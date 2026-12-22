@@ -83,10 +83,24 @@ impl Cursor<'_> {
     fn peek(&self, n: usize) -> Option<char> {
         self.c.get(self.i + n).copied()
     }
-    /// True when the quote coming next has a partner later on its line.
-    fn quote_closes(&self) -> bool {
+    /// True when the quote coming next has a partner later on its line, and
+    /// before any of `stops`; or the line ends in a `\`, which carries a
+    /// string on to the next.
+    fn quote_closes(&self, stops: &[char]) -> bool {
         let quote = self.peek(0);
-        self.c[self.i..].iter().skip(1).take_while(|c| **c != '\n').any(|c| Some(*c) == quote)
+        let mut last = None;
+        for &c in self.c[self.i..].iter().skip(1) {
+            if Some(c) == quote {
+                return true;
+            }
+            if c == '\n' || stops.contains(&c) {
+                return last == Some('\\');
+            }
+            if c != '\r' {
+                last = Some(c);
+            }
+        }
+        false
     }
     /// The character before the next one.
     fn before(&self) -> Option<char> {
@@ -223,12 +237,13 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
             push(&mut toks, Kind::Num);
         } else if (ch == '"' || ch == '\'')
             && syntax == Syntax::Js
-            && cur.before() == Some('>')
-            && ends_a_tag(&toks)
-            && !cur.quote_closes()
+            && (ends_a_tag(&toks) || cur.before().is_some_and(char::is_alphanumeric))
+            && !cur.quote_closes(if after_closing_tag(&toks) { &['{', '<'] } else { &[] })
         {
-            // A lone quote in JSX text (`</b>'s`), not a string. A pair is
-            // read as one: `<b>"hi"</b>` comes out right either way.
+            // A lone quote after a tag or a letter is JSX text (`</b>'s`,
+            // `Don't`), not a string. A pair is read as a string: `<b>"hi"</b>`
+            // comes out right either way. After a closing tag it is text for
+            // certain, so a quote inside the next `{...}` is no partner.
             cur.bump();
             push(&mut toks, Kind::Punct(ch));
         } else if ch == '"' && syntax != Syntax::Python {
@@ -317,6 +332,15 @@ fn regex_allowed(toks: &[Tok], before: Option<char>) -> bool {
         Some(Kind::Punct('>')) => !ends_a_tag(toks),
         Some(Kind::Punct(c)) => !matches!(c, ')' | ']' | '}'),
     }
+}
+
+/// True when the last token, a `>`, ends `</name>`, `</>` or `<name />`:
+/// what follows is JSX text.
+fn after_closing_tag(toks: &[Tok]) -> bool {
+    let Some((_, rest)) = toks.split_last() else { return false };
+    let mut before = rest.iter().rev().skip_while(|t| matches!(t.kind, Kind::Ident(_) | Kind::Punct('.' | '-' | ':')));
+    let slash = before.next().is_some_and(|t| t.is_p('/'));
+    slash && (rest.last().is_some_and(|t| t.is_p('/')) || before.next().is_some_and(|t| t.is_p('<')))
 }
 
 /// True when the last token is a `>` that is not the end of an `=>`.
