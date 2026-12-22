@@ -83,6 +83,10 @@ impl Cursor<'_> {
     fn peek(&self, n: usize) -> Option<char> {
         self.c.get(self.i + n).copied()
     }
+    /// The character before the next one.
+    fn before(&self) -> Option<char> {
+        self.i.checked_sub(1).and_then(|i| self.c.get(i)).copied()
+    }
     fn bump(&mut self) -> Option<char> {
         let ch = self.c.get(self.i).copied()?;
         self.i += 1;
@@ -212,6 +216,10 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
                 cur.bump();
             }
             push(&mut toks, Kind::Num);
+        } else if (ch == '"' || ch == '\'') && syntax == Syntax::Js && cur.before() == Some('>') && ends_a_tag(&toks) {
+            // JSX text right after a tag (`</b>'s`), not a string.
+            cur.bump();
+            push(&mut toks, Kind::Punct(ch));
         } else if ch == '"' && syntax != Syntax::Python {
             cur.bump();
             // A JS string can't run past its line; in JSX text a stray
@@ -239,7 +247,7 @@ pub fn lex(src: &str, syntax: Syntax) -> Vec<Tok> {
             } else {
                 push(&mut toks, Kind::Punct('\''));
             }
-        } else if ch == '/' && syntax == Syntax::Js && regex_allowed(toks.last()) {
+        } else if ch == '/' && syntax == Syntax::Js && regex_allowed(&toks, cur.before()) {
             cur.bump();
             let mut in_class = false;
             while let Some(c) = cur.peek(0) {
@@ -284,17 +292,26 @@ fn python_string(cur: &mut Cursor<'_>) -> String {
 }
 
 /// A `/` starts a regex unless it follows something that ends a value, or
-/// the `<` of a JSX closing tag (`</b>`).
-fn regex_allowed(prev: Option<&Tok>) -> bool {
-    match prev.map(|t| &t.kind) {
+/// belongs to JSX: a closing tag (`</b>`), or text after a tag (`</b> / 2`).
+/// `before` is the character right before the `/`.
+fn regex_allowed(toks: &[Tok], before: Option<char>) -> bool {
+    match toks.last().map(|t| &t.kind) {
         None => true,
         Some(Kind::Ident(w)) => matches!(
             w.as_str(),
             "return" | "typeof" | "case" | "do" | "else" | "in" | "of" | "void" | "yield" | "await"
         ),
         Some(Kind::Num | Kind::Str(_)) => false,
-        Some(Kind::Punct(c)) => !matches!(c, ')' | ']' | '}' | '<'),
+        Some(Kind::Punct('<')) => before != Some('<'),
+        Some(Kind::Punct('>')) => !ends_a_tag(toks),
+        Some(Kind::Punct(c)) => !matches!(c, ')' | ']' | '}'),
     }
+}
+
+/// True when the last token is a `>` that is not the end of an `=>`.
+fn ends_a_tag(toks: &[Tok]) -> bool {
+    let n = toks.len();
+    n > 0 && toks[n - 1].is_p('>') && !(n > 1 && toks[n - 2].is_p('='))
 }
 
 #[cfg(test)]

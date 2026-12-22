@@ -200,19 +200,18 @@ impl<'g> Resolver<'g> {
             let found = self.py_in(&dir, &imp.spec[dots..], &imp.names);
             return if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(found) };
         }
-        // Python looks in a script's own folder first, so `tools/a.py` finds
-        // `tools/b.py` with `import b`. A folder with an `__init__.py` is a
-        // package: its files are imported, not run, and there `import json`
-        // means the standard library even beside a `json.py`.
+        // Python looks in the folder of the script it was started with, so
+        // `tools/a.py` finds `tools/b.py` with `import b`. Which script that
+        // was isn't written down: `clients/conn.py`, imported by a script at
+        // the root, reads the root's `utils`, not `clients/utils.py`. So a
+        // neighbour and a root module both count. A folder with an
+        // `__init__.py` is a package: its files are imported, not run, and
+        // there `import json` means the standard library even beside a
+        // `json.py`.
         let dir = parent(path);
-        if self.py_file_init(dir).is_none() {
-            let found = self.py_in(dir, &imp.spec, &imp.names);
-            if !found.is_empty() {
-                return Resolution::Files(found);
-            }
-        }
+        let beside = if self.py_file_init(dir).is_none() { self.py_in(dir, &imp.spec, &imp.names) } else { Vec::new() };
         let top = imp.spec.split('.').next().unwrap_or_default();
-        if !self.py_top.contains(top) {
+        if beside.is_empty() && !self.py_top.contains(top) {
             return Resolution::External(top.to_string());
         }
         let mut found = Vec::new();
@@ -234,6 +233,7 @@ impl<'g> Resolver<'g> {
                 }
             }
         }
+        found.extend(beside);
         if found.is_empty() { Resolution::Unresolved } else { Resolution::Files(dedup(found)) }
     }
 

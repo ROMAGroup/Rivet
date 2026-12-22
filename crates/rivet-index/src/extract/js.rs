@@ -191,7 +191,7 @@ fn is_type_literal(toks: &[Tok], k: usize) -> bool {
         return false;
     }
     match &toks[k - 1].kind {
-        Kind::Punct(':' | '|' | '&' | '<' | ',' | '=') => true,
+        Kind::Punct(':' | '|' | '&' | '<' | ',' | '=' | '?') => true,
         // `() => { a: string }`, but not the end of `Promise<X> {`.
         Kind::Punct('>') => k > 1 && toks[k - 2].is_p('='),
         Kind::Ident(w) => matches!(w.as_str(), "extends" | "is" | "keyof" | "readonly"),
@@ -344,6 +344,21 @@ mod tests {
     }
 
     #[test]
+    fn text_after_a_closing_tag_is_not_code() {
+        for (what, text) in [("a slash", " / "), ("an apostrophe", "'s "), ("a quote", "\" ")] {
+            let src = format!(
+                "export function Ratio({{ done, items }}: P) {{\n  return (\n    <p><b>{{done}}</b>{text}{{items.map((i) => (\n      <i key={{i}}>{{i}}</i>\n    ))}}</p>\n  );\n}}\n"
+            );
+            assert_eq!(spans(&src), [("Ratio".into(), 1, 7)], "{what}");
+        }
+        // Real regexes and strings after `<`, `>` and `=>` still hide braces.
+        for code in ["a < /\\{/.exec(s)", "xs.map((x) => /\\{/.test(x))", "xs.map(() =>'{')", "a > '{'"] {
+            let src = format!("function f() {{\n  return {code};\n}}\nconst after = 1;\n");
+            assert_eq!(spans(&src), [("f".into(), 1, 3), ("after".into(), 4, 4)], "{code}");
+        }
+    }
+
+    #[test]
     fn an_object_type_in_the_header_is_not_the_body() {
         for header in [
             "function f(e: E): { a: string } | null {",
@@ -355,6 +370,7 @@ mod tests {
             "function f(x: X): x is { a: string } {",
             "function f(): keyof { a: string } {",
             "function f(): readonly { a: string }[] {",
+            "function f<T>(x: T): T extends string ? { a: string } : { b: number } {",
             "function f<T = {}>(x: T) {",
             "function f<T extends { a: string }>(x: T): Promise<T> {",
             "class f<T = {}> extends B<{ a: string }> {",

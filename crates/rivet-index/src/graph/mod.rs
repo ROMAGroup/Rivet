@@ -367,6 +367,27 @@ mod tests {
     }
 
     #[test]
+    fn a_neighbour_does_not_hide_the_root_module() {
+        // Started as `python bq.py`, `clients/conn.py` reads the root's
+        // `utils`; started on its own, its neighbour. Both are followed.
+        let t = TestRepo::new("graph-root-utils");
+        let head = t.commit(
+            &[
+                ("bq.py", "from clients import conn\n"),
+                ("clients/conn.py", "from utils import bq_error\n"),
+                ("clients/utils.py", "def helper():\n    return 1\n"),
+                ("utils/bq_error.py", "class BqError(Exception):\n    pass\n"),
+            ],
+            "root",
+        );
+        let (g, _) =
+            index_commit(&GitRepo::new(t.path()), &head, &MemoryCache::default(), &IndexOptions::default()).unwrap();
+        let has = |a: &str, b: &str| g.edges.iter().any(|e| g.files[e.from].path == a && g.files[e.to].path == b);
+        assert!(has("clients/conn.py", "utils/bq_error.py"), "{:?}", g.edges);
+        assert!(has("clients/conn.py", "clients/utils.py"), "{:?}", g.edges);
+    }
+
+    #[test]
     fn edges_across_languages() {
         let (_t, g) = build();
         let mut edges: Vec<(String, String)> =
