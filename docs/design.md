@@ -248,6 +248,7 @@ mirrors are not locked against a second worker.
   variables, never on the command line or on disk.
 - Only `https://` remotes (and local paths, for tests) are fetched. Fetches
   don't follow redirects, so the token stays with the Git host.
+- A repository's own `.gitattributes` is not read, so it can't hide changes.
 - Payloads are untrusted: size-limited, validated, and parsed into typed
   structs; Markdown output escapes HTML.
 

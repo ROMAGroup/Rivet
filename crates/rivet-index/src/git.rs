@@ -47,6 +47,11 @@ pub struct TreeEntry {
     pub size: u64,
 }
 
+/// Reads `.gitattributes` from Git's empty tree instead of the working copy:
+/// the author of a change must not decide how it is compared (`-diff` shows
+/// a file as having no changed lines).
+const NO_REPO_ATTRIBUTES: &str = "attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
 /// A repository on disk (working copy or bare).
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -69,6 +74,7 @@ impl GitRepo {
         cmd.arg("-C")
             .arg(&self.dir)
             .args(["-c", "core.quotepath=off", "-c", "diff.noprefix=false", "-c", "color.ui=never"])
+            .args(["-c", NO_REPO_ATTRIBUTES])
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_DIR")
