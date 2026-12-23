@@ -174,11 +174,16 @@ impl Store {
     }
 
     /// Notes that an installation delivered an event for `repo`, so Rivet
-    /// knows which installation to fetch its code with.
+    /// knows which installation to fetch its code with. One other than the
+    /// one known takes its place: the App was installed anew, and the event
+    /// that said so may have been lost.
     pub fn note_repository(&self, repo: &RepoKey, installation_id: u64, seq: i64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO repositories (repo, installation_id, active, updated_seq) VALUES (?1, ?2, 1, ?3)
-             ON CONFLICT (repo) DO NOTHING",
+             ON CONFLICT (repo) DO UPDATE SET installation_id = excluded.installation_id,
+                 active = 1, updated_seq = excluded.updated_seq
+             WHERE excluded.installation_id <> repositories.installation_id
+                 AND excluded.updated_seq > repositories.updated_seq",
             params![repo.to_string(), int(installation_id)?, seq],
         )?;
         Ok(())
@@ -341,6 +346,35 @@ mod tests {
         // A late "added" delivery older than the uninstall does not revive it.
         store.apply_installation(&add, 1).unwrap();
         assert_eq!(store.installation_for(&repo()).unwrap(), None);
+    }
+
+    /// Neither the event that the old installation is gone nor the one that
+    /// there is a new one arrived.
+    #[test]
+    fn an_event_of_another_installation_says_the_app_was_installed_anew() {
+        let store = Store::open_in_memory().unwrap();
+        let of = |id: u64| InstallationChange {
+            installation_id: id,
+            added: vec![repo()],
+            removed: vec![],
+            uninstalled: false,
+        };
+        store.apply_installation(&of(4), 5).unwrap();
+        store.note_repository(&repo(), 9, 5).unwrap();
+        assert_eq!(store.installation_for(&repo()).unwrap(), Some(4), "no newer than what is known");
+        store.note_repository(&repo(), 9, 6).unwrap();
+        assert_eq!(store.installation_for(&repo()).unwrap(), Some(9));
+        // What the old one still had on its way comes too late.
+        let gone = InstallationChange { added: vec![], uninstalled: true, ..of(4) };
+        store.apply_installation(&gone, 7).unwrap();
+        assert_eq!(store.installation_for(&repo()).unwrap(), Some(9));
+        // Only the last of the two was lost.
+        let gone = InstallationChange { added: vec![], uninstalled: true, ..of(9) };
+        store.apply_installation(&gone, 8).unwrap();
+        store.note_repository(&repo(), 9, 9).unwrap();
+        assert_eq!(store.installation_for(&repo()).unwrap(), None, "its own late event revives nothing");
+        store.note_repository(&repo(), 12, 10).unwrap();
+        assert_eq!(store.installation_for(&repo()).unwrap(), Some(12));
     }
 
     #[test]

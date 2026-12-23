@@ -142,7 +142,7 @@ fn removed_repository_is_inactive() {
 }
 
 // S26: note_repository fills in an unknown repository but never revives a
-// removed one or changes a known one's installation.
+// removed one. (An event of another installation: changes.rs.)
 #[test]
 fn note_repository_only_fills_gaps() {
     let store = Store::open_in_memory().unwrap();
