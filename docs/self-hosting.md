@@ -221,7 +221,8 @@ before the first deploy. In steps 6 and 7,
 `fly ssh console --app "$FLY_APP" -C "rivet-cmd …"` takes the place of
 `docker exec rivet rivet-cmd …`. To update, `git pull` and the same `fly deploy`;
 if the pull stops at your `fly.toml`, run `git stash` before it and
-`git stash pop` after, and settle any conflict before you deploy. Fly.io keeps daily snapshots of the volume.
+`git stash pop` after, and settle any conflict before you deploy. Fly.io keeps
+daily snapshots of the volume.
 
 [fly.md](fly.md) is how ROMA runs its own. What the Machine needs, what it costs
 and what to do when something is wrong hold for yours too; its automated deploys
