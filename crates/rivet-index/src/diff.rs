@@ -86,10 +86,7 @@ impl GitRepo {
         let sections = self.stream(&args(&["-U0", "--src-prefix=a/", "--dst-prefix=b/"]), |out| {
             parse_sections(&mut out.take(MAX_OUTPUT), expected_sections(&files), left_out > 0)
         });
-        match sections {
-            Err(e) if out_of_memory(&e) => files.iter_mut().for_each(|f| f.unread = Some(LONG_PATCH)),
-            sections => attach_sections(&mut files, sections?)?,
-        }
+        attach_read(&mut files, sections)?;
         let cut = (left_out > 0).then(|| {
             format!("{left_out} changed file(s) were left out: more files, or longer paths, than Rivet keeps")
         });
@@ -113,6 +110,16 @@ fn parts(f: &FileDiff) -> usize {
 
 fn expected_sections(files: &[FileDiff]) -> usize {
     files.iter().map(parts).sum()
+}
+
+/// As [`attach_sections`]; a patch that Git had no memory for leaves every
+/// file's changed lines unknown.
+fn attach_read(files: &mut [FileDiff], sections: Result<Vec<Section>>) -> Result<()> {
+    match sections {
+        Err(e) if out_of_memory(&e) => files.iter_mut().for_each(|f| f.unread = Some(LONG_PATCH)),
+        sections => attach_sections(files, sections?)?,
+    }
+    Ok(())
 }
 
 /// Gives each name-status entry its patch sections, in order. A count that
@@ -320,6 +327,36 @@ mod tests {
         assert_eq!(got[2..], [(0, true), (0, true)]);
         assert_eq!(got[0], (1, false));
         assert!(read(1000).iter().all(|s| s.unread.is_none() && s.hunks.len() == 1));
+    }
+
+    #[test]
+    fn a_patch_git_has_no_memory_for_leaves_every_file_unread() {
+        let failed = |stderr: &str| Err(GitError::Failed { args: "diff".into(), stderr: stderr.into() });
+        let mut files = vec![file(ChangeKind::Modified), file(ChangeKind::Added)];
+        attach_read(&mut files, failed("fatal: Out of memory, malloc failed (tried to allocate 9 bytes)")).unwrap();
+        assert!(files.iter().all(|f| f.unread == Some(LONG_PATCH)));
+        assert!(attach_read(&mut files, failed("fatal: bad object")).is_err());
+    }
+
+    /// The patch is read up to a limit, 2 MiB in these tests.
+    #[test]
+    fn files_past_the_end_of_a_long_patch_are_unread() {
+        let t = TestRepo::new("diff-long");
+        let base = t.commit(&[("z.rs", "fn z() {}\n")], "base");
+        // Half a megabyte each: Git compares a much larger file as binary.
+        let long = ("x".repeat(99) + "\n").repeat(5000);
+        let repo = GitRepo::new(t.path());
+        let read = |files: usize| -> Vec<(bool, usize)> {
+            let names: Vec<String> = (0..files).map(|i| format!("a{i}.txt")).collect();
+            let mut all: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), long.as_str())).collect();
+            all.push(("z.rs", "fn y() {}\n"));
+            let head = t.commit(&all, "head");
+            repo.diff(&base, &head).unwrap().iter().map(|f| (f.unread.is_some(), f.hunks.len())).collect()
+        };
+        assert_eq!(read(2), [(false, 1); 3]);
+        let long = read(6);
+        assert_eq!(long.len(), 7);
+        assert_eq!((long[0], long[5], long[6]), ((false, 1), (true, 0), (true, 0)));
     }
 
     /// Repository config is under the PR author's control, so a diff

@@ -581,9 +581,17 @@ fn symbol_edits<'a>(input: &PassportInput<'a>, max_items: usize, unknowns: &mut 
         let base =
             (d.kind != ChangeKind::Added).then(|| input.base.file(base_path)).flatten().map(|i| &input.base.files[i]);
         // With one side unread, a symbol of the other side can't be called
-        // new, changed or gone.
-        let skipped =
-            [head, base].into_iter().flatten().find_map(|f: &FileNode| Some((&f.path, f.skipped.as_deref()?)));
+        // new, changed or gone. A file can also be missing from a list of
+        // files that was cut short.
+        let cut = |there: bool, node: Option<&FileNode>, side: &'a ChangeGraph| {
+            (there && node.is_none()).then(|| side.left_out.first()).flatten().map(|why| (&d.path, why.as_str()))
+        };
+        let skipped = [head, base]
+            .into_iter()
+            .flatten()
+            .find_map(|f: &FileNode| Some((&f.path, f.skipped.as_deref()?)))
+            .or(cut(d.kind != ChangeKind::Deleted, head, input.head))
+            .or(cut(d.kind != ChangeKind::Added, base, input.base));
         if let Some((path, why)) = skipped.or(d.unread.map(|why| (&d.path, why))) {
             unread += 1;
             if unread <= max_items {

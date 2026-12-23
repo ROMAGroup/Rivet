@@ -5,22 +5,18 @@ use rivet_core::cache::MemoryCache;
 use rivet_core::passport::{ChangeKind, ChangePassport, ChangedSymbol, SymbolChange};
 use rivet_core::repo::RepoKey;
 use rivet_index::git::{GitRepo, testrepo::TestRepo};
-use rivet_index::{Comparison, IndexOptions, compare};
-use rivet_passport::{OpenChange, PassportInput, PassportOptions, compute, render_markdown};
+use rivet_index::{Comparison, IndexOptions, compare, index_commit};
+use rivet_passport::{OpenChange, PassportInput, PassportOptions, compute, counts_are_minimum, render_markdown};
 
 fn passport(t: &TestRepo, base: &str, head: &str, index: &IndexOptions, open: &[OpenChange]) -> ChangePassport {
-    let Comparison { base, head, diff, .. } =
-        compare(&GitRepo::new(t.path()), base, head, &MemoryCache::default(), index).unwrap();
+    let c = compare(&GitRepo::new(t.path()), base, head, &MemoryCache::default(), index).unwrap();
+    passport_of(&c, open)
+}
+
+fn passport_of(Comparison { base, head, diff, .. }: &Comparison, open: &[OpenChange]) -> ChangePassport {
     let repo = RepoKey::parse("github:roma/fixture").unwrap();
-    let input = PassportInput {
-        repo: &repo,
-        number: Some(5),
-        base: &base,
-        head: &head,
-        diff: &diff,
-        open_changes: open,
-        stats: Default::default(),
-    };
+    let input =
+        PassportInput { repo: &repo, number: Some(5), base, head, diff, open_changes: open, stats: Default::default() };
     compute(&input, &PassportOptions { max_items: 20, ..Default::default() })
 }
 
@@ -67,6 +63,53 @@ fn an_unread_dependent_is_reported_as_unknown_not_as_none() {
     assert_eq!(p.unknowns[0].evidence[0].path.as_deref(), Some("user.ts"));
     assert!(summary(&p, "no-test-found").ends_with("and not every file was read."));
     assert!(render_markdown(&p).contains("these counts are minimums"));
+}
+
+/// Something left out of either commit is enough to say so, also when every
+/// file that is listed was read, and when no change is listed at all.
+#[test]
+fn a_part_left_out_of_either_side_is_reported() {
+    let t = TestRepo::new("pb-gap");
+    let user = format!("import './lib';\n// {}\n", "x".repeat(200));
+    let base = t.commit(&[("lib.ts", "export const a = 1;\n"), ("user.ts", &user)], "base");
+    let head = t.commit(&[("lib.ts", "export const a = 2;\n")], "head");
+    let (repo, cache) = (GitRepo::new(t.path()), MemoryCache::default());
+    let whole = || compare(&repo, &base, &head, &cache, &IndexOptions::default()).unwrap();
+    assert!(!counts_are_minimum(&passport_of(&whole(), &[])));
+    let mut cases = [whole(), whole(), whole(), whole()];
+    cases[0].head.left_out.push("the end is missing".into());
+    cases[1].base.left_out.push("the end is missing".into());
+    cases[2].head.left_out.push("the end is missing".into());
+    cases[2].diff.clear();
+    let small = IndexOptions { max_file_bytes: 100, ..Default::default() };
+    cases[3].base = index_commit(&repo, &base, &cache, &small).unwrap().0;
+    for (i, c) in cases.iter().enumerate() {
+        let p = passport_of(c, &[]);
+        assert!(counts_are_minimum(&p), "case {i}");
+        let want = if i == 3 { "1 unchanged file(s) were not analysed" } else { "the end is missing" };
+        assert!(summary(&p, "graph-incomplete").contains(want), "case {i}: {:?}", p.unknowns);
+    }
+}
+
+/// A changed file that one side's list of files ends before is unknown
+/// there. Its symbols are not gone, and not new.
+#[test]
+fn a_changed_file_missing_from_a_cut_list_is_unread() {
+    let t = TestRepo::new("pb-cut");
+    let without = t.commit(&[("a.rs", "fn a() {}\n")], "without");
+    let base = t.commit(&[("z.rs", "fn z() {}\n")], "base");
+    let head = t.commit(&[("z.rs", "fn z() { 1; }\n")], "head");
+    let (repo, cache) = (GitRepo::new(t.path()), MemoryCache::default());
+    let opts = IndexOptions::default();
+    for on_head in [true, false] {
+        let mut c = compare(&repo, &base, &head, &cache, &opts).unwrap();
+        let mut cut = index_commit(&repo, &without, &cache, &opts).unwrap().0;
+        cut.left_out.push("the list of files was cut".into());
+        *(if on_head { &mut c.head } else { &mut c.base }) = cut;
+        let p = passport_of(&c, &[]);
+        assert!(p.changed_symbols.is_empty(), "{:?}", p.changed_symbols);
+        assert!(summary(&p, "file-not-analysed").starts_with("z.rs was not analysed (the list of files was cut)"));
+    }
 }
 
 #[test]
