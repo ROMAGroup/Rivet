@@ -140,8 +140,9 @@ What a pull request costs is up to its author, so:
   and the passport say `took-too-long`, and a new push is tried again. A base
   branch is not indexed ahead when it takes too long once: that only saves time.
 - After an event that took over 30 seconds, its repository rests for as long as
-  it took. So one repository gets at most half of the worker's time while
-  others wait.
+  it took, and so do all that were slow within the last hour. An installation
+  with two such repositories counts as slow as a whole. So the slow ones
+  together get at most half of the worker's time while others wait.
 
 ### Health and readiness
 `/healthz` says that the database can be read. Fly stops sending requests when
