@@ -184,6 +184,10 @@ fn index_first<C: BlobCache>(
     let mut blobs: Option<BlobReader> = None;
     let mut rest = jobs.as_slice();
     while !rest.is_empty() {
+        // Git's own deadline covers only the time it runs.
+        if repo.limits().is_over() {
+            return Err(GitError::TimedOut(format!("and the analysis of {commit}")).into());
+        }
         let mut bytes = 0;
         let n = rest.iter().take(BlobReader::AT_ONCE).take_while(|&&(_, i)| {
             bytes += tree[i].size;

@@ -38,6 +38,10 @@ pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// stays in the App's delivery log to redeliver, and `rivet reconcile`
 /// catches up on open pull requests.
 pub const BODY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// How long open requests have to finish once the server is to stop. With
+/// the 10 seconds that a write may wait for the database, it stops within
+/// Fly's 30 (`kill_timeout`).
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(12);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Body bytes charged to the budget at a time, just before they are read,
 /// so a client that declares a body and sends nothing holds almost none.
@@ -120,8 +124,8 @@ pub fn handle(
     }
 }
 
-/// Serves until `stop` is set. Binds before returning the bound address
-/// through `on_ready`.
+/// Serves until `stop` is set, then finishes the requests that are open.
+/// Binds before returning the bound address through `on_ready`.
 pub fn run(
     cfg: &ServeConfig,
     addr: &str,
@@ -204,6 +208,18 @@ pub fn run_with(
                 }
             }
         }
+        // New connections are refused from here on. The open ones may finish:
+        // GitHub would not send their deliveries again.
+        drop(listener);
+        let end = Instant::now() + server.gate.limits().stop;
+        while server.gate.open() > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let unfinished = server.gate.close_unfinished();
+        if unfinished > 0 {
+            tracing::warn!(unfinished, "closed requests that had not come in by the end");
+        }
+        server.log_unlogged();
         // Database threads end once the open connections, which hold the
         // other senders, have answered.
         drop((deliveries, others));

@@ -12,9 +12,9 @@ const ROWS: usize = 15;
 pub fn render_markdown(p: &ChangePassport) -> String {
     let mut s = String::new();
     let t = headline_totals(p);
-    if crate::is_not_fetched(p) {
+    if let Some(why) = crate::gave_up(p) {
         // Counts of zero would read as a small change.
-        s.push_str("**Not analysed: this change is too large to fetch.**\n\n");
+        let _ = writeln!(s, "**Not analysed: this change {}.**\n", why.says());
     } else {
         let _ = writeln!(
             s,
@@ -257,13 +257,21 @@ mod tests {
     }
 
     #[test]
-    fn a_change_that_was_not_fetched_shows_no_counts() {
+    fn a_change_that_was_not_analysed_shows_no_counts() {
+        use crate::GaveUp;
         let repo = RepoKey::parse("github:roma/fixture").unwrap();
-        let p = crate::not_fetched(&repo, 1, &"a".repeat(40), &"b".repeat(40), "too much");
-        let out = render_markdown(&p);
-        assert!(out.starts_with("**Not analysed: this change is too large to fetch.**\n"), "{out}");
-        assert!(!out.contains("file(s) changed"), "{out}");
-        assert!(out.contains("### What Rivet could not determine\n\n- Rivet did not analyse this change"), "{out}");
+        for (why, first) in [
+            (GaveUp::TooLarge, "**Not analysed: this change is too large to fetch.**\n"),
+            (GaveUp::TooSlow, "**Not analysed: this change takes too long.**\n"),
+        ] {
+            let p = crate::not_analysed(&repo, 1, &"a".repeat(40), &"b".repeat(40), why, "too much");
+            assert_eq!(crate::gave_up(&p), Some(why));
+            let out = render_markdown(&p);
+            assert!(out.starts_with(first), "{out}");
+            assert!(!out.contains("file(s) changed"), "{out}");
+            assert!(out.contains("### What Rivet could not determine\n\n- Rivet did not analyse this change"), "{out}");
+        }
+        assert_eq!(crate::gave_up(&passport()), None);
     }
 
     #[test]

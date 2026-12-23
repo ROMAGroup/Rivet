@@ -129,6 +129,10 @@ const EXPLANATIONS: &[(&str, &str)] = &[
         "not-fetched",
         "The change is too large to fetch, so nothing in it was analysed. Review it by hand, or split it; empty lists don't mean no impact.",
     ),
+    (
+        "took-too-long",
+        "Rivet stopped before it had read the change, after two tries, so nothing in it was analysed. Review it by hand, or split it; empty lists don't mean no impact.",
+    ),
     ("no-test-found", "No test reaches the changed code. Consider adding one."),
     ("coverage-not-checked", "Rivet does not read coverage, so a listed test may not exercise the changed lines."),
     ("list-truncated", "A list was cut to its size limit; the totals say how many there were."),

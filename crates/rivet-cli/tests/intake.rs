@@ -304,3 +304,26 @@ fn a_burst_gets_in_when_every_place_is_taken_by_another_address() {
     assert_eq!((lost, s.stored()), (0, 20));
     assert!(s.healthy());
 }
+
+/// A deploy: whoever is still sending when the time to stop is over is cut
+/// off, or the server would wait as long as they like.
+#[test]
+fn a_stop_does_not_wait_for_those_who_never_finish() {
+    let long = Duration::from_secs(60);
+    let limits = IntakeLimits {
+        head: long,
+        body_grace: long,
+        request: long,
+        stop: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let mut s = Server::start("stop", 1, limits);
+    let half_a_head = s.connect(b"POST /webhooks/github HTTP/1.1\r\nHost: x\r\n");
+    let half_a_body = s.connect(format!("{}half", head("stop", GITHUB, &forged(), 1000)).as_bytes());
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    s.stop.store(true, Ordering::Relaxed);
+    let ended = s.thread.take().unwrap().join().unwrap();
+    assert!(ended.is_ok() && started.elapsed() < Duration::from_secs(20), "{ended:?} {:?}", started.elapsed());
+    drop((half_a_head, half_a_body));
+}

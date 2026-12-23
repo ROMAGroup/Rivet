@@ -9,15 +9,23 @@
 
 use crate::git::{GitError, GitRepo, Result, out_of_memory};
 use crate::mirror::FetchAuth;
+use crate::process::Limits;
 use rivet_core::repo::RepoKey;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const MIB: u64 = 1024 * 1024;
 
 /// Below this a fetch is not started: it would most likely be cut short.
 const LEAST_ROOM: u64 = 64 * MIB;
+
+/// Endings of the lock files beside the mirrors' directory.
+const IN_USE: &str = "lock";
+const NEXT: &str = "next";
+/// How often a lock is tried for. Those who only pass hold the one of the
+/// next in line for far less.
+const LOCK_POLL: Duration = Duration::from_millis(20);
 
 /// Packs in one mirror before it starts over. Every fetch adds one, and each
 /// makes finding an object slower.
@@ -83,6 +91,21 @@ pub struct Mirrors {
     root: PathBuf,
     limits: DiskLimits,
     free: fn(&Path) -> std::io::Result<u64>,
+    git: Limits,
+}
+
+/// Holds the mirrors: see [`Mirrors::lock`].
+#[derive(Debug)]
+pub struct Lock(Option<std::fs::File>);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Closing is not enough: a process that is just being started holds
+        // a copy of the file until it runs its own program.
+        if let Some(Err(e)) = self.0.as_ref().map(std::fs::File::unlock) {
+            tracing::warn!(error = %e, "could not unlock the mirrors");
+        }
+    }
 }
 
 /// A mirror's directory, size on disk and number of packs.
@@ -97,7 +120,57 @@ struct Used {
 impl Mirrors {
     /// The mirrors under `root`, which need not exist yet.
     pub fn new(root: &Path, limits: DiskLimits) -> Mirrors {
-        Mirrors { root: root.to_path_buf(), limits, free: free_bytes }
+        Mirrors { root: root.to_path_buf(), limits, free: free_bytes, git: Limits::default() }
+    }
+
+    /// The same mirrors, with a deadline and a way to stop for their Git
+    /// processes.
+    pub fn with_git_limits(self, git: Limits) -> Mirrors {
+        Mirrors { git, ..self }
+    }
+
+    /// Claims the mirrors for this process until the result is dropped.
+    /// `None` while another uses them, or waits for them. An operator's
+    /// `rivet reconcile` runs beside the worker, and neither may remove what
+    /// the other reads.
+    pub fn lock(&self) -> Option<Lock> {
+        let _turn = self.try_lock(NEXT)?;
+        self.try_lock(IN_USE)
+    }
+
+    /// As [`Mirrors::lock`], but waits. Whoever waits holds a second lock,
+    /// that of the next in line, which all have to pass: so two processes
+    /// that each use the mirrors again and again take turns, however short
+    /// the time is that they are free. `None` once `give_up` says so.
+    pub fn lock_in_turn(&self, mut give_up: impl FnMut() -> bool) -> Option<Lock> {
+        let mut wait_for = |which| loop {
+            if let Some(lock) = self.try_lock(which) {
+                return Some(lock);
+            }
+            if give_up() {
+                return None;
+            }
+            std::thread::sleep(LOCK_POLL);
+        };
+        let _turn = wait_for(NEXT)?;
+        wait_for(IN_USE)
+    }
+
+    fn try_lock(&self, which: &str) -> Option<Lock> {
+        let path = self.root.with_extension(which);
+        let file = std::fs::create_dir_all(&self.root)
+            .and_then(|()| std::fs::File::options().create(true).append(true).open(path));
+        let locked = file.map(|f| (f.try_lock(), f));
+        match locked {
+            Ok((Ok(()), f)) => Some(Lock(Some(f))),
+            Ok((Err(std::fs::TryLockError::WouldBlock), _)) => None,
+            // No room for the file, or a file system without locks. Stopping
+            // for that would stop Rivet, to guard against a rare command.
+            Ok((Err(std::fs::TryLockError::Error(e)), _)) | Err(e) => {
+                tracing::warn!(error = %e, "cannot lock the mirrors; going on without");
+                Some(Lock(None))
+            }
+        }
     }
 
     fn dir(&self, repo: &RepoKey) -> PathBuf {
@@ -108,7 +181,7 @@ impl Mirrors {
     /// as used now.
     pub fn open(&self, repo: &RepoKey) -> Result<GitRepo> {
         let dir = self.dir(repo);
-        let mirror = GitRepo::open_or_init_bare(&dir)?;
+        let mirror = GitRepo::open_or_init_bare(&dir)?.with_limits(self.git.clone());
         // The time on HEAD, which nothing else changes in a mirror. Setting
         // it takes no space. If it fails, the mirror only seems less used.
         let _ = std::fs::File::options()
@@ -553,6 +626,63 @@ mod tests {
         assert!(matches!(e, GitError::NoSpace(_)), "{e:?}");
         FREE.set((200 * MIB, 0));
         mirrors.fetch(&repo("a"), &url(&src), &[&head], None).unwrap();
+    }
+
+    #[test]
+    fn only_one_process_uses_the_mirrors() {
+        let dir = Dir::new("lock");
+        let (a, b) = (dir.mirrors(ROOMY), dir.mirrors(ROOMY));
+        let held = a.lock().unwrap();
+        assert!(b.lock().is_none());
+        drop(held);
+        assert!(b.lock().is_some());
+    }
+
+    /// One that is hardly ever done with the mirrors, and another that wants
+    /// them once in a while: neither may be left waiting.
+    #[test]
+    fn two_that_want_the_mirrors_take_turns() {
+        let dir = Dir::new("turns");
+        let busy = dir.mirrors(ROOMY);
+        let other = busy.clone();
+        let held = busy.lock_in_turn(|| true).unwrap();
+        let waits = std::thread::spawn(move || {
+            let turns = (0..5).filter(|_| {
+                let got = other.lock_in_turn(|| false);
+                std::thread::sleep(Duration::from_millis(5));
+                got.is_some()
+            });
+            turns.count()
+        });
+        let in_line = (0..5000).any(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            busy.try_lock(NEXT).is_none()
+        });
+        assert!(in_line);
+        assert!(busy.lock_in_turn(|| true).is_none(), "gives up when told to");
+        drop(held);
+        // It is not free for a moment from here on, but for the change.
+        let mut turns = 0;
+        while !waits.is_finished() {
+            let held = busy.lock_in_turn(|| false).unwrap();
+            turns += 1;
+            assert!(turns <= 100, "the other gets no turn");
+            std::thread::sleep(Duration::from_millis(10));
+            drop(held);
+        }
+        assert_eq!(waits.join().unwrap(), 5);
+    }
+
+    /// Once someone waits, nobody else gets in first, not even by trying at
+    /// the very moment the mirrors are free.
+    #[test]
+    fn whoever_waits_is_next() {
+        let dir = Dir::new("next");
+        let m = dir.mirrors(ROOMY);
+        let waiting = m.try_lock(NEXT).unwrap();
+        assert!(m.lock().is_none());
+        drop(waiting);
+        assert!(m.lock().is_some());
     }
 
     #[test]

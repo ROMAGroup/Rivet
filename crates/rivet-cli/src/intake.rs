@@ -41,6 +41,8 @@ pub struct IntakeLimits {
     pub body_rate: u32,
     /// How long a client has for its whole request, waiting included.
     pub request: Duration,
+    /// How long open requests have to finish once the server is to stop.
+    pub stop: Duration,
     /// Whether the client's address is in `Fly-Client-IP`. Only true behind
     /// Fly's proxy, which sets it: anywhere else the client writes it.
     pub behind_fly: bool,
@@ -59,6 +61,7 @@ impl Default for IntakeLimits {
             body_grace: Duration::from_secs(5),
             body_rate: 64 * 1024,
             request: Duration::from_secs(30),
+            stop: crate::serve::STOP_GRACE,
             behind_fly: false,
         }
     }
@@ -218,10 +221,7 @@ impl Gate {
     /// out at its next read. It gets no answer, so the log says so: it may
     /// have been a delivery.
     fn close(&self, s: &mut State, id: u64, now: Instant) {
-        let Some(c) = s.conns.remove(&id) else { return };
-        if let Some(sock) = c.sock {
-            let _ = sock.shutdown(Shutdown::Both);
-        }
+        let Some(c) = s.cut_off(id) else { return };
         if self.made_way.add(Some(c.client), now) {
             let (client, stage, open_ms) = (c.client, c.stage, now.saturating_duration_since(c.since).as_millis());
             tracing::warn!(%client, ?stage, open_ms, "closed a connection to make room");
@@ -362,6 +362,21 @@ impl Gate {
         too_many
     }
 
+    /// How many connections are open.
+    pub(crate) fn open(&self) -> usize {
+        self.lock().conns.len()
+    }
+
+    /// Closes every connection that has not sent all of its request, and
+    /// returns how many.
+    pub(crate) fn close_unfinished(&self) -> usize {
+        let mut s = self.lock();
+        let ids: Vec<u64> = s.conns.iter().filter(|(_, c)| c.stage != Stage::Answering).map(|(id, _)| *id).collect();
+        let closed = ids.into_iter().filter_map(|id| s.cut_off(id)).count();
+        self.changed.notify_all();
+        closed
+    }
+
     /// Who a connection is from, for the log.
     pub(crate) fn client_of(&self, id: u64) -> Option<IpAddr> {
         self.lock().conns.get(&id).map(|c| c.client)
@@ -369,6 +384,15 @@ impl Gate {
 }
 
 impl State {
+    /// Ends a connection from under its thread.
+    fn cut_off(&mut self, id: u64) -> Option<Conn> {
+        let c = self.conns.remove(&id)?;
+        if let Some(sock) = &c.sock {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+        Some(c)
+    }
+
     fn set(&mut self, id: u64, stage: Stage) -> bool {
         self.conns.get_mut(&id).map(|c| c.stage = stage).is_some()
     }

@@ -60,7 +60,7 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
 | `rivet-store` | SQLite (WAL): event log and work queue, repositories, change requests, analysis cache, passports |
 | `rivet-index` | Git reading via the `git` CLI, language detection, manifests, per-file extraction, diff, Change Graph |
 | `rivet-passport` | Computes and renders the Change Passport |
-| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `index`, `passport`, `flow`, `mcp` |
+| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `make-room`, `index`, `passport`, `flow`, `mcp` |
 
 ### Event flow
 1. `rivet serve` checks size (25 MB, GitHub's limit), headers and the
@@ -68,9 +68,10 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    ("Intake under attack" below).
 2. The delivery is inserted under `UNIQUE(provider, delivery_id)`. A repeat
    delivery answers `200` and is not queued again.
-3. `rivet worker` claims the oldest ready event with a lease. A crashed
-   worker's lease expires and the event is retried; after six claims it is
-   parked as dead, however each one ended.
+3. `rivet worker` claims the oldest ready event with a lease of 10 minutes.
+   Only the holder of a lease can finish the event. After six claims it is
+   parked as dead, however each one ended, except those that were put back
+   ("What does not use an attempt" below).
 4. The payload is normalized. Malformed or unsupported events complete with
    a recorded outcome; they are not retried forever.
 5. A change-request state is applied only if its `(updated_at, delivery seq)`
@@ -81,6 +82,7 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    Publishing before saving means a failed publish is retried.
 7. Failures back off exponentially (5 s doubling to 15 min, 6 attempts),
    then the event is marked `dead`. `rivet requeue-dead` retries them.
+   Failures that say nothing about the event are different: see below.
 8. A `check_run` or `status` delivery stores that check's latest state
    for its commit (ordered like change requests, so a late "running"
    report never undoes a finished one). Rivet's own check run is ignored.
@@ -99,6 +101,46 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    sends `pull_request` `synchronize`, which re-analyses it.
 10. `rivet reconcile` lists open pull requests through the API and applies
    them, to recover from deliveries missed while Rivet was down.
+
+### What does not use an attempt
+- **GitHub is away.** A network error, a 5xx, or a 403 or 429 that is a rate
+  limit puts the event back. Who waits, and how long, depends on what is wrong:
+
+  | What | Who waits | How long |
+  |------|-----------|----------|
+  | GitHub fails, and also when asked about the App itself | everyone, and no event is tried | 5 s doubling to 5 min, then it is asked again |
+  | A limit | everyone | as long as GitHub asks, at most 65 min |
+  | The hourly limit of one installation | its repositories | the same |
+  | GitHub fails for this repository | its events | 5 s doubling to 15 min |
+
+  A repository's events wait together and one of them is tried when the time is
+  over, so however many there are, the others go on as if it was not there.
+  After an event has waited a day for its own repository, failures count again.
+- **No disk space**: see "Disk space".
+- **Rivet stops.** On SIGTERM the worker takes no new event and has 20 seconds
+  (`RIVET_STOP_SECONDS`) for the one it is on; Git gets 5 of them. Then the
+  event is put back. `rivet serve` refuses new connections and gives open
+  requests 12 seconds.
+
+A worker that crashed does use one, since the event may be the reason. One
+worker runs per database (`<db>.worker.lock`): at its start it takes back what
+the last one held, with the usual delay, instead of waiting for the lease.
+`rivet reconcile` may run beside it. The two take turns with the mirrors:
+whoever waits for them (`mirrors.lock`) holds the place of the next in line
+(`mirrors.next`), so neither can go twice in a row.
+
+### Time for one change
+What a pull request costs is up to its author, so:
+- All Git processes and the analysis for one event have 5 minutes together,
+  and one Git process never has more. Git is stopped with all the processes it
+  started. A server that sends under 1000 bytes a second for a minute is given
+  up on sooner, and that is GitHub's trouble, not the change's.
+- A head that takes too long a second time is answered for good: the check run
+  and the passport say `took-too-long`, and a new push is tried again. A base
+  branch is not indexed ahead when it takes too long once: that only saves time.
+- After an event that took over 30 seconds, its repository rests for as long as
+  it took. So one repository gets at most half of the worker's time while
+  others wait.
 
 ### Intake under attack
 Whether a request comes from GitHub is known only once its whole body is
@@ -319,8 +361,7 @@ one append.
 SQLite tables (see `crates/rivet-store/src/migrations`): `events` (log and
 queue), `repositories`, `change_requests`, `analysis_cache`, `passports`,
 `ci_checks`, `ci_runs`, `pushes`, `flow_marks`, `work_results`.
-One database per deployment. One worker process per data directory: Git
-mirrors are not locked against a second worker.
+One database and one worker per deployment; a second worker refuses to start.
 
 ## Security
 - The App private key and webhook secret are read from files or env vars,

@@ -5,10 +5,13 @@ use rivet_cli::{flow, intake, local, mcp, serve, worker};
 use rivet_core::repo::RepoKey;
 use rivet_github::app::{AppClient, AppConfig, webhook_secret_from_lookup};
 use rivet_index::disk::DiskLimits;
+use rivet_store::Store;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::TryLockError;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const USAGE: &str = "\
 rivet: engineering intelligence for change requests
@@ -97,6 +100,51 @@ fn github_forge(publish: bool) -> Result<worker::GithubForge> {
     })
 }
 
+/// How long the worker has to finish its event once told to stop, in
+/// seconds. Git gets 5 of them; Fly kills the Machine after 30.
+fn stop_grace(setting: Option<String>) -> Result<Duration> {
+    let Some(text) = setting else { return Ok(Duration::from_secs(20)) };
+    let seconds = text.trim().parse().ok().filter(|s| (1..=3600).contains(s));
+    Ok(Duration::from_secs(seconds.context("RIVET_STOP_SECONDS must be a whole number from 1 to 3600")?))
+}
+
+/// Runs `then`, on a thread of its own, when the process is told to stop.
+fn on_stop_signal(then: impl FnOnce() + Send + 'static) -> Result<()> {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT]).context("cannot listen for signals")?;
+    std::thread::spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            tracing::info!(signal, "stopping");
+            then();
+        }
+    });
+    Ok(())
+}
+
+/// Makes this the only worker on the database until the result is dropped,
+/// and takes back what the one before it did not finish. An error only when
+/// another one runs: anything else that goes wrong here costs no more than
+/// waiting for the leases to run out.
+fn only_worker(db: &Path, store: &mut Store, cfg: &worker::WorkerConfig) -> Result<Option<std::fs::File>> {
+    let mut path = db.as_os_str().to_owned();
+    path.push(".worker.lock");
+    let locked = std::fs::File::options().create(true).append(true).open(&path).map(|f| (f.try_lock(), f));
+    let lock = match locked {
+        Ok((Ok(()), file)) => file,
+        Ok((Err(TryLockError::WouldBlock), _)) => bail!("another rivet worker is running on this database"),
+        Ok((Err(TryLockError::Error(e)), _)) | Err(e) => {
+            tracing::warn!(error = %e, "cannot tell whether this is the only worker");
+            return Ok(None);
+        }
+    };
+    match store.take_back_leases(rivet_store::now_ms(), cfg.retry) {
+        Ok(0) => {}
+        Ok(events) => tracing::warn!(events, "took back what the last worker did not finish"),
+        Err(e) => tracing::warn!(error = %e, "could not take back what the last worker did not finish"),
+    }
+    Ok(Some(lock))
+}
+
 /// Whether Fly's proxy says who a client is. Anything but a clear answer is
 /// an error: a wrong yes lets clients choose their own address.
 fn behind_fly(setting: Option<String>) -> Result<bool> {
@@ -147,6 +195,9 @@ fn main() -> Result<()> {
             let a = Args::parse(rest, &[])?;
             let cfg = serve::ServeConfig { db: a.path("db")?, threads: a.num("threads", 8)? };
             let secret = webhook_secret_from_lookup(|k| std::env::var(k).ok())?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let told = stop.clone();
+            on_stop_signal(move || told.store(true, Ordering::Relaxed))?;
             serve::run_with(
                 &cfg,
                 intake::IntakeLimits {
@@ -155,15 +206,23 @@ fn main() -> Result<()> {
                 },
                 a.opt("addr").unwrap_or("127.0.0.1:8080"),
                 secret,
-                Arc::new(AtomicBool::new(false)),
+                stop,
                 |_| {},
             )?;
         }
         "worker" => {
             let a = Args::parse(rest, &["once", "no-publish"])?;
-            let mut store = rivet_store::Store::open(&a.path("db")?)?;
+            let db = a.path("db")?;
+            let mut store = Store::open(&db)?;
             let forge = github_forge(!a.flag("no-publish"))?;
             let cfg = worker_config(&a)?;
+            let _only = only_worker(&db, &mut store, &cfg)?;
+            let (shift, path) = (cfg.shift.clone(), db.clone());
+            let grace = stop_grace(std::env::var("RIVET_STOP_SECONDS").ok())?;
+            on_stop_signal(move || {
+                worker::stop_within(&shift, &path, grace);
+                std::process::exit(0);
+            })?;
             let poll = std::time::Duration::from_millis(a.num("poll-ms", 1000)?);
             if a.flag("once") {
                 println!("processed {} event(s)", worker::drain(&mut store, &forge, &cfg)?);
@@ -173,7 +232,7 @@ fn main() -> Result<()> {
         }
         "reconcile" => {
             let a = Args::parse(rest, &["no-publish"])?;
-            let store = rivet_store::Store::open(&a.path("db")?)?;
+            let store = Store::open(&a.path("db")?)?;
             let repo = RepoKey::parse(a.req("repo")?)?;
             let forge = github_forge(!a.flag("no-publish"))?;
             let cfg = worker_config(&a)?;
@@ -186,12 +245,12 @@ fn main() -> Result<()> {
         }
         "status" => {
             let a = Args::parse(rest, &[])?;
-            let store = rivet_store::Store::open(&a.path("db")?)?;
+            let store = Store::open(&a.path("db")?)?;
             println!("{}", serde_json::to_string_pretty(&store.queue_counts()?)?);
         }
         "requeue-dead" => {
             let a = Args::parse(rest, &[])?;
-            let store = rivet_store::Store::open(&a.path("db")?)?;
+            let store = Store::open(&a.path("db")?)?;
             println!("requeued {} event(s)", store.requeue_dead()?);
         }
         "index" => {
@@ -213,7 +272,7 @@ fn main() -> Result<()> {
         }
         "flow" => {
             let a = Args::parse(rest, &["markdown"])?;
-            let store = rivet_store::Store::open(&a.path("db")?)?;
+            let store = Store::open(&a.path("db")?)?;
             let r = flow::report(&store, &RepoKey::parse(a.req("repo")?)?)?;
             if a.flag("markdown") {
                 print!("{}", flow::render_markdown(&r));
@@ -229,7 +288,7 @@ fn main() -> Result<()> {
             if !db.is_file() {
                 bail!("no Rivet database at {}; point --db at the worker's database", db.display());
             }
-            let store = rivet_store::Store::open(&db)?;
+            let store = Store::open(&db)?;
             mcp::serve(&store, std::io::stdin().lock(), std::io::stdout().lock())?;
         }
         other => bail!("unknown command {other:?}\n\n{USAGE}"),
@@ -239,7 +298,18 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::behind_fly;
+    use super::{behind_fly, stop_grace};
+    use std::time::Duration;
+
+    #[test]
+    fn the_time_to_stop_is_a_number_of_seconds() {
+        let set = |v: &str| stop_grace(Some(v.to_string()));
+        assert_eq!(stop_grace(None).unwrap(), Duration::from_secs(20));
+        assert_eq!(set(" 3 ").unwrap(), Duration::from_secs(3));
+        for bad in ["", "0", "-1", "1.5", "3601", "soon"] {
+            assert!(set(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn only_a_clear_yes_trusts_flys_header() {

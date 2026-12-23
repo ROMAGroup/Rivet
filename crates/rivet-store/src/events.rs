@@ -6,7 +6,7 @@
 //! when the lease runs out. Failures retry with backoff, then go `dead`
 //! for an operator to look at; nothing is dropped silently.
 
-use crate::{Result, Store};
+use crate::{Result, Store, StoreError};
 use rivet_core::Provider;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -38,11 +38,26 @@ pub struct Appended {
     pub body_differs: bool,
 }
 
+/// A worker's hold on an event. It is over once the event was handed out
+/// again, taken back or finished: what the worker then says of it no longer
+/// counts ([`StoreError::LeaseLost`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lease {
+    seq: i64,
+    attempts: u32,
+    until_ms: i64,
+}
+
+/// The row a [`Lease`] is on, for as long as it holds.
+const HELD: &str = "seq = ?1 AND state = 'processing' AND attempts = ?2 AND lease_until_ms = ?3";
+
 /// An event a worker holds a lease on.
 #[derive(Debug, Clone)]
 pub struct ClaimedEvent {
     /// Log position.
     pub seq: i64,
+    /// What to finish it with.
+    pub lease: Lease,
     /// Provider.
     pub provider: Provider,
     /// Event type.
@@ -56,6 +71,22 @@ pub struct ClaimedEvent {
     /// When it arrived, Unix milliseconds.
     pub received_at_ms: i64,
 }
+
+/// What [`Store::claim_next_unless`] found.
+#[derive(Debug, Clone)]
+pub enum Claim {
+    /// An event, now leased.
+    Event(Box<ClaimedEvent>),
+    /// Only events that have to wait, so far: ask again for the rest.
+    More,
+    /// No event is ready.
+    None,
+}
+
+/// Events passed over in one transaction, and bytes of their bodies: it
+/// holds the lock that storing a delivery needs too.
+const PASSED_AT_ONCE: usize = 200;
+const PASSED_BYTES: usize = 4 * 1024 * 1024;
 
 /// When failed events are retried.
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +102,14 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         RetryPolicy { max_attempts: 6, base_delay_ms: 5_000, max_delay_ms: 15 * 60_000 }
+    }
+}
+
+impl RetryPolicy {
+    /// How long after its nth claim failed an event is tried again.
+    fn delay_ms(&self, attempts: u32) -> i64 {
+        let shift = attempts.saturating_sub(1).min(30);
+        self.base_delay_ms.saturating_mul(1i64 << shift).min(self.max_delay_ms)
     }
 }
 
@@ -117,6 +156,23 @@ impl Store {
     /// ran out is ready again; one that has used all its attempts that way
     /// goes dead instead of being handed out forever.
     pub fn claim_next(&mut self, now_ms: i64, lease_ms: i64, policy: RetryPolicy) -> Result<Option<ClaimedEvent>> {
+        match self.claim_next_unless(now_ms, lease_ms, policy, |_| None)? {
+            Claim::Event(e) => Ok(Some(*e)),
+            Claim::None | Claim::More => Ok(None),
+        }
+    }
+
+    /// As [`Store::claim_next`], but passes over events that have to wait.
+    /// `wait_until` sees a ready event's body and says until when, if it
+    /// does. The event is then ready again at that time, as if it had not
+    /// been looked at: it uses no attempt.
+    pub fn claim_next_unless(
+        &mut self,
+        now_ms: i64,
+        lease_ms: i64,
+        policy: RetryPolicy,
+        mut wait_until: impl FnMut(&[u8]) -> Option<i64>,
+    ) -> Result<Claim> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE events SET state = 'dead', lease_until_ms = NULL,
@@ -124,82 +180,116 @@ impl Store {
              WHERE state = 'processing' AND lease_until_ms < ?1 AND attempts >= ?2",
             params![now_ms, policy.max_attempts],
         )?;
-        let claimed = tx
-            .query_row(
-                "UPDATE events SET state = 'processing', attempts = attempts + 1, lease_until_ms = ?2
-                 WHERE seq = (SELECT seq FROM events
-                              WHERE (state = 'pending' AND available_at_ms <= ?1)
-                                 OR (state = 'processing' AND lease_until_ms < ?1)
-                              ORDER BY seq LIMIT 1)
-                 RETURNING seq, provider, kind, delivery_id, payload, attempts, received_at_ms",
-                params![now_ms, now_ms + lease_ms],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<Vec<u8>>>(4)?,
-                        r.get::<_, u32>(5)?,
-                        r.get::<_, i64>(6)?,
-                    ))
-                },
-            )
-            .optional()?;
+        let (mut passed, mut bytes) = (0, 0);
+        let claimed = loop {
+            // Deliveries are stored between two of these transactions.
+            if passed >= PASSED_AT_ONCE || bytes >= PASSED_BYTES {
+                tx.commit()?;
+                return Ok(Claim::More);
+            }
+            let next = tx
+                .query_row(
+                    "SELECT seq, provider, kind, delivery_id, payload, attempts, received_at_ms FROM events
+                     WHERE seq = (SELECT seq FROM events
+                                  WHERE (state = 'pending' AND available_at_ms <= ?1)
+                                     OR (state = 'processing' AND lease_until_ms < ?1)
+                                  ORDER BY seq LIMIT 1)",
+                    [now_ms],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<Vec<u8>>>(4)?.unwrap_or_default(),
+                            r.get::<_, u32>(5)?,
+                            r.get::<_, i64>(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some(next) = next else { break None };
+            let (seq, payload) = (next.0, &next.4);
+            let Some(at) = wait_until(payload) else {
+                tx.execute(
+                    "UPDATE events SET state = 'processing', attempts = attempts + 1, lease_until_ms = ?2 WHERE seq = ?1",
+                    params![seq, now_ms + lease_ms],
+                )?;
+                break Some(next);
+            };
+            (passed, bytes) = (passed + 1, bytes + payload.len());
+            tx.execute(
+                "UPDATE events SET state = 'pending', lease_until_ms = NULL, available_at_ms = ?2 WHERE seq = ?1",
+                params![seq, at.max(now_ms + 1)], // or it would be the next one again
+            )?;
+        };
         tx.commit()?;
-        let Some((seq, provider, kind, delivery_id, payload, attempts, received_at_ms)) = claimed else {
-            return Ok(None);
+        let Some((seq, provider, kind, delivery_id, payload, before, received_at_ms)) = claimed else {
+            return Ok(Claim::None);
         };
         let provider = Provider::parse(&provider)
             .ok_or_else(|| crate::StoreError::Corrupt(format!("event {seq} has unknown provider {provider:?}")))?;
-        let payload = payload.unwrap_or_default();
-        Ok(Some(ClaimedEvent { seq, provider, kind, delivery_id, payload, attempts, received_at_ms }))
+        let attempts = before + 1;
+        let lease = Lease { seq, attempts, until_ms: now_ms + lease_ms };
+        let event = ClaimedEvent { seq, lease, provider, kind, delivery_id, payload, attempts, received_at_ms };
+        Ok(Claim::Event(Box::new(event)))
+    }
+
+    /// Changes a claimed event, unless its lease is over. `more` are the
+    /// values of `set` from `?4` on.
+    fn end_lease(&self, lease: Lease, set: &str, more: [&dyn rusqlite::ToSql; 2]) -> Result<()> {
+        let sql = format!("UPDATE events SET lease_until_ms = NULL, {set} WHERE {HELD}");
+        let changed = self.conn.execute(&sql, params![lease.seq, lease.attempts, lease.until_ms, more[0], more[1]])?;
+        if changed == 0 { Err(StoreError::LeaseLost(lease.seq)) } else { Ok(()) }
     }
 
     /// Marks a claimed event processed, recording a short outcome.
-    pub fn complete(&self, seq: i64, outcome: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE events SET state = 'done', lease_until_ms = NULL, outcome = ?2, last_error = NULL WHERE seq = ?1",
-            params![seq, outcome],
-        )?;
-        Ok(())
+    pub fn complete(&self, lease: Lease, outcome: &str) -> Result<()> {
+        self.end_lease(lease, "state = 'done', outcome = ?4, last_error = ?5", [&outcome, &None::<String>])
     }
 
     /// Records a failure: retry later with backoff, or dead when out of
     /// attempts.
-    pub fn fail(&self, seq: i64, error: &str, now_ms: i64, policy: RetryPolicy) -> Result<FailOutcome> {
-        let attempts: u32 = self.conn.query_row("SELECT attempts FROM events WHERE seq = ?1", [seq], |r| r.get(0))?;
+    pub fn fail(&self, lease: Lease, error: &str, now_ms: i64, policy: RetryPolicy) -> Result<FailOutcome> {
         let error: String = error.chars().take(2000).collect();
-        if attempts >= policy.max_attempts {
-            self.conn.execute(
-                "UPDATE events SET state = 'dead', lease_until_ms = NULL, last_error = ?2 WHERE seq = ?1",
-                params![seq, error],
-            )?;
+        if lease.attempts >= policy.max_attempts {
+            self.end_lease(lease, "state = 'dead', last_error = ?4, outcome = ?5", [&error, &None::<String>])?;
             return Ok(FailOutcome::Dead);
         }
-        let shift = attempts.saturating_sub(1).min(30);
-        let delay = policy.base_delay_ms.saturating_mul(1i64 << shift).min(policy.max_delay_ms);
-        let at = now_ms + delay;
-        self.conn.execute(
-            "UPDATE events SET state = 'pending', lease_until_ms = NULL, last_error = ?2, available_at_ms = ?3
-             WHERE seq = ?1",
-            params![seq, error, at],
-        )?;
+        let at = now_ms + policy.delay_ms(lease.attempts);
+        self.end_lease(lease, "state = 'pending', last_error = ?4, available_at_ms = ?5", [&error, &at])?;
         Ok(FailOutcome::RetryAt(at))
     }
 
     /// Puts a claimed event back, to be claimed again from `at_ms` on, as if
     /// it had not been: this claim does not count as an attempt. For when
     /// something other than the event stood in the way.
-    pub fn put_back(&self, seq: i64, why: &str, at_ms: i64) -> Result<()> {
+    pub fn put_back(&self, lease: Lease, why: &str, at_ms: i64) -> Result<()> {
         let why: String = why.chars().take(2000).collect();
-        self.conn.execute(
-            "UPDATE events SET state = 'pending', attempts = MAX(attempts - 1, 0), lease_until_ms = NULL,
-                 last_error = ?2, available_at_ms = ?3
-             WHERE seq = ?1",
-            params![seq, why, at_ms],
-        )?;
-        Ok(())
+        let set = "state = 'pending', attempts = MAX(attempts - 1, 0), last_error = ?4, available_at_ms = ?5";
+        self.end_lease(lease, set, [&why, &at_ms])
+    }
+
+    /// Ends every lease at once, for the only worker when it starts: whoever
+    /// held them is gone. Their claims count as attempts and are retried
+    /// with the usual delay, since the event may be what stopped the worker.
+    pub fn take_back_leases(&mut self, now_ms: i64, policy: RetryPolicy) -> Result<usize> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let held: Vec<(i64, u32)> = tx
+            .prepare("SELECT seq, attempts FROM events WHERE state = 'processing'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (seq, attempts) in &held {
+            let dead = *attempts >= policy.max_attempts;
+            tx.execute(
+                "UPDATE events SET state = ?2, lease_until_ms = NULL, available_at_ms = ?3,
+                     last_error = COALESCE(last_error, 'the worker stopped while processing it')
+                 WHERE seq = ?1",
+                params![seq, if dead { "dead" } else { "pending" }, now_ms + policy.delay_ms(*attempts)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(held.len())
     }
 
     /// Puts dead events back in the queue, for an operator after a fix.
@@ -271,10 +361,57 @@ mod tests {
         let second = store.claim_next(10, 1_000, POLICY).unwrap().unwrap();
         assert_eq!(second.delivery_id, "b");
         assert!(store.claim_next(10, 1_000, POLICY).unwrap().is_none(), "both are leased");
-        store.complete(first.seq, "ok").unwrap();
+        store.complete(first.lease, "ok").unwrap();
         // b's worker vanished: after the lease it is handed out again.
         let again = store.claim_next(2_000, 1_000, POLICY).unwrap().unwrap();
         assert_eq!((again.delivery_id.as_str(), again.attempts), ("b", 2));
+    }
+
+    /// What has to wait is passed over, however much of it there is, and
+    /// comes back at its time, in its order, with no attempt used.
+    #[test]
+    fn events_that_have_to_wait_are_passed_over() {
+        let mut store = Store::open_in_memory().unwrap();
+        for i in 0..450 {
+            store.append_event(&ev(&format!("w{i}"), b"wait")).unwrap();
+        }
+        store.append_event(&ev("go", b"go")).unwrap();
+        let wait = |until: i64| move |body: &[u8]| (body == b"wait").then_some(until);
+        let mut asked = 0;
+        let got = loop {
+            asked += 1;
+            match store.claim_next_unless(10, 50, POLICY, wait(100)).unwrap() {
+                Claim::Event(e) => break e.delivery_id,
+                Claim::More => {}
+                Claim::None => panic!("the last one is ready"),
+            }
+        };
+        assert_eq!((got.as_str(), asked), ("go", 3), "a transaction ends after {PASSED_AT_ONCE}");
+        assert!(
+            matches!(store.claim_next_unless(99, 50, POLICY, |_| None).unwrap(), Claim::Event(e) if e.delivery_id == "go")
+        );
+        for i in 0..3 {
+            let e = store.claim_next(100, 50, POLICY).unwrap().unwrap();
+            assert_eq!((e.delivery_id, e.attempts), (format!("w{i}"), 1));
+        }
+        // A time that has passed can't make it the next one again and again.
+        let mut store = Store::open_in_memory().unwrap();
+        store.append_event(&ev("w", b"wait")).unwrap();
+        assert!(matches!(store.claim_next_unless(100, 50, POLICY, wait(0)).unwrap(), Claim::None));
+    }
+
+    #[test]
+    fn a_transaction_ends_after_a_few_large_bodies() {
+        let mut store = Store::open_in_memory().unwrap();
+        for i in 0..3 {
+            store.append_event(&ev(&format!("w{i}"), &vec![b' '; PASSED_BYTES])).unwrap();
+        }
+        let mut seen = 0;
+        let claimed = store.claim_next_unless(1, 50, POLICY, |_| {
+            seen += 1;
+            Some(9)
+        });
+        assert!(matches!(claimed.unwrap(), Claim::More) && seen == 1, "{seen}");
     }
 
     #[test]
@@ -285,7 +422,7 @@ mod tests {
         let mut delays = vec![];
         loop {
             let c = store.claim_next(now, 50, POLICY).unwrap().expect("ready");
-            match store.fail(c.seq, "boom", now, POLICY).unwrap() {
+            match store.fail(c.lease, "boom", now, POLICY).unwrap() {
                 FailOutcome::RetryAt(at) => {
                     assert!(store.claim_next(at - 1, 50, POLICY).unwrap().is_none(), "not before backoff");
                     delays.push(at - now);
@@ -300,6 +437,61 @@ mod tests {
         assert!(store.claim_next(now, 50, POLICY).unwrap().is_some());
     }
 
+    /// A's lease ran out and B took over. Nothing A still says may touch what
+    /// B does or did: a finished event would run again.
+    #[test]
+    fn a_worker_whose_lease_is_over_changes_nothing() {
+        let late = |store: &Store, a: Lease| {
+            let all = [
+                store.complete(a, "late").err(),
+                store.fail(a, "late", 0, POLICY).err(),
+                store.put_back(a, "late", 0).err(),
+            ];
+            all.into_iter().for_each(|e| assert!(matches!(e, Some(StoreError::LeaseLost(1))), "{e:?}"));
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        store.append_event(&ev("a", b"{}")).unwrap();
+        let a = store.claim_next(0, 10, POLICY).unwrap().unwrap().lease;
+        let b = store.claim_next(20, 10, POLICY).unwrap().unwrap().lease;
+        late(&store, a);
+        store.complete(b, "ok").unwrap();
+        late(&store, a);
+        late(&store, b);
+        assert_eq!(store.queue_counts().unwrap().done, 1);
+        // Put back, it is claimed as the same attempt again: still another
+        // lease.
+        store.append_event(&ev("b", b"{}")).unwrap();
+        let first = store.claim_next(30, 10, POLICY).unwrap().unwrap().lease;
+        store.put_back(first, "no room", 31).unwrap();
+        let second = store.claim_next(31, 10, POLICY).unwrap().unwrap().lease;
+        assert_eq!(second.attempts, first.attempts);
+        assert!(store.complete(first, "late").is_err());
+        store.complete(second, "ok").unwrap();
+    }
+
+    #[test]
+    fn a_new_worker_takes_back_what_the_last_one_held() {
+        let mut store = Store::open_in_memory().unwrap();
+        for id in ["a", "b", "waiting"] {
+            store.append_event(&ev(id, b"{}")).unwrap();
+        }
+        let hour = 3_600_000;
+        let a = store.claim_next(0, hour, POLICY).unwrap().unwrap().lease;
+        let b = store.claim_next(0, hour, POLICY).unwrap().unwrap().lease;
+        store.complete(b, "ok").unwrap();
+        assert_eq!(store.take_back_leases(5, POLICY).unwrap(), 1);
+        assert!(store.complete(a, "late").is_err(), "its lease is over");
+        assert_eq!(store.claim_next(5, hour, POLICY).unwrap().unwrap().delivery_id, "waiting", "others go first");
+        // One that stops every worker is not handed out forever.
+        let mut now = 5;
+        for attempt in 2..=POLICY.max_attempts {
+            now += 1_000;
+            assert_eq!(store.claim_next(now, hour, POLICY).unwrap().unwrap().attempts, attempt);
+            store.take_back_leases(now, POLICY).unwrap();
+        }
+        assert_eq!(store.queue_counts().unwrap().dead, 1);
+    }
+
     #[test]
     fn an_event_put_back_has_not_used_an_attempt() {
         let mut store = Store::open_in_memory().unwrap();
@@ -307,7 +499,7 @@ mod tests {
         for now in 0..10 {
             let c = store.claim_next(now, 50, POLICY).unwrap().expect("ready again");
             assert_eq!((c.attempts, c.received_at_ms), (1, 1));
-            store.put_back(c.seq, "no room", now + 1).unwrap();
+            store.put_back(c.lease, "no room", now + 1).unwrap();
             assert!(store.claim_next(now, 50, POLICY).unwrap().is_none(), "not before its time");
         }
         assert_eq!(store.queue_counts().unwrap().pending, 1);
@@ -354,7 +546,7 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         store.append_event(&ev("a", b"{}")).unwrap();
         let c = store.claim_next(0, 10, POLICY).unwrap().unwrap();
-        store.complete(c.seq, "ok").unwrap();
+        store.complete(c.lease, "ok").unwrap();
         assert_eq!(store.prune_payloads(5).unwrap(), 1);
         assert!(store.append_event(&ev("a", b"{}")).unwrap().duplicate);
     }

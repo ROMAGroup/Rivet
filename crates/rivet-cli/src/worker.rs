@@ -6,23 +6,29 @@
 //! that head already saved, and skips. Expensive work happens here, never
 //! on the webhook request path.
 
+use crate::holds::{FIRST_WAIT, Holds, MOST_WAIT, Who, doubled, ms};
 use anyhow::{Context, Result};
 use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiResult, DomainEvent};
 use rivet_core::passport::{ChangePassport, ChangedSymbol, PassportStats};
 use rivet_core::repo::RepoKey;
-use rivet_github::app::{AppClient, CheckRun};
+use rivet_github::app::{AppClient, CheckRun, GithubError, Outage, Whose};
+use rivet_github::webhook::Source;
 use rivet_index::disk::{DiskLimits, Mirrors};
 use rivet_index::git::{GitError, GitRepo};
 use rivet_index::mirror::FetchAuth;
-use rivet_index::{Comparison, IndexOptions, compare, index_commit};
+use rivet_index::process::{LONGEST, Limits, STALLED, Stop};
+use rivet_index::{Comparison, IndexError, IndexOptions, compare, index_commit};
 use rivet_passport::{
-    CiSample, FailureFacts, OpenChange, PassportInput, PassportOptions, apply_ci, apply_ci_history, ci_not_passed,
-    compute, counts_are_minimum, explain_failures, is_not_fetched, not_fetched, render_markdown,
+    CiSample, FailureFacts, GaveUp, OpenChange, PassportInput, PassportOptions, apply_ci, apply_ci_history,
+    ci_not_passed, compute, counts_are_minimum, explain_failures, gave_up, render_markdown,
 };
 use rivet_store::Store;
-use rivet_store::{ApplyOutcome, ClaimedEvent, FailOutcome, RetryPolicy, StoreError};
-use std::path::PathBuf;
-use std::time::Duration;
+use rivet_store::{ApplyOutcome, Claim, ClaimedEvent, FailOutcome, Lease, RetryPolicy, StoreError};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Name of the check run Rivet publishes.
 pub const CHECK_NAME: &str = "Rivet: Change Passport";
@@ -36,6 +42,11 @@ pub trait Forge {
     fn fetch_auth(&self, installation: Option<u64>, repo: &RepoKey) -> Result<Option<FetchAuth>>;
     /// Publishes a check run; returns its id when one was created.
     fn publish(&self, installation: Option<u64>, repo: &RepoKey, run: &CheckRun) -> Result<Option<u64>>;
+    /// What is wrong with the forge as a whole, asked in a way that has to
+    /// do with no repository. `None` when it answers.
+    fn outage(&self) -> Option<Outage> {
+        None
+    }
 }
 
 /// GitHub through the RivetGA App.
@@ -73,6 +84,10 @@ impl Forge for GithubForge {
         let token = self.client.installation_token(id, repo)?;
         Ok(Some(self.client.create_check_run(&token, repo, run)?))
     }
+
+    fn outage(&self) -> Option<Outage> {
+        self.client.outage()
+    }
 }
 
 /// Worker settings.
@@ -80,8 +95,19 @@ impl Forge for GithubForge {
 pub struct WorkerConfig {
     /// Directory for repository mirrors.
     pub data_dir: PathBuf,
-    /// How long a claimed event is reserved before another worker may take it.
+    /// How long a claimed event is reserved before another worker may take
+    /// it. Well over `work`, to leave time for GitHub's answers.
     pub lease: Duration,
+    /// Longest that one event's Git processes and analysis may take
+    /// together.
+    pub work: Duration,
+    /// Longest that one Git process may take.
+    pub git: Duration,
+    /// How long the Git host may send next to nothing.
+    pub stalled: Duration,
+    /// An event that takes longer than this makes its repository rest for
+    /// as long as it took.
+    pub long: Duration,
     /// Retry schedule.
     pub retry: RetryPolicy,
     /// Indexing limits.
@@ -93,7 +119,79 @@ pub struct WorkerConfig {
     /// How long to leave the database alone after a write found the volume
     /// full.
     pub full_pause: Duration,
+    /// How long an event waits for GitHub to answer again, counted from its
+    /// arrival, before failures count as attempts.
+    pub patience: Duration,
+    /// The time, in Unix milliseconds.
+    pub clock: fn() -> i64,
+    /// What the worker is doing, and whether it was asked to stop.
+    pub shift: Arc<Shift>,
 }
+
+/// What a running worker is doing, for whoever has to stop it.
+#[derive(Debug, Default)]
+pub struct Shift {
+    /// Asks the worker to stop.
+    pub stop: Arc<Stop>,
+    /// The event being worked on.
+    event: Mutex<Option<Lease>>,
+    /// How often GitHub has not answered since it last did. Until it does,
+    /// no event is tried.
+    outages: AtomicU32,
+    /// Repositories and installations left alone.
+    holds: Mutex<Holds>,
+    /// Whether GitHub answered for the event being worked on.
+    answered: AtomicBool,
+    /// Heads of change requests that took too long once.
+    slow: Mutex<HashSet<String>>,
+}
+
+/// Slow heads remembered. Past this all are forgotten, and get another try.
+const SLOW_REMEMBERED: usize = 1000;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Shift {
+    fn set_event(&self, lease: Option<Lease>) {
+        *lock(&self.event) = lease;
+    }
+
+    /// Notes that a head took too long. True when it had before.
+    fn is_slow_again(&self, state: &ChangeRequestState) -> bool {
+        let mut slow = lock(&self.slow);
+        if slow.len() >= SLOW_REMEMBERED {
+            slow.clear();
+        }
+        !slow.insert(format!("{}#{}@{}", state.repo, state.number, state.head_sha))
+    }
+
+    /// Gives back the event being worked on, for a process that is about to
+    /// end without waiting for it. Whatever the worker still says about it is
+    /// too late from then on. True when there was one.
+    pub fn give_back(&self, db: &Path) -> Result<bool> {
+        let lease = *lock(&self.event);
+        let Some(lease) = lease else { return Ok(false) };
+        match Store::open(db)?.put_back(lease, STOPPING, rivet_store::now_ms()) {
+            Err(StoreError::LeaseLost(_)) => Ok(false), // finished just now
+            done => Ok(done.map(|()| true)?),
+        }
+    }
+}
+
+/// Asks the worker to stop, and gives its event back if that takes longer
+/// than `grace`: then the process has to end.
+pub fn stop_within(shift: &Shift, db: &Path, grace: Duration) {
+    shift.stop.ask();
+    std::thread::sleep(grace);
+    match shift.give_back(db) {
+        Ok(event) => tracing::warn!(event_put_back = event, "stopped in the middle of something"),
+        Err(e) => tracing::error!(error = %e, "could not put the event back"),
+    }
+}
+
+const STOPPING: &str = "put back: Rivet was stopping";
 
 impl WorkerConfig {
     /// Defaults with mirrors under `data_dir`.
@@ -101,11 +199,18 @@ impl WorkerConfig {
         WorkerConfig {
             data_dir,
             lease: Duration::from_secs(600),
+            work: Duration::from_secs(300),
+            git: LONGEST,
+            stalled: STALLED,
+            long: Duration::from_secs(30),
             retry: RetryPolicy::default(),
             index: IndexOptions::default(),
             passport: PassportOptions::default(),
             disk: DiskLimits::default(),
             full_pause: Duration::from_secs(5),
+            patience: Duration::from_secs(24 * 60 * 60),
+            clock: rivet_store::now_ms,
+            shift: Arc::default(),
         }
     }
 
@@ -113,22 +218,47 @@ impl WorkerConfig {
     pub fn mirrors(&self) -> Mirrors {
         Mirrors::new(&self.data_dir.join("mirrors"), self.disk)
     }
+
+    /// The limits for one piece of work, whose time starts now.
+    fn limits(&self) -> Limits {
+        Limits {
+            until: Some(Instant::now() + self.work),
+            longest: self.git,
+            stalled: self.stalled,
+            stop: Some(self.shift.stop.clone()),
+        }
+    }
 }
 
-/// Bounds on how long an event waits for disk space before it is tried
-/// again; in between, a quarter of the event's age.
+/// Bounds on how long an event that could not be worked on waits before it
+/// is tried again; in between, a quarter of the event's age.
 const LEAST_WAIT: Duration = Duration::from_secs(30);
-const MOST_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// Longest pause before GitHub is asked whether it is back. The first is
+/// [`FIRST_WAIT`].
+const MOST_PAUSE: Duration = Duration::from_secs(5 * 60);
+/// Longest wait of a repository whose event is past the worker's patience.
+/// Its events use attempts then, and all have to come to an end.
+const LAST_WAIT: Duration = Duration::from_secs(60);
+/// Longest pause when GitHub says how long to wait. Its limits are by the
+/// hour.
+const LONGEST_PAUSE: Duration = Duration::from_secs(65 * 60);
+/// How often a pausing worker sees to the disk space.
+const LOOK_AROUND: Duration = Duration::from_secs(30);
+/// How long one turn waits for the mirrors. The next goes on waiting.
+const MIRRORS_WAIT: Duration = Duration::from_secs(1);
 
 /// What one turn of the worker came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Turn {
+pub enum Turn {
     /// No event is ready.
     Idle,
     /// One event was dealt with.
     Worked,
     /// Nothing can be done for now: try again after this long.
     Wait(Duration),
+    /// The worker was asked to stop.
+    Stop,
 }
 
 /// Claims and processes one event. Returns false when no event is ready, or
@@ -138,67 +268,259 @@ pub fn step(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<
 }
 
 /// Processes events as they come. Looks for new ones every `poll`. Returns
-/// only on an error that waiting does not cure.
+/// once asked to stop, or on an error that waiting does not cure.
 pub fn work(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig, poll: Duration) -> Result<()> {
     loop {
         match turn(store, forge, cfg)? {
             Turn::Worked => {}
-            Turn::Idle => std::thread::sleep(poll),
-            Turn::Wait(time) => std::thread::sleep(time),
+            Turn::Idle => drop(cfg.shift.stop.wait(poll)),
+            Turn::Wait(time) => pause(cfg, time),
+            Turn::Stop => return Ok(()),
         }
     }
 }
 
-fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<Turn> {
+/// Does nothing for this long but keep the database its space: `rivet serve`
+/// goes on storing deliveries.
+fn pause(cfg: &WorkerConfig, time: Duration) {
+    let end = Instant::now() + time;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || cfg.shift.stop.wait(left.min(LOOK_AROUND)) {
+            return;
+        }
+        let mirrors = cfg.mirrors();
+        if let Some(_lock) = mirrors.lock() {
+            mirrors.free_reserve();
+        }
+    }
+}
+
+/// Does the next thing there is to do, once.
+pub fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<Turn> {
+    let stop = &cfg.shift.stop;
+    if stop.asked().is_some() {
+        return Ok(Turn::Stop);
+    }
+    let mirrors = cfg.mirrors();
+    let give_up = Instant::now() + MIRRORS_WAIT;
+    let Some(_lock) = mirrors.lock_in_turn(|| stop.asked().is_some() || Instant::now() >= give_up) else {
+        return Ok(Turn::Wait(Duration::ZERO)); // `rivet reconcile` runs
+    };
     // Not only when a write here fails: `rivet serve` stores deliveries in
     // the same space, and has no way to make any.
-    cfg.mirrors().free_reserve();
-    let now = rivet_store::now_ms();
-    let lease = i64::try_from(cfg.lease.as_millis()).unwrap_or(i64::MAX);
-    let ev = match store.claim_next(now, lease, cfg.retry) {
+    mirrors.free_reserve();
+    if let Some(pause) = still_away(forge, cfg) {
+        return Ok(Turn::Wait(pause));
+    }
+    let now = (cfg.clock)();
+    let (ev, whose) = match claim(store, cfg, now) {
         Err(e) if e.is_full() => {
             make_database_room(cfg, &e);
             return Ok(Turn::Wait(cfg.full_pause));
         }
-        claimed => claimed?,
+        Err(e) => return Err(e.into()),
+        Ok(None) => return Ok(Turn::Idle),
+        Ok(Some(claimed)) => claimed,
     };
-    let Some(ev) = ev else { return Ok(Turn::Idle) };
-    let seq = ev.seq;
-    match process(store, forge, cfg, &ev) {
-        Ok(outcome) => {
-            tracing::info!(seq, kind = %ev.kind, %outcome, "processed");
-            until_stored(cfg, || store.complete(seq, &outcome))?;
-        }
-        Err(e) if is_out_of_space(&e) => {
-            let msg = format!("{e:#}");
-            // The database may be what has no room: get it some first.
-            cfg.mirrors().free_reserve();
-            let at = rivet_store::now_ms() + space_wait_ms(rivet_store::now_ms() - ev.received_at_ms);
-            until_stored(cfg, || store.put_back(seq, &msg, at))?;
-            tracing::error!(seq, error = %msg, retry_at_ms = at, "no disk space; the event waits, without using an attempt");
-        }
-        Err(e) => {
-            let msg = format!("{e:#}");
-            match until_stored(cfg, || store.fail(seq, &msg, rivet_store::now_ms(), cfg.retry))? {
-                FailOutcome::RetryAt(at) => tracing::warn!(seq, error = %msg, retry_at_ms = at, "failed; will retry"),
-                FailOutcome::Dead => tracing::error!(seq, error = %msg, "failed for the last time; parked as dead"),
-            }
-        }
+    cfg.shift.set_event(Some(ev.lease));
+    cfg.shift.answered.store(false, Ordering::Relaxed);
+    let started = Instant::now();
+    let result = process(store, forge, cfg, &ev);
+    let took = started.elapsed();
+    let done = finish(store, forge, cfg, &ev, &whose, result);
+    cfg.shift.set_event(None);
+    if let (true, Some(repo)) = (took >= cfg.long, whose.first()) {
+        let now = (cfg.clock)();
+        lock(&cfg.shift.holds).rest(repo.clone(), now + ms(took), now);
+        tracing::info!(seq = ev.seq, seconds = took.as_secs(), "took long: others go first for as long");
     }
-    Ok(Turn::Worked)
+    match done {
+        // Whoever has it now sees to it.
+        Err(e) if e.downcast_ref().is_some_and(|e| matches!(e, StoreError::LeaseLost(_))) => {
+            tracing::warn!(seq = ev.seq, "took longer than the lease; the result was not recorded");
+            Ok(Turn::Worked)
+        }
+        done => done,
+    }
 }
 
-/// Milliseconds an event this old waits for disk space.
-fn space_wait_ms(age_ms: i64) -> i64 {
-    (age_ms / 4).clamp(LEAST_WAIT.as_millis() as i64, MOST_WAIT.as_millis() as i64)
+/// Claims the next event that nothing holds up, with whose it is: first the
+/// repository, when it is about one.
+fn claim(store: &mut Store, cfg: &WorkerConfig, now: i64) -> rivet_store::Result<Option<(ClaimedEvent, Vec<Who>)>> {
+    let mut whose = Vec::new();
+    loop {
+        let claim = store.claim_next_unless(now, ms(cfg.lease), cfg.retry, |body| {
+            let source = Source::of(body);
+            whose = source.repo.map(Who::Repo).into_iter().chain(source.installation.map(Who::Installation)).collect();
+            lock(&cfg.shift.holds).until(&whose, now)
+        })?;
+        match claim {
+            Claim::Event(ev) => return Ok(Some((*ev, whose))),
+            Claim::None => return Ok(None),
+            Claim::More if cfg.shift.stop.asked().is_some() => return Ok(None),
+            Claim::More => {}
+        }
+    }
+}
+
+/// While GitHub is away, asks it whether it is back. Returns how long to
+/// wait before asking again if it is not.
+fn still_away(forge: &dyn Forge, cfg: &WorkerConfig) -> Option<Duration> {
+    let outages = &cfg.shift.outages;
+    if outages.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let Some(outage) = forge.outage() else {
+        outages.store(0, Ordering::Relaxed);
+        tracing::info!("GitHub answers again");
+        return None;
+    };
+    let pause = pause_for(outage, outages.fetch_add(1, Ordering::Relaxed), jitter((cfg.clock)()));
+    tracing::warn!(pause_s = pause.as_secs(), "GitHub is still away");
+    Some(pause)
+}
+
+/// Records what became of an event, and who has to wait for it.
+fn finish(
+    store: &Store,
+    forge: &dyn Forge,
+    cfg: &WorkerConfig,
+    ev: &ClaimedEvent,
+    whose: &[Who],
+    result: Result<String>,
+) -> Result<Turn> {
+    let (seq, lease) = (ev.seq, ev.lease);
+    let e = match result {
+        Ok(outcome) => {
+            tracing::info!(seq, kind = %ev.kind, %outcome, "processed");
+            until_stored(cfg, || store.complete(lease, &outcome))?;
+            if cfg.shift.answered.load(Ordering::Relaxed) {
+                lock(&cfg.shift.holds).went_well(whose);
+            }
+            return Ok(Turn::Worked);
+        }
+        Err(e) => e,
+    };
+    let msg = format!("{e:#}");
+    let now = (cfg.clock)();
+    if cfg.shift.stop.asked().is_some() {
+        // Most likely the reason it failed. If not, it fails again.
+        until_stored(cfg, || store.put_back(lease, STOPPING, now))?;
+        tracing::info!(seq, error = %msg, "put back: stopping");
+        return Ok(Turn::Stop);
+    }
+    let age = now - ev.received_at_ms;
+    if is_out_of_space(&e) {
+        // The database may be what has no room: get it some first.
+        cfg.mirrors().free_reserve();
+        let at = now + wait_ms(age);
+        until_stored(cfg, || store.put_back(lease, &msg, at))?;
+        tracing::error!(seq, error = %msg, retry_at_ms = at, "no disk space; the event waits, without using an attempt");
+        return Ok(Turn::Worked);
+    }
+    let slow = git_error(&e).is_some_and(GitError::is_timed_out);
+    let mut met = outage_of(&e);
+    let mut pause = None;
+    if slow || met.is_some_and(|o| o.whose == Whose::Unclear) {
+        // It may fail for this repository only, or not be GitHub at all.
+        if let Some(outage) = forge.outage() {
+            pause = Some(pause_for(outage, cfg.shift.outages.fetch_add(1, Ordering::Relaxed), jitter(now)));
+            met = Some(outage);
+        }
+    }
+    let Some(met) = met else {
+        record_failure(store, cfg, lease, &msg)?;
+        return Ok(Turn::Worked);
+    };
+    let asked = pause_for(met, 0, jitter(now));
+    let away = pause.is_some();
+    let after = match met.whose {
+        // The next thing to do is to see whether it is back.
+        _ if away => now,
+        Whose::Everyone => {
+            pause = Some(asked);
+            now + ms(asked)
+        }
+        Whose::Installation => {
+            // Its other repositories would only be told the same.
+            for who in whose.iter().filter(|w| matches!(w, Who::Installation(_))) {
+                lock(&cfg.shift.holds).rest(who.clone(), now + ms(asked), now);
+            }
+            now + ms(asked)
+        }
+        Whose::Unclear => now + met.seconds.map_or(0, |_| ms(asked)),
+    };
+    // Later than the pause ends, and more so each time: in case it is about
+    // this repository after all, others get their turn first.
+    let patient = away || age < ms(cfg.patience);
+    let at = match whose.first() {
+        Some(who) => {
+            let most = if patient { MOST_WAIT } else { LAST_WAIT };
+            lock(&cfg.shift.holds).failed(who.clone(), after, most)
+        }
+        None => after + wait_ms(age),
+    };
+    if patient {
+        until_stored(cfg, || store.put_back(lease, &msg, at))?;
+        tracing::warn!(seq, error = %msg, everyone = pause.is_some(), retry_at_ms = at, "GitHub is away or limits us; the event waits, without using an attempt");
+    } else {
+        record_failure(store, cfg, lease, &msg)?;
+    }
+    Ok(pause.map_or(Turn::Worked, Turn::Wait))
+}
+
+fn record_failure(store: &Store, cfg: &WorkerConfig, lease: Lease, msg: &str) -> Result<()> {
+    match until_stored(cfg, || store.fail(lease, msg, (cfg.clock)(), cfg.retry))? {
+        FailOutcome::RetryAt(at) => tracing::warn!(?lease, error = %msg, retry_at_ms = at, "failed; will retry"),
+        FailOutcome::Dead => tracing::error!(?lease, error = %msg, "failed for the last time; parked as dead"),
+    }
+    Ok(())
+}
+
+/// Git's error behind an error, if there is one.
+fn git_error(e: &anyhow::Error) -> Option<&GitError> {
+    e.chain().find_map(|c| match c.downcast_ref::<IndexError>() {
+        Some(IndexError::Git(e)) => Some(e),
+        _ => c.downcast_ref::<GitError>(),
+    })
+}
+
+/// What an error says is wrong with GitHub, if that is what it is about.
+fn outage_of(e: &anyhow::Error) -> Option<Outage> {
+    let api = e.chain().find_map(|c| c.downcast_ref::<GithubError>().and_then(GithubError::outage));
+    let unclear = Outage { seconds: None, whose: Whose::Unclear };
+    api.or_else(|| git_error(e).filter(|e| e.is_unavailable()).map(|_| unclear))
+}
+
+/// How long to leave GitHub alone. `before` counts how often it was away
+/// just before this. Up to a tenth more by `jitter` (0 to 1), so that not
+/// everyone it limits comes back at the same moment.
+fn pause_for(outage: Outage, before: u32, jitter: f64) -> Duration {
+    let pause = match outage.seconds {
+        Some(seconds) => Duration::from_secs(seconds).clamp(Duration::from_secs(1), LONGEST_PAUSE),
+        None => doubled(FIRST_WAIT, before, MOST_PAUSE),
+    };
+    pause.mul_f64(1.0 + jitter / 10.0)
+}
+
+/// Different enough from one time to the next.
+fn jitter(now_ms: i64) -> f64 {
+    now_ms.rem_euclid(997) as f64 / 997.0
+}
+
+/// Milliseconds an event this old waits before it is tried again.
+fn wait_ms(age_ms: i64) -> i64 {
+    (age_ms / 4).clamp(ms(LEAST_WAIT), ms(MOST_WAIT))
 }
 
 /// True when the disk had no room for something, whatever it was for.
 fn is_out_of_space(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| {
-        c.downcast_ref::<StoreError>().is_some_and(StoreError::is_full)
-            || c.downcast_ref::<GitError>().is_some_and(GitError::is_no_space)
-    })
+    let cache = |c: &(dyn std::error::Error + 'static)| match c.downcast_ref::<IndexError>() {
+        Some(IndexError::Cache(e)) => e.downcast_ref::<StoreError>().is_some_and(StoreError::is_full),
+        _ => c.downcast_ref::<StoreError>().is_some_and(StoreError::is_full),
+    };
+    git_error(e).is_some_and(GitError::is_no_space) || e.chain().any(cache)
 }
 
 /// Repeats a write that ends an event until the volume has room for it. The
@@ -208,8 +530,8 @@ fn until_stored<T>(cfg: &WorkerConfig, write: impl Fn() -> rivet_store::Result<T
     loop {
         match write() {
             Err(e) if e.is_full() => {
-                if !make_database_room(cfg, &e) {
-                    std::thread::sleep(cfg.full_pause);
+                if !make_database_room(cfg, &e) && cfg.shift.stop.wait(cfg.full_pause) {
+                    return Err(e.into()); // the next worker takes the event back
                 }
             }
             done => return Ok(done?),
@@ -240,6 +562,7 @@ fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEve
         // A malformed payload will not improve on retry: record and move on.
         Err(e) => return Ok(format!("rejected: {e}")),
     };
+    let limits = cfg.limits();
     let mut outcomes = Vec::new();
     for de in events {
         let outcome = match de {
@@ -252,14 +575,14 @@ fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEve
                     ApplyOutcome::Applied if state.status != ChangeRequestStatus::Open => {
                         format!("#{} is {}", state.number, state.status.as_str())
                     }
-                    ApplyOutcome::Applied => analyse(store, forge, cfg, &state)?,
+                    ApplyOutcome::Applied => analyse_within(store, forge, cfg, &state, &limits)?,
                 }
             }
             DomainEvent::BranchPushed { installation_id, push } => {
                 if let Some(id) = installation_id {
                     store.note_repository(&push.repo, id, ev.seq)?;
                 }
-                branch_pushed(store, forge, cfg, &push, ev.seq)?
+                branch_pushed(store, forge, cfg, &push, ev.seq, &limits)?
             }
             DomainEvent::CiReported { installation_id, result } => {
                 ci_reported(store, forge, cfg, installation_id, &result, ev.seq)?
@@ -287,7 +610,14 @@ fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEve
 /// Records a push. When the branch is the base of an open change request,
 /// its new commit is indexed right away, so the next passport against it
 /// reads its files from the cache instead of analysing them then.
-fn branch_pushed(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, push: &BranchPush, seq: i64) -> Result<String> {
+fn branch_pushed(
+    store: &Store,
+    forge: &dyn Forge,
+    cfg: &WorkerConfig,
+    push: &BranchPush,
+    seq: i64,
+    limits: &Limits,
+) -> Result<String> {
     store.record_push(push, rivet_store::now_ms(), seq)?;
     if push.after.bytes().all(|b| b == b'0') {
         return Ok(format!("{} deleted", push.git_ref));
@@ -300,11 +630,20 @@ fn branch_pushed(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, push: &Br
         return Ok(format!("push to {branch} recorded"));
     }
     let installation = store.installation_for(&push.repo)?;
-    let repo = match fetch(forge, cfg, &push.repo, installation, &[&push.after]) {
-        Err(e) if too_large(&e).is_some() => return Ok(format!("base branch {branch} not indexed: it takes {e}")),
-        fetched => fetched.context("fetching pushed commit")?,
+    let indexed = fetch(forge, cfg, &push.repo, installation, &[&push.after], limits)
+        .context("fetching pushed commit")
+        .and_then(|repo| Ok(index_commit(&repo, &push.after, store, &cfg.index)?.1));
+    let stats = match indexed {
+        Err(e) if too_large(&e).is_some() => {
+            let why = too_large(&e).map_or_else(String::new, ToString::to_string);
+            return Ok(format!("base branch {branch} not indexed: it takes {why}"));
+        }
+        // It only saves time later: not worth a second try.
+        Err(e) if is_too_slow(&e, forge) => {
+            return Ok(format!("base branch {branch} not indexed: it takes {}", more_than(cfg.work)));
+        }
+        indexed => indexed?,
     };
-    let (_, stats) = index_commit(&repo, &push.after, store, &cfg.index)?;
     Ok(format!(
         "base branch {branch} indexed at {}: {} files, {} analysed, {} cached",
         &push.after[..12],
@@ -322,20 +661,48 @@ fn fetch(
     repo: &RepoKey,
     installation: Option<u64>,
     commits: &[&str],
+    limits: &Limits,
 ) -> Result<GitRepo> {
-    let mirrors = cfg.mirrors();
+    let mirrors = cfg.mirrors().with_git_limits(limits.clone());
     let mirror = mirrors.open(repo).context("opening mirror")?;
     if commits.iter().all(|c| mirror.has_commit(c)) {
         return Ok(mirror);
     }
     let auth = forge.fetch_auth(installation, repo)?;
-    Ok(mirrors.fetch(repo, &forge.clone_url(repo), commits, auth.as_ref())?)
+    let fetched = mirrors.fetch(repo, &forge.clone_url(repo), commits, auth.as_ref())?;
+    cfg.shift.answered.store(true, Ordering::Relaxed);
+    Ok(fetched)
+}
+
+/// Publishes, and notes that GitHub answered.
+fn publish(
+    forge: &dyn Forge,
+    cfg: &WorkerConfig,
+    installation: Option<u64>,
+    repo: &RepoKey,
+    p: &ChangePassport,
+) -> Result<Option<u64>> {
+    let id = forge.publish(installation, repo, &check_run(p))?;
+    cfg.shift.answered.store(true, Ordering::Relaxed);
+    Ok(id)
 }
 
 /// The limit a fetch went over, when that is why it failed: trying again
 /// would end the same.
 fn too_large(e: &anyhow::Error) -> Option<&GitError> {
-    e.chain().filter_map(|c| c.downcast_ref()).find(|e| GitError::is_final(e))
+    git_error(e).filter(|e| e.is_final())
+}
+
+/// Whether the work took too long, and not because GitHub is away.
+fn is_too_slow(e: &anyhow::Error, forge: &dyn Forge) -> bool {
+    git_error(e).is_some_and(GitError::is_timed_out) && forge.outage().is_none()
+}
+
+fn more_than(work: Duration) -> String {
+    match work.as_secs() {
+        s if s >= 60 && s % 60 == 0 => format!("more than the {} minutes that one change may take", s / 60),
+        s => format!("more than the {s} seconds that one change may take"),
+    }
 }
 
 /// Earlier change requests Adaptive Validation learns from.
@@ -433,7 +800,7 @@ fn ci_reported(
             continue;
         }
         let installation = store.installation_for(&result.repo)?;
-        let published = forge.publish(installation, &result.repo, &check_run(&passport))?;
+        let published = publish(forge, cfg, installation, &result.repo, &passport)?;
         store.save_passport(&passport, rivet_store::now_ms())?;
         out.push(format!(
             "#{} passport updated with {} CI result(s){}",
@@ -461,6 +828,16 @@ fn check_run(p: &ChangePassport) -> CheckRun {
 /// Computes, stores and publishes the passport for a change request's
 /// current head, unless that was already done or a newer head exists.
 pub fn analyse(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, state: &ChangeRequestState) -> Result<String> {
+    analyse_within(store, forge, cfg, state, &cfg.limits())
+}
+
+fn analyse_within(
+    store: &Store,
+    forge: &dyn Forge,
+    cfg: &WorkerConfig,
+    state: &ChangeRequestState,
+    limits: &Limits,
+) -> Result<String> {
     let current = store.change_request(&state.repo, state.number)?;
     if current.as_ref().is_some_and(|c| c.head_sha != state.head_sha) {
         return Ok(format!("#{} head superseded", state.number));
@@ -473,21 +850,33 @@ pub fn analyse(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, state: &Cha
     if done.as_ref().is_some_and(|p| p.base_sha == state.base_sha) {
         return Ok(format!("#{} already analysed at {}", state.number, &state.head_sha[..12]));
     }
-    let (repo, base) = match prepare_mirror(forge, cfg, state, installation) {
-        Err(e) if too_large(&e).is_some() => return not_analysed(store, forge, cfg, state, installation, &e),
-        prepared => prepared?,
+    let read = prepare_mirror(forge, cfg, state, installation, limits).and_then(|(repo, base)| {
+        if done.is_some_and(|p| p.base_sha == base) {
+            return Ok(None);
+        }
+        build_passport(store, cfg, state, &repo, &base).map(Some)
+    });
+    let mut passport = match read {
+        Ok(Some(passport)) => passport,
+        Ok(None) => return Ok(format!("#{} already analysed at {}", state.number, &state.head_sha[..12])),
+        Err(e) => {
+            let (why, limit) = if let Some(e) = too_large(&e) {
+                (GaveUp::TooLarge, e.to_string())
+            } else if is_too_slow(&e, forge) && cfg.shift.is_slow_again(state) {
+                // The first time, the machine may have been busy.
+                (GaveUp::TooSlow, more_than(cfg.work))
+            } else {
+                return Err(e);
+            };
+            return give_up_on(store, forge, cfg, state, installation, why, &limit);
+        }
     };
-    if done.is_some_and(|p| p.base_sha == base) {
-        return Ok(format!("#{} already analysed at {}", state.number, &state.head_sha[..12]));
-    }
-    let mut passport = build_passport(store, cfg, state, &repo, &base)?;
     refresh_ci(store, cfg, &mut passport)?;
     apply_ci_history(&mut passport, &ci_samples(store, &state.repo)?, &cfg.passport);
-    let run = check_run(&passport);
     // Publish first, then save: the saved passport is what marks this head
     // as done, so a failed publish is retried (recomputing is cheap, the
     // analysis cache already holds every file).
-    let published = forge.publish(installation, &state.repo, &run)?;
+    let published = publish(forge, cfg, installation, &state.repo, &passport)?;
     store.save_passport(&passport, rivet_store::now_ms())?;
     Ok(format!(
         "#{} passport: {} files, {} consumers, {} validation targets{}",
@@ -499,29 +888,30 @@ pub fn analyse(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, state: &Cha
     ))
 }
 
-/// Answers for a change that is too large to fetch: a check run that says
-/// so, and a saved passport, so that it is not fetched over and over.
-fn not_analysed(
+/// Answers for a change that is too large or too slow: a check run that
+/// says so, and a saved passport, so that it is not fetched over and over.
+fn give_up_on(
     store: &Store,
     forge: &dyn Forge,
     cfg: &WorkerConfig,
     state: &ChangeRequestState,
     installation: Option<u64>,
-    e: &anyhow::Error,
+    why: GaveUp,
+    limit: &str,
 ) -> Result<String> {
-    let why = too_large(e).map_or_else(|| e.to_string(), ToString::to_string);
-    let mut passport = not_fetched(&state.repo, state.number, &state.base_sha, &state.head_sha, &why);
+    let (base, head) = (&state.base_sha, &state.head_sha);
+    let mut passport = rivet_passport::not_analysed(&state.repo, state.number, base, head, why, limit);
     refresh_ci(store, cfg, &mut passport)?;
-    forge.publish(installation, &state.repo, &check_run(&passport))?;
+    publish(forge, cfg, installation, &state.repo, &passport)?;
     store.save_passport(&passport, rivet_store::now_ms())?;
-    Ok(format!("#{} not analysed: it takes {why}", state.number))
+    Ok(format!("#{} not analysed: it takes {limit}", state.number))
 }
 
 fn title(p: &ChangePassport) -> String {
     let failed = ci_not_passed(p);
     let ci = if failed > 0 { format!(", {failed} CI check(s) not passed") } else { String::new() };
-    if is_not_fetched(p) {
-        return format!("not analysed: too large to fetch{ci}");
+    if let Some(why) = gave_up(p) {
+        return format!("not analysed: {}{ci}", why.says().trim_start_matches("is "));
     }
     let least = if counts_are_minimum(p) { "at least " } else { "" };
     format!(
@@ -541,8 +931,9 @@ fn prepare_mirror(
     cfg: &WorkerConfig,
     state: &ChangeRequestState,
     installation: Option<u64>,
+    limits: &Limits,
 ) -> Result<(GitRepo, String)> {
-    let repo = fetch(forge, cfg, &state.repo, installation, &[&state.base_sha, &state.head_sha])
+    let repo = fetch(forge, cfg, &state.repo, installation, &[&state.base_sha, &state.head_sha], limits)
         .context("fetching commits")?;
     let base = repo.merge_base(&state.base_sha, &state.head_sha)?.unwrap_or_else(|| state.base_sha.clone());
     Ok((repo, base))
@@ -621,9 +1012,35 @@ pub fn reconcile(
         if current.status == ChangeRequestStatus::Open
             && store.passport(repo, current.number, &current.head_sha)?.is_none()
         {
+            // Beside a running worker, one after the other.
+            let mirrors = cfg.mirrors();
+            let give_up = Instant::now() + cfg.lease;
+            let _lock = mirrors
+                .lock_in_turn(|| Instant::now() >= give_up)
+                .context("the worker kept the mirrors busy for too long; try again")?;
             analyse(store, forge, cfg, &current)?;
             analysed += 1;
         }
     }
     Ok(format!("{} open, {applied} updated, {analysed} analysed", open.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pause_is_what_github_asks_or_grows() {
+        let secs = |seconds, before, jitter| {
+            pause_for(Outage { seconds, whose: Whose::Everyone }, before, jitter).as_secs_f64()
+        };
+        assert_eq!(secs(Some(900), 0, 0.0), 900.0);
+        assert_eq!(secs(Some(900), 9, 1.0), 990.0, "never sooner than asked");
+        assert_eq!(secs(Some(0), 0, 0.0), 1.0);
+        assert_eq!(secs(Some(u64::MAX), 0, 0.0), 3900.0, "a wrong answer can't stop the worker for days");
+        let grows: Vec<f64> = (0..10).map(|n| secs(None, n, 0.0)).collect();
+        assert_eq!(grows, [5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0, 300.0, 300.0]);
+        assert_eq!(secs(None, u32::MAX, 0.0), 300.0);
+        assert!((0..10_000).map(jitter).all(|j| (0.0..1.0).contains(&j)));
+    }
 }

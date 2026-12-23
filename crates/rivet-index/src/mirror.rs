@@ -51,6 +51,7 @@ impl GitRepo {
         if let Some(bad) = missing.iter().find(|c| !is_object_id(c)) {
             return Err(GitError::BadRevision(bad.to_string()));
         }
+        let stalled = format!("http.lowSpeedTime={}", self.limits().stalled.as_secs().max(1));
         let mut cmd = self.command();
         cmd.args([
             "-c",
@@ -62,6 +63,14 @@ impl GitRepo {
             // own, and the limit on file size would hold for none of them.
             "-c",
             "fetch.unpackLimit=1",
+            // Nothing that goes on after the fetch.
+            "-c",
+            "maintenance.auto=false",
+            // A server that stops sending is given up on.
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            &stalled,
             "fetch",
             "--quiet",
             "--no-tags",
@@ -77,7 +86,7 @@ impl GitRepo {
         if let Some(a) = auth {
             cmd.envs(auth_env(a));
         }
-        stream(cmd, "fetch", |out| Ok(std::io::copy(out, &mut std::io::sink())?))?;
+        stream(cmd, "fetch", self.limits(), |out| Ok(std::io::copy(out, &mut std::io::sink())?))?;
         Ok(missing.len())
     }
 

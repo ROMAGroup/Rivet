@@ -63,6 +63,7 @@ open pull requests target is indexed at once, to keep passports fast.
 | `RIVET_GITHUB_GIT_BASE` | Git URL, default `https://github.com` |
 | `RIVET_BEHIND_FLY` | `true` only behind Fly's proxy: clients are then told apart by `Fly-Client-IP` |
 | `RIVET_MAX_FETCH_MB`, `RIVET_MAX_MIRROR_MB`, `RIVET_MAX_MIRRORS_MB`, `RIVET_DISK_RESERVE_MB` | How the volume is shared out ([design.md](design.md#disk-space)) |
+| `RIVET_STOP_SECONDS` | How long the worker has to finish its event when told to stop, default 20. The host has to wait longer than this before it kills Rivet (`kill_timeout` in `fly.toml`) |
 | `RIVET_LOG` | `error`, `warn`, `info` (default), `debug`, `trace` |
 
 The secret must be at least 16 bytes; Rivet refuses to start otherwise.

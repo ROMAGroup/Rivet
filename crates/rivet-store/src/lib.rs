@@ -15,7 +15,7 @@ mod pushes;
 mod work;
 
 pub use changes::ApplyOutcome;
-pub use events::{Appended, ClaimedEvent, FailOutcome, NewEvent, QueueCounts, RetryPolicy};
+pub use events::{Appended, Claim, ClaimedEvent, FailOutcome, Lease, NewEvent, QueueCounts, RetryPolicy};
 pub use pushes::StoredPush;
 pub use work::{OUTCOMES, WorkResult};
 
@@ -34,6 +34,10 @@ pub enum StoreError {
     /// an incompatible version or changed by hand.
     #[error("stored data is unreadable: {0}")]
     Corrupt(String),
+    /// The event was handed to someone else since, or is finished. Whoever
+    /// said something about it was too late, and nothing changed.
+    #[error("the lease on event {0} is over")]
+    LeaseLost(i64),
     /// The database is newer than this build understands.
     #[error("database schema version {found} is newer than this build supports ({supported}); upgrade rivet")]
     TooNew {
