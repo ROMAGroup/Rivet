@@ -203,28 +203,34 @@ a dropped or edited migration.
    nothing.
 4. Turn the kill switch on when `main` is good again.
 
-**Back to the snapshot.** Fly documents no way to give a Machine another volume, so the
-restored one needs a new Machine. The old image must be the first to start on it: the
-newer one would change the schema again within seconds, and a clone starts
-whatever image its Machine has.
+**Back to the snapshot.** Fly deletes it after 5 days, so don't wait. Fly
+documents no way to give a Machine another volume, so the restored one needs a
+new Machine. The old image must be the first to start on it: the newer one would
+change the schema again within seconds, and a clone starts whatever image its
+Machine has.
 ```sh
 fly machine list                                   # the Machine's id, and its volume
 fly machine stop <machine>
 fly machine update <machine> --image <old image> --skip-start --yes
 fly volumes create rivet_data --snapshot-id <snapshot> --region iad --size 3
+fly machine status <machine>                       # stopped, and with the old image?
 fly machine clone <machine> --attach-volume <new volume>:/data
 fly ssh console --machine <new machine> -C "rivet-cmd verify-db --db /data/rivet.db"
 ```
+- Clone only when `status` shows the old image. If the newer one did start on
+  the restored volume, make another from the snapshot and begin again.
 - `--size` is at least that of the old volume (`fly volumes list`); without it
   Fly makes 1 GB, which is too small.
 - `verify-db` changes nothing, compares every stored delivery with its checksum
-  and ends with an error if something is wrong. Go on only if it doesn't.
+  and ends with an error if something is wrong. Go on only if it doesn't. The
+  build of #47 and older ones don't have it and say `unknown command`: use
+  `rivet-cmd status --db /data/rivet.db`, and go on when that shows the numbers.
 - `fly machine destroy <machine>` then removes the old one: the pipeline
   deploys only to a single Machine. Its volume stays, with what arrived after
   the snapshot. Keep it until nothing is missed; deleting it is for good.
 - What arrived after the snapshot isn't in the restored database. Redeliver it
-  from RivetGA's Advanced tab (possible for 3 days), or run
-  `reconcile` for each repository.
+  from RivetGA's Advanced tab (possible for 3 days), or run `reconcile` for each
+  repository.
 
 The database side was tried with real builds: a copy taken under load had every
 delivery answered until then, the older build refused the newer schema, ran on
