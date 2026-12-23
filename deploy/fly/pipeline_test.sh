@@ -18,6 +18,8 @@ echo "fly $*" >> "$S/calls"
 label_of() { local i="${1##*/}"; echo "${i##*:}"; }
 case "$1 $2" in
 "machine list")
+    [ -e "$S/machines-fail" ] && { echo "Error: unauthorized" >&2; exit 1; }
+    [ -e "$S/machines-garbage" ] && { echo "not json"; exit 0; }
     n="$(cat "$S/count")"
     jq -n --arg img "$(cat "$S/image")" --arg st "$(cat "$S/state")" --argjson n "$n" \
         --argjson mounts "$(cat "$S/mounts")" \
@@ -42,6 +44,7 @@ case "$1 $2" in
         grep -qE 'waiting|running' "$f" && { echo "Error: snapshot is already scheduled" >&2; exit 1; }
         [ -e "$S/swap" ] && echo "registry.fly.io/roma-rivet:$(cat "$S/swap")" > "$S/image"
         [ -e "$S/scale" ] && echo 2 > "$S/count"
+        [ -e "$S/lost" ] && : > "$S/machines-fail"
         cat "$S/create-as" 2>/dev/null >> "$f" || echo "- waiting" >> "$f"; echo "Scheduled to snapshot volume $4"; exit 0 ;;
     esac ;;
 esac
@@ -177,6 +180,15 @@ reset "$c1"; run "$c2" "$c2" FLY_API_TOKEN=
 check "no token: refused, Fly never called" '[ $code = 2 ] && [ ! -s "$S/calls" ]'
 reset "$c1"; run "abc" "$c2"
 check "short commit id: refused" '[ $code = 2 ] && [ ! -s "$S/calls" ]'
+reset "$c1"; run main "$c2"
+check "branch name instead of a commit id: refused, not skipped" '[ $code = 2 ] && [ ! -s "$S/calls" ]'
+reset "$c1"; run "$(printf 'a%.0s' {1..40})" "$c2"
+check "commit not in the checkout: refused, not skipped" '[ $code = 2 ] && [ ! -s "$S/calls" ]'
+reset "$c1"; run "$c2" origin/missing
+check "main not in the checkout: refused, not skipped" '[ $code = 2 ] && [ ! -s "$S/calls" ]'
+printf '[env]\n  RIVET_LOG = "info"\n' > "$work/no-app.toml"
+reset "$c1"; run "$c2" "$c2" FLY_CONFIG="$work/no-app.toml"
+check "no app name in fly.toml: refused, Fly never called" '[ $code = 2 ] && [ ! -s "$S/calls" ]'
 
 reset "$c1"; BIN="$work/no-fly" run "$c2"
 check "neither flyctl nor fly on PATH: refused, nothing deployed" '[ $code = 2 ] && [ ! -s "$S/calls" ] && [ "$(running)" = "$c1" ]'
@@ -201,10 +213,23 @@ check "two Machines: refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
 reset "$c1" 0; run "$c2"
 check "no Machine yet (first deploy is by hand): refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
 
+reset "$c1"; : > "$S/machines-fail"; run "$c2"
+check "Machines cannot be listed: failed, nothing deployed" '[ $code = 1 ] && [ "$(deploys)" = 0 ] && [ "$(creates)" = 0 ] && grep -q "could not list Machines" "$work/out"'
+reset "$c1"; : > "$S/machines-garbage"; run "$c2"
+check "Machine list unreadable: failed, nothing deployed" '[ $code = 1 ] && [ "$(deploys)" = 0 ] && [ "$(creates)" = 0 ] && grep -q "could not read the Machine list" "$work/out"'
+reset "$c1"; echo > "$S/image"; run "$c2" "$c2" ALLOW_MIGRATIONS=yes
+check "Machine without an image: refused, also by hand" '[ $code = 2 ] && [ "$(deploys)" = 0 ] && [ "$(creates)" = 0 ]'
+reset "$c1"; : > "$S/lost"; run "$c2"
+check "Machines cannot be listed after the snapshot: failed, nothing deployed" '[ $code = 1 ] && [ "$(deploys)" = 0 ] && [ "$(creates)" = 1 ]'
+
 reset "deployment-01JF0000"; run "$c2"
 check "running commit unknown: refused without migrations=yes" '[ $code = 2 ] && [ "$(deploys)" = 0 ] && [ "$(creates)" = 0 ]'
 reset "deployment-01JF0000"; run "$c2" "$c2" ALLOW_MIGRATIONS=yes
 check "running commit unknown, started by hand: deployed" '[ $code = 0 ] && [ "$(running)" = "$c2" ]'
+reset "deployment-01JF0000"; run "$c2" "$c2" ALLOW_MIGRATIONS=true
+check "ALLOW_MIGRATIONS other than yes: refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
+reset "$c2"; echo 99 > "$S/create-fails"; run "$c3" "$c3" ALLOW_MIGRATIONS=true
+check "ALLOW_MIGRATIONS other than yes, snapshot denied: refused" '[ $code = 2 ] && [ "$(deploys)" = 0 ]'
 
 reset "$c2"; run "$c3"
 check "schema change: snapshot finished first, then deployed" '[ $code = 0 ] && [ "$(running)" = "$c3" ] && [ "$(creates)" = 1 ] && backed_up 2'
@@ -272,6 +297,11 @@ reset "$c1"; echo "$c2" > "$S/unhealthy"; run "$c2"
 check "unhealthy: rolled back to the running image" '[ $code = 1 ] && [ "$(running)" = "$c1" ] && [ "$(deploys)" = 2 ]'
 check "rollback uses the running commit's fly.toml" 'grep -q "RIVET_LOG = \"info\"" "$S/last-config"'
 check "rollback is reported" 'grep -q "rolled back to $c1" "$work/out"'
+
+sed 's/debug/new/' fly.toml > untracked.toml
+reset "$c1"; echo "$c2" > "$S/unhealthy"; run "$c2" "$c2" FLY_CONFIG=untracked.toml
+check "running commit's config cannot be read: failed, no rollback with another" '[ $code = 1 ] && [ "$(deploys)" = 1 ] && grep -q "could not read untracked.toml at $c1" "$work/out"'
+rm untracked.toml
 
 reset "$c1"; echo "$c2" > "$S/crashes"; run "$c2"
 check "healthy at first, then crashing: rolled back" '[ $code = 1 ] && [ "$(running)" = "$c1" ]'

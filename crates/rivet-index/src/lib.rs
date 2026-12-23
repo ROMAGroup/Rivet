@@ -11,4 +11,4 @@ pub mod manifest;
 pub mod mirror;
 
 pub use graph::{ChangeGraph, Edge, EdgeKind, FileNode, Module, Reach, Unresolved};
-pub use indexer::{IndexError, IndexOptions, IndexStats, index_commit};
+pub use indexer::{Comparison, IndexError, IndexOptions, IndexStats, compare, index_commit};

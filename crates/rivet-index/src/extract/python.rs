@@ -1,16 +1,19 @@
 //! Python: `def`/`class` by indentation, `import` and `from ... import`.
 
-use super::lex::{Kind, Syntax, Tok, lex};
-use super::{Extraction, Import, ImportKind, Symbol};
+use super::lex::{Kind, Tok};
+use super::{Budget, Extraction, Import, ImportKind, Symbol};
 
-pub(super) fn extract(src: &str) -> Extraction {
-    let toks = lex(src, Syntax::Python);
-    let starts = logical_line_starts(&toks);
+/// `None` when the results don't fit in `budget`.
+pub(super) fn extract(toks: &[Tok], budget: &mut Budget) -> Option<Extraction> {
+    let starts = logical_line_starts(toks);
     let mut out = Extraction::default();
     // (indent, qualified name, index into out.symbols)
     let mut stack: Vec<(u32, String, usize)> = Vec::new();
     let mut decorator_line: Option<u32> = None;
     for (n, &s) in starts.iter().enumerate() {
+        if !budget.spend(&out) {
+            return None;
+        }
         let end = starts.get(n + 1).copied().unwrap_or(toks.len());
         let line_toks = &toks[s..end];
         let t = &toks[s];
@@ -86,7 +89,7 @@ pub(super) fn extract(src: &str) -> Extraction {
     for (_, _, idx) in stack {
         out.symbols[idx].end = last.max(out.symbols[idx].start);
     }
-    out
+    budget.spend(&out).then_some(out)
 }
 
 /// Token indices that begin a logical line: outside brackets, first on
@@ -131,6 +134,10 @@ fn dotted_list(toks: &[Tok]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extract(src: &str) -> Extraction {
+        crate::extract::extract(crate::lang::Language::Python, src)
+    }
 
     #[test]
     fn defs_classes_and_spans() {

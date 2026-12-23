@@ -117,7 +117,14 @@ const EXPLANATIONS: &[(&str, &str)] = &[
     ),
     ("unresolved-import", "An import Rivet could not link to a file. Dependents through it may be missing."),
     ("unanalysed-files", "Files in languages Rivet does not analyse changed. Their impact is not shown."),
-    ("file-not-analysed", "A file was too large or unreadable to analyse."),
+    (
+        "file-not-analysed",
+        "A changed file was too large or unreadable to analyse. Check its callers and tests by hand.",
+    ),
+    (
+        "graph-incomplete",
+        "Part of the repository was not read, for size. Dependents through that part are missing, so don't read an empty list as no impact.",
+    ),
     ("no-test-found", "No test reaches the changed code. Consider adding one."),
     ("coverage-not-checked", "Rivet does not read coverage, so a listed test may not exercise the changed lines."),
     ("list-truncated", "A list was cut to its size limit; the totals say how many there were."),

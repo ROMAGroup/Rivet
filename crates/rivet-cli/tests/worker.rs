@@ -155,6 +155,30 @@ fn failures_are_retried_not_lost() {
     assert!(store.passport(&repo, 6, &s.head).unwrap().is_some());
 }
 
+/// A change too large to keep is answered at the first try, not failed and
+/// tried again, and the answer says that it is not complete.
+#[test]
+fn a_change_larger_than_the_budget_is_still_answered() {
+    let s = Setup::new("budget");
+    let mut store = Store::open_in_memory().unwrap();
+    let forge = s.forge();
+    let mut cfg = WorkerConfig::new(s.data.clone());
+    cfg.index.max_facts_bytes = 1000;
+    // Not part of the change, and too long to read: what uses it is unknown.
+    s.remote.git(&["checkout", "-q", &s.base]);
+    let base = s.remote.commit(&[("src/big.rs", &format!("// {}\n", "x".repeat(3000)))], "big");
+    cfg.index.max_file_bytes = 2000;
+    let many = "pub fn f() {}\n".repeat(100);
+    let head = s.remote.commit(&[("src/store.rs", &many)], "large");
+    deliver(&store, "d1", "pull_request", &pr_event(5, "open", &base, &head, "2026-12-13T10:00:00Z"));
+    assert_eq!(drain(&mut store, &forge, &cfg).unwrap(), 1);
+    let counts = store.queue_counts().unwrap();
+    assert_eq!((counts.done, counts.pending, counts.dead), (1, 0, 0));
+    let runs = forge.published.borrow();
+    assert!(runs[0].title.starts_with("at least 1 file(s) changed"), "{}", runs[0].title);
+    assert!(runs[0].summary.contains("src/store.rs was not analysed"), "{}", runs[0].summary);
+}
+
 #[test]
 fn closed_change_requests_are_not_analysed() {
     let s = Setup::new("closed");

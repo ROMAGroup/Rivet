@@ -21,7 +21,8 @@ Always pass `--ha=false` and never run `fly scale count` above 1.
 
 Memory: a passport on tokio or vite peaked at 25 MB, and a fresh clone of
 vite (an 80 MB repository) at 133 MB, so 256 MB is too tight for large
-repositories. Measured 2026-12-14.
+repositories. Measured 2026-12-14. Since 2026-12-22 analysis has
+[limits](design.md#limits) that hold whatever a commit contains.
 
 ## Cost
 From Fly's pricing page, read 2026-12-14, for `iad`:

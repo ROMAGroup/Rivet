@@ -40,6 +40,31 @@ In the worker, the base commit is usually already cached from earlier
 pull requests, so a new push costs close to the re-run column plus the
 Git fetch.
 
+## Memory
+Peak resident memory of `rivet passport`, cold, on one CPU as on the Machine;
+Git's processes are counted apart. Measured 2026-12-22, one run each, before
+and after the [limits](design.md#limits).
+
+| Change | Before | After |
+|--------|--------|-------|
+| SourceControl, last 10 commits | 17 MB | 16 MB |
+| Dashboard, last 10 commits | 12 MB | 12 MB |
+| AgentEvals, last 10 commits | 9 MB | 9 MB |
+| Past several limits on both sides | 1,204 MB | 115 MB |
+
+Git stayed under 75 MB in all of these, and is held to 256 MB.
+
+The limits are far from real repositories. The most any ROMA repository uses:
+
+| | Most used | Limit |
+|--|-----------|-------|
+| Source | 2.6 MiB (SourceControl) | 32 MiB |
+| Symbols and imports | 0.9 MiB (SourceControl) | 24 MiB |
+| Files | 696 (AgentEvals) | 40,000 |
+| One file | 0.3 MB (SourceControl) | 1 MiB |
+
+`rivet index` prints `source_bytes` and `facts_bytes` for any repository.
+
 ## Webhook intake
 `cargo run --release --example ingest_bench -p rivet-cli`: 2,000 verified,
 stored 8 KB deliveries through the request handler, SQLite WAL with

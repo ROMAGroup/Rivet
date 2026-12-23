@@ -825,6 +825,44 @@ mod tests {
         assert_eq!(passed, Err(std::io::ErrorKind::TimedOut), "a passed deadline does not read at all");
     }
 
+    /// A client that sends one byte at a time, and notes each read's deadline.
+    struct Drip {
+        input: std::collections::VecDeque<u8>,
+        deadlines: Vec<Instant>,
+    }
+
+    impl Wire for Drip {
+        fn read_by(&mut self, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
+            self.deadlines.push(deadline);
+            let Some(b) = self.input.pop_front() else { return Ok(0) };
+            buf[0] = b;
+            Ok(1)
+        }
+
+        fn send(&mut self, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Were the time limit counted again for each read, a client sending a
+    /// byte now and then could hold a connection for days.
+    #[test]
+    fn a_slow_client_gets_one_deadline_for_its_whole_request() {
+        let deadline = Instant::now() + REQUEST_DEADLINE;
+        for (extra, body) in [
+            ("Content-Length: 5\r\n", "hello"),
+            ("Transfer-Encoding: chunked\r\n", "5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n"),
+        ] {
+            let input = post(extra, body);
+            let reads = input.len();
+            let mut c = Drip { input: input.into(), deadlines: Vec::new() };
+            let budget = big();
+            let (request, _held) = read_request(&mut c, &budget, deadline).unwrap().unwrap();
+            assert_eq!(request.body, b"hello");
+            assert_eq!(c.deadlines, vec![deadline; reads], "{extra:?}");
+        }
+    }
+
     #[test]
     fn answers_carry_their_length_and_close() {
         let text = String::from_utf8(encode(&answer(413, "payload too large"))).unwrap();

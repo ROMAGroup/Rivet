@@ -37,14 +37,18 @@ pub fn manifest_kind(path: &str) -> Option<ManifestKind> {
     }
 }
 
+/// The one field read: the rest is checked but takes no memory.
+#[derive(Deserialize)]
+struct Npm {
+    name: String,
+}
+
 /// Reads the package name. TOML is scanned for `name = "..."` in the
 /// `[package]` or `[project]` table, which covers real manifests without
 /// a TOML parser.
 pub fn parse(kind: ManifestKind, src: &str) -> Manifest {
     let name = match kind {
-        ManifestKind::Npm => serde_json::from_str::<serde_json::Value>(src)
-            .ok()
-            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(String::from)),
+        ManifestKind::Npm => serde_json::from_str::<Npm>(src).ok().map(|p| p.name),
         ManifestKind::Cargo => toml_name(src, "package"),
         ManifestKind::Python => toml_name(src, "project").or_else(|| toml_name(src, "tool.poetry")),
     };
