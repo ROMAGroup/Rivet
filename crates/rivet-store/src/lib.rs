@@ -12,11 +12,13 @@ mod ci;
 mod events;
 mod flow;
 mod pushes;
+mod verify;
 mod work;
 
 pub use changes::ApplyOutcome;
 pub use events::{Appended, Claim, ClaimedEvent, FailOutcome, Lease, NewEvent, QueueAge, QueueCounts, RetryPolicy};
 pub use pushes::StoredPush;
+pub use verify::{Verified, verify};
 pub use work::{OUTCOMES, WorkResult};
 
 use rusqlite::{Connection, TransactionBehavior};

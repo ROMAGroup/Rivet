@@ -27,9 +27,10 @@ fi
 unset RIVET_GITHUB_PRIVATE_KEY_B64
 
 # Save Rivet's settings for `rivet-cmd`, so admin commands run over
-# `fly ssh console` see the same configuration as the services.
+# `fly ssh console` see the same configuration as the services. None of them
+# needs the webhook secret.
 install -d -m 700 /run/rivet-admin
-(umask 077 && declare -px | grep '^declare -x RIVET_' > /run/rivet-admin/env || true)
+(umask 077 && declare -px | grep '^declare -x RIVET_' | grep -v '^declare -x RIVET_GITHUB_WEBHOOK_SECRET' > /run/rivet-admin/env || true)
 
 # glibc keeps freed memory for each thread, and `rivet serve` starts one for
 # each connection: large bodies left it holding a third more than it used.
@@ -47,7 +48,10 @@ rm -f "$db.worker.beat"
 
 "${as_rivet[@]}" rivet serve --db "$db" --addr 0.0.0.0:8080 &
 serve=$!
-"${as_rivet[@]}" rivet worker --db "$db" --data "$data/repos" &
+# The webhook secret is for the server only: the worker reads what strangers
+# wrote, and runs Git on it.
+env -u RIVET_GITHUB_WEBHOOK_SECRET -u RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS -u RIVET_GITHUB_WEBHOOK_SECRET_FILE \
+    "${as_rivet[@]}" rivet worker --db "$db" --data "$data/repos" &
 worker=$!
 
 trap 'kill -TERM "$serve" "$worker" 2>/dev/null' TERM INT

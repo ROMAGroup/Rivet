@@ -648,7 +648,7 @@ impl Worker {
         cmd.args([command, "--db"]).arg(self.db()).arg("--data").arg(self.dir.join("repos")).args(extra);
         cmd.env("RIVET_GITHUB_CLIENT_ID", "Iv1.test")
             .env("RIVET_GITHUB_PRIVATE_KEY_FILE", self.dir.join("key.pem"))
-            .env("RIVET_GITHUB_WEBHOOK_SECRET", "0123456789abcdef")
+            .env_remove("RIVET_GITHUB_WEBHOOK_SECRET") // the worker has no use for it
             .env_remove("RIVET_GITHUB_WEBHOOK_SECRET_FILE")
             .env("RIVET_GITHUB_API_BASE", &self.api)
             .env("RIVET_GITHUB_GIT_BASE", format!("https://127.0.0.1:{}", self.git))

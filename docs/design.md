@@ -60,7 +60,7 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
 | `rivet-store` | SQLite (WAL): event log and work queue, repositories, change requests, analysis cache, passports |
 | `rivet-index` | Git reading via the `git` CLI, language detection, manifests, per-file extraction, diff, Change Graph |
 | `rivet-passport` | Computes and renders the Change Passport |
-| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `make-room`, `index`, `passport`, `flow`, `mcp` |
+| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `verify-db`, `make-room`, `index`, `passport`, `flow`, `mcp` |
 
 ### Event flow
 1. `rivet serve` checks size (25 MB, GitHub's limit), headers and the

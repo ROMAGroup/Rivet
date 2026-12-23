@@ -154,6 +154,49 @@ pub struct TreeEntry {
 /// a file as having no changed lines).
 const NO_REPO_ATTRIBUTES: &str = "attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
+/// What Git gets to see of Rivet's own environment: where things are, and
+/// how to reach the network. Nothing else, above all none of the secrets
+/// there, and none of the settings that would change what Git does.
+const PASSED_ON: &[&str] = &[
+    "PATH",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "TMPDIR",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    // Without these no program starts on Windows, or finds the user's files.
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "SystemDrive",
+    #[cfg(windows)]
+    "PATHEXT",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "HOMEDRIVE",
+    #[cfg(windows)]
+    "HOMEPATH",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "ProgramData",
+    #[cfg(windows)]
+    "TEMP",
+    #[cfg(windows)]
+    "TMP",
+];
+
 /// Most memory one Git process may allocate, in KiB. What Git needs depends
 /// on the repository, and the Machine also has to answer webhooks: past this
 /// Git fails and says so, instead of the system stopping Rivet.
@@ -221,6 +264,7 @@ impl GitRepo {
         } else {
             Command::new("git")
         };
+        cmd.env_clear().envs(PASSED_ON.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
         cmd.arg("-C")
             .arg(&self.dir)
             .args(["-c", "core.quotepath=off", "-c", "diff.noprefix=false", "-c", "color.ui=never"])
@@ -231,9 +275,7 @@ impl GitRepo {
             // What went wrong is read from Git's messages.
             .env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE");
+            .env("GIT_OPTIONAL_LOCKS", "0");
         cmd
     }
 

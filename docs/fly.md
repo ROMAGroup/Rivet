@@ -62,12 +62,14 @@ Machine as environment variables. Nothing secret goes in `fly.toml`.
 | Secret | Value |
 |--------|-------|
 | `RIVET_GITHUB_WEBHOOK_SECRET` | The webhook secret also entered in RivetGA (32+ random characters) |
+| `RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS` | Only while the webhook secret is [changed](rivetga-setup.md#changing-the-webhook-secret-studio-lead) |
 | `RIVET_GITHUB_CLIENT_ID` | RivetGA's Client ID |
 | `RIVET_GITHUB_PRIVATE_KEY_B64` | RivetGA's `.pem` file, base64-encoded |
 
 The start script decodes the key into `/run/rivet/github-app.pem` (mode
 600, outside the volume, gone when the Machine stops) and removes the
-variable before starting Rivet.
+variable before starting Rivet. The worker, which reads what strangers wrote,
+gets no webhook secret, and the Git it starts none of Rivet's settings.
 
 ## Steps (studio lead)
 Commands are for PowerShell on Windows.
@@ -199,7 +201,12 @@ a dropped or edited migration.
    database; restore the volume from the snapshot the failed run names instead
    (`fly volumes create rivet_data --snapshot-id <id> --region iad`, and
    move the Machine to it), or fix forward.
-3. Turn the kill switch on when `main` is good again.
+3. After a restore, check the database before anything else:
+   `fly ssh console -C "rivet-cmd verify-db --db /data/rivet.db"`. It changes
+   nothing, compares every stored delivery with its checksum and ends with an
+   error if something is wrong. Then run `reconcile` for each repository: what
+   arrived after the snapshot is not in it.
+4. Turn the kill switch on when `main` is good again.
 
 ## Running it
 - Logs: `fly logs`. State: `fly status`.

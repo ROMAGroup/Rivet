@@ -126,8 +126,8 @@ pub struct AppConfig {
     pub issuer: String,
     /// PEM private key.
     pub private_key: Secret,
-    /// Webhook secret.
-    pub webhook_secret: Secret,
+    /// Webhook secret, if it is set: only `rivet serve` needs it.
+    pub webhook_secret: Option<Secret>,
     /// REST API root, `https://api.github.com` unless GitHub Enterprise.
     pub api_base: String,
 }
@@ -144,6 +144,8 @@ pub mod env {
     pub const WEBHOOK_SECRET_FILE: &str = "RIVET_GITHUB_WEBHOOK_SECRET_FILE";
     /// The webhook secret itself, when a file is not practical.
     pub const WEBHOOK_SECRET: &str = "RIVET_GITHUB_WEBHOOK_SECRET";
+    /// The secret before that, while GitHub is being told the new one.
+    pub const WEBHOOK_SECRET_PREVIOUS: &str = "RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS";
     /// Optional REST API root for GitHub Enterprise Server.
     pub const API_BASE: &str = "RIVET_GITHUB_API_BASE";
 }
@@ -164,7 +166,9 @@ impl AppConfig {
             get(env::PRIVATE_KEY_FILE).ok_or_else(|| GithubError::Config(format!("set {}", env::PRIVATE_KEY_FILE)))?;
         let private_key = std::fs::read(&key_path)
             .map_err(|e| GithubError::Config(format!("cannot read {}: {e}", env::PRIVATE_KEY_FILE)))?;
-        let webhook_secret = webhook_secret_from_lookup(&get)?;
+        // Not needed here, but one that is set has to be in order.
+        let is_set = [env::WEBHOOK_SECRET_FILE, env::WEBHOOK_SECRET].into_iter().any(|name| get(name).is_some());
+        let webhook_secret = is_set.then(|| webhook_secret_from_lookup(&get)).transpose()?;
         let api_base = get(env::API_BASE).unwrap_or_else(|| "https://api.github.com".into());
         if !api_base.starts_with("https://") && !is_plain_loopback(&api_base) {
             return Err(GithubError::Config("the API base must use https".into()));
@@ -216,8 +220,20 @@ pub fn webhook_secret_from_lookup(get: impl Fn(&str) -> Option<String>) -> Resul
             return Err(GithubError::Config(format!("set {} (or {})", env::WEBHOOK_SECRET_FILE, env::WEBHOOK_SECRET)));
         }
     };
+    long_enough(secret, "the webhook secret")
+}
+
+/// Reads the previous webhook secret, when there is one.
+pub fn previous_webhook_secret_from_lookup(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Secret>, GithubError> {
+    let set = get(env::WEBHOOK_SECRET_PREVIOUS).filter(|v| !v.is_empty());
+    set.map(|v| long_enough(v.into_bytes(), env::WEBHOOK_SECRET_PREVIOUS)).transpose()
+}
+
+fn long_enough(secret: Vec<u8>, what: &str) -> Result<Secret, GithubError> {
     if secret.len() < 16 {
-        return Err(GithubError::Config("the webhook secret must be at least 16 characters".into()));
+        return Err(GithubError::Config(format!("{what} must be at least 16 characters")));
     }
     Ok(Secret(secret))
 }

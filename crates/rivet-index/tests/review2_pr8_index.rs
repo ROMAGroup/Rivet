@@ -90,7 +90,8 @@ fn rv2_fetch_sends_the_auth_header() {
     std::fs::create_dir_all(&dir).unwrap();
     let log = dir.join("log");
     let script = format!(
-        "#!/bin/sh\nprintf '%s|%s=%s\\n' \"$*\" \"$GIT_CONFIG_KEY_0\" \"$GIT_CONFIG_VALUE_0\" >> \"$RV2_FETCH_LOG\"\nexec '{real}' \"$@\"\n"
+        "#!/bin/sh\nprintf '%s|%s=%s\\n' \"$*\" \"$GIT_CONFIG_KEY_0\" \"$GIT_CONFIG_VALUE_0\" >> '{}'\nexec '{real}' \"$@\"\n",
+        log.display() // Rivet hands Git none of its own variables
     );
     let fake = dir.join("git");
     std::fs::write(&fake, script).unwrap();
