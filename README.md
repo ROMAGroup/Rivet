@@ -22,12 +22,18 @@ Rivet works alongside your existing tools and CI infrastructure. It does not req
 
 ## Status
 
-All seven milestones are built. Rivet receives RivetGA webhooks, stores them durably, indexes the pull request's base and head, and publishes a **Change Passport** check run listing changed files and symbols, downstream code with evidence, tests to run, related open pull requests, and what it couldn't determine. It also reads CI results, ranks CI checks by history, explains failed checks, warns of collisions with open pull requests, times review and CI waits (`rivet flow`) and serves its findings to agents (`rivet mcp`). It runs on Fly.io ([docs/fly.md](docs/fly.md)); each merge to `main` deploys by itself once CI passes, schema changes included.
+All seven milestones are built. Rivet receives webhooks from its GitHub App, stores them durably, indexes the pull request's base and head, and publishes a **Change Passport** check run listing changed files and symbols, downstream code with evidence, tests to run, related open pull requests, and what it couldn't determine. It also reads CI results, ranks CI checks by history, explains failed checks, warns of collisions with open pull requests, times review and CI waits (`rivet flow`) and serves its findings to agents (`rivet mcp`). ROMA runs its own, for its own repositories only.
 
 - How it works: [docs/design.md](docs/design.md)
-- Connecting RivetGA and hosting options: [docs/rivetga-setup.md](docs/rivetga-setup.md)
-- Hosting on Fly.io: [docs/fly.md](docs/fly.md)
+- Running your own: [docs/self-hosting.md](docs/self-hosting.md)
+- ROMA's own: the GitHub App ([docs/rivetga-setup.md](docs/rivetga-setup.md)) and its hosting ([docs/fly.md](docs/fly.md))
 - Measured speed: [docs/performance.md](docs/performance.md)
+
+## Run it on your own hosting
+
+There is no shared Rivet to install. You register your own GitHub App and run
+Rivet on your own machine or hosting account, in seven steps and from about $4
+a month, paid to your host: [docs/self-hosting.md](docs/self-hosting.md).
 
 ## Use it today, without hosting
 
@@ -51,3 +57,11 @@ over MCP: `rivet mcp --db FILE` serves `get_change_context`,
 stdio ([docs/design.md](docs/design.md), "Agent-Aware Integration").
 `rivet flow --db FILE --repo github:OWNER/NAME --markdown` shows where
 merged pull requests waited: review, CI or merging.
+
+## License
+
+Rivet is source-available, not open source: the
+[PolyForm Perimeter License 1.0.1](LICENSE). You may run, change and share it
+for any purpose, your company's work included, except to provide others with a
+product that competes with Rivet, even a free one. The license text is what
+counts.
