@@ -104,9 +104,8 @@ Commands are for PowerShell on Windows.
    repositories").
 10. Optional, for pull requests opened before step 9:
     `fly ssh console -C "rivet-cmd reconcile --db /data/rivet.db --data /data/repos --repo github:ROMAGroup/<repo>"`
-    It shares the mirrors with the worker, so run it while `rivet status`
-    shows nothing pending. If the two do meet, one of them fails and the event
-    is tried again.
+    It can run at any time: it takes turns with the worker, one pull request
+    after the other.
 
 ## Automated deploys
 After the first deploy, `.github/workflows/deploy.yml` deploys every
@@ -201,7 +200,12 @@ a dropped or edited migration.
 - Queue counts: `fly ssh console -C "rivet-cmd status --db /data/rivet.db"`.
 - Retry events that ran out of attempts:
   `fly ssh console -C "rivet-cmd requeue-dead --db /data/rivet.db"`.
-- Changing a secret or deploying restarts the Machine. GitHub doesn't retry
+- Changing a secret or deploying restarts the Machine. Requests and events
+  that Rivet is working on are finished or put back first, within Fly's
+  `kill_timeout` of 30 seconds. GitHub doesn't retry
   deliveries that fail during a restart; redeliver them from RivetGA's
   Advanced tab, or run `reconcile`.
+- `GitHub is away` in the log needs nothing: events wait until it answers. If
+  it goes on, look at GitHub's status page, then at RivetGA. When only one
+  repository is meant, its events wait for a day.
 - Fly snapshots volumes daily; the first 10 GB of snapshots a month are free.

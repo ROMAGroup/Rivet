@@ -201,3 +201,34 @@ fn default_bind_is_loopback() {
     let srv = Served::start("defaddr", &["--threads", "1"]);
     assert!(srv.addr.ip().is_loopback(), "default bind is {}", srv.addr);
 }
+
+/// A deploy stops the server in the middle of a delivery. GitHub would not
+/// send it again, so it is finished first; nothing new is taken in.
+#[test]
+#[cfg(unix)]
+fn a_server_told_to_stop_finishes_the_delivery_it_is_reading() {
+    let mut srv = Served::start("term", &["--addr", "127.0.0.1:0", "--threads", "1"]);
+    let _silent = TcpStream::connect(srv.addr).unwrap();
+    let body = vec![b' '; 5000];
+    let mut s = TcpStream::connect(srv.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let head = post_head("term-1", 5000).replace(&format!("sha256={}", "0".repeat(64)), &sign(&body));
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(&body[..4000]).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let told = std::process::Command::new("kill").args(["-TERM", &srv.child.id().to_string()]).status().unwrap();
+    assert!(told.success());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(TcpStream::connect(srv.addr).is_err(), "still takes in new connections");
+    s.write_all(&body[4000..]).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 202"), "{out}");
+    let started = std::time::Instant::now();
+    while srv.alive() {
+        assert!(started.elapsed() < Duration::from_secs(15), "still running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(srv.child.wait().unwrap().success());
+    assert_eq!(Store::open(&srv.dir.join("r.db")).unwrap().queue_counts().unwrap().pending, 1);
+}

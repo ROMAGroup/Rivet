@@ -5,10 +5,11 @@
 //! user's Git config cannot change the output, and validates revisions so
 //! they can never be read as options.
 
+use crate::process::{Cut, Limits, Timed};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use thiserror::Error;
 
 /// A Git failure.
@@ -45,7 +46,53 @@ pub enum GitError {
     /// The volume has too little room. Trying again later may work.
     #[error("not enough disk space: {0}")]
     NoSpace(String),
+    /// Git did not finish in time and was stopped.
+    #[error("git {0} took too long and was stopped")]
+    TimedOut(String),
+    /// Git was stopped because Rivet is stopping.
+    #[error("git {0} was stopped: Rivet is stopping")]
+    Stopped(String),
 }
+
+/// What Git says when the network or the server is the trouble, whatever
+/// was asked for.
+const NOT_REACHED: &[&str] = &[
+    "could not resolve",
+    "failed to connect",
+    "couldn't connect",
+    "connection timed out",
+    "connection reset",
+    "connection refused",
+    "operation timed out",
+    "operation too slow",
+    "empty reply from server",
+    "recv failure",
+    "send failure",
+    "early eof",
+    "unexpected disconnect",
+    "transfer closed with",
+    "hung up unexpectedly",
+    // TLS that breaks off, as OpenSSL and GnuTLS say it. Not a certificate
+    // that is wrong: that does not pass by itself.
+    "ssl_error_syscall",
+    "ssl_read",
+    "ssl_write",
+    "ssl connection timeout",
+    "unexpected eof while reading",
+    "gnutls recv error",
+    "gnutls send error",
+    "gnutls_handshake() failed",
+    "tls connection was non-properly terminated",
+    // HTTP/2 that does.
+    "was not closed cleanly",
+    "was reset by",
+    "error in the http2 framing layer",
+    "requested url returned error: 5",
+    "requested url returned error: 429",
+];
+
+/// What Git says, besides, when the server did answer and refused.
+const REFUSED: &[&str] = &["remote error:", "not our ref", "certificate"];
 
 impl GitError {
     /// True when the disk had no room: nothing is wrong with what was asked.
@@ -61,6 +108,18 @@ impl GitError {
     /// True when the same request can never work: it is over a limit.
     pub fn is_final(&self) -> bool {
         matches!(self, GitError::TooLarge { .. } | GitError::TooMuchMemory)
+    }
+
+    /// True when the server could not be reached, failed or limits us: any
+    /// fetch would have ended like this.
+    pub fn is_unavailable(&self) -> bool {
+        let any = |of: &[&str]| of.iter().any(|m| self.said(m));
+        !out_of_memory(self) && !any(REFUSED) && any(NOT_REACHED)
+    }
+
+    /// True when Git was stopped for taking too long.
+    pub fn is_timed_out(&self) -> bool {
+        matches!(self, GitError::TimedOut(_))
     }
 
     /// True when Git's own message (not one passed on from the server)
@@ -118,18 +177,29 @@ pub const LIST_CUT: &str = "the list of files was too long to read to its end";
 pub struct GitRepo {
     dir: PathBuf,
     max_file_bytes: Option<u64>,
+    limits: Limits,
 }
 
 impl GitRepo {
     /// Uses the repository at `dir`. Nothing is checked until first use.
     pub fn new(dir: &Path) -> GitRepo {
-        GitRepo { dir: dir.to_path_buf(), max_file_bytes: None }
+        GitRepo { dir: dir.to_path_buf(), max_file_bytes: None, limits: Limits::default() }
     }
 
     /// The same repository, where no file Git writes may grow past `bytes`
     /// (Linux). A fetch writes one pack, so this bounds what it can add.
     pub fn with_max_file(self, bytes: u64) -> GitRepo {
         GitRepo { max_file_bytes: Some(bytes), ..self }
+    }
+
+    /// The same repository, with a deadline and a way to stop its Git
+    /// processes.
+    pub fn with_limits(self, limits: Limits) -> GitRepo {
+        GitRepo { limits, ..self }
+    }
+
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     /// The repository directory.
@@ -180,7 +250,7 @@ impl GitRepo {
     pub(crate) fn stream<T>(&self, args: &[&str], read: impl FnOnce(&mut dyn BufRead) -> Result<T>) -> Result<T> {
         let mut cmd = self.command();
         cmd.args(args);
-        stream(cmd, &args.join(" "), read)
+        stream(cmd, &args.join(" "), &self.limits, read)
     }
 
     /// Resolves a revision to a full commit id.
@@ -265,16 +335,17 @@ impl GitRepo {
     pub(crate) fn blob_reader(&self) -> Result<BlobReader> {
         let mut cmd = self.command();
         cmd.args(["cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().ok_or_else(|| GitError::Parse("no stdin".into()))?;
-        let stdout = child.stdout.take().ok_or_else(|| GitError::Parse("no stdout".into()))?;
+        let mut child = Timed::spawn(&mut cmd, &self.limits)?;
+        let stdin = child.child().stdin.take().ok_or_else(|| GitError::Parse("no stdin".into()))?;
+        let stdout = child.child().stdout.take().ok_or_else(|| GitError::Parse("no stdout".into()))?;
         Ok(BlobReader { child, stdin, stdout: BufReader::new(stdout) })
     }
 }
 
 /// A running `git cat-file --batch`.
 pub(crate) struct BlobReader {
-    child: Child,
+    /// Stopped when this is dropped.
+    child: Timed,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
@@ -287,6 +358,15 @@ impl BlobReader {
     /// Reads up to [`BlobReader::AT_ONCE`] blobs. Missing ones, and objects
     /// that aren't blobs, are left out.
     pub(crate) fn read(&mut self, oids: &[&str]) -> Result<HashMap<String, Vec<u8>>> {
+        self.read_some(oids).map_err(|e| match self.child.why_stopped() {
+            // A broken pipe says nothing of the reason.
+            Some(Cut::TimedOut) => GitError::TimedOut("cat-file".into()),
+            Some(Cut::Stopped) => GitError::Stopped("cat-file".into()),
+            None => e,
+        })
+    }
+
+    fn read_some(&mut self, oids: &[&str]) -> Result<HashMap<String, Vec<u8>>> {
         if let Some(bad) = oids.iter().find(|o| !rivet_core::event::is_object_id(o)) {
             return Err(GitError::BadRevision(bad.to_string()));
         }
@@ -318,17 +398,15 @@ impl BlobReader {
     }
 }
 
-impl Drop for BlobReader {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 /// Runs `cmd` as [`GitRepo::stream`] does; `args` names it in an error.
-pub(crate) fn stream<T>(mut cmd: Command, args: &str, read: impl FnOnce(&mut dyn BufRead) -> Result<T>) -> Result<T> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+pub(crate) fn stream<T>(
+    mut cmd: Command,
+    args: &str,
+    limits: &Limits,
+    read: impl FnOnce(&mut dyn BufRead) -> Result<T>,
+) -> Result<T> {
+    let mut child = Timed::spawn(cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()), limits)?;
+    let (stdout, stderr) = (child.child().stdout.take(), child.child().stderr.take());
     let (Some(stdout), Some(mut stderr)) = (stdout, stderr) else { return Err(GitError::Parse("no output".into())) };
     // Read on another thread, so a full pipe can't block Git; only the
     // start is kept.
@@ -342,12 +420,16 @@ pub(crate) fn stream<T>(mut cmd: Command, args: &str, read: impl FnOnce(&mut dyn
     let got = read(&mut out);
     let stopped = got.is_err() || !out.fill_buf().map_or(true, <[u8]>::is_empty);
     drop(out);
-    if stopped {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
+    // First, whether Git had to be stopped: then what was read of its output
+    // is not all of it.
+    let ended = if stopped { child.end() } else { child.wait()?.map(Some) };
     let stderr = messages.join().unwrap_or_default();
-    if !stopped && !status.success() {
+    let status = match ended {
+        Ok(status) => status,
+        Err(Cut::TimedOut) => return Err(GitError::TimedOut(args.to_string())),
+        Err(Cut::Stopped) => return Err(GitError::Stopped(args.to_string())),
+    };
+    if status.is_some_and(|s| !s.success()) {
         return Err(GitError::Failed {
             args: args.to_string(),
             stderr: String::from_utf8_lossy(&stderr).trim().chars().take(500).collect(),
@@ -516,6 +598,110 @@ mod tests {
         assert!(!out_of_memory(&failed("remote: fatal: Out of memory, malloc failed\nfatal: early EOF")));
         assert!(failed("fatal: write error: No space left on device").is_no_space());
         assert!(!failed("remote: No space left on device").is_no_space());
+    }
+
+    #[test]
+    fn trouble_reaching_the_server_is_told_from_a_refusal() {
+        let failed = |stderr: &str| GitError::Failed { args: "fetch".into(), stderr: stderr.into() }.is_unavailable();
+        let url = "fatal: unable to access 'https://git.studio.example/a/b.git/':";
+        for why in [
+            "Could not resolve host: git.studio.example",
+            "Failed to connect to git.studio.example port 443 after 1 ms: Couldn't connect to server",
+            "The requested URL returned error: 502",
+            "The requested URL returned error: 429",
+            "Operation too slow. Less than 1000 bytes/sec transferred the last 60 seconds",
+            "Recv failure: Connection reset by peer",
+            // OpenSSL, then GnuTLS, which Debian's Git uses.
+            "OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to git.studio.example:443",
+            "OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 104",
+            "OpenSSL SSL_read: error:0A000126:SSL routines::unexpected eof while reading, errno 0",
+            "SSL connection timeout",
+            "GnuTLS recv error (-110): The TLS connection was non-properly terminated.",
+            "gnutls_handshake() failed: The TLS connection was non-properly terminated.",
+            "Send failure: Broken pipe",
+        ] {
+            assert!(failed(&format!("{url} {why}")), "{why}");
+        }
+        // In the middle of a pack.
+        for why in [
+            "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: INTERNAL_ERROR (err 2)",
+            "error: RPC failed; curl 92 HTTP/2 stream 5 was reset by server",
+            "error: RPC failed; curl 16 Error in the HTTP2 framing layer",
+            "error: RPC failed; curl 18 transfer closed with outstanding read data remaining",
+            "error: RPC failed; curl 56 GnuTLS recv error (-54): Error in the pull function.",
+            "fatal: the remote end hung up unexpectedly",
+            "fetch-pack: unexpected disconnect while reading sideband packet",
+        ] {
+            assert!(
+                failed(&format!("remote: Counting objects\n{why}\nfatal: fetch-pack: invalid index-pack output")),
+                "{why}"
+            );
+        }
+        for why in [
+            "The requested URL returned error: 403",
+            "The requested URL returned error: 404",
+            "SSL certificate problem: unable to get local issuer certificate",
+            "server certificate verification failed. CAfile: none CRLfile: none",
+        ] {
+            assert!(!failed(&format!("{url} {why}")), "{why}");
+        }
+        // It did answer: with a no.
+        assert!(!failed("fatal: git upload-pack: not our ref aaaa\nfatal: the remote end hung up unexpectedly"));
+        assert!(!failed("fatal: remote error: access denied\nfatal: the remote end hung up unexpectedly"));
+        assert!(!failed("fatal: remote error: upload-pack: not our ref aaaa"));
+        assert!(!failed("remote: Connection reset\nfatal: bad object"));
+        assert!(!failed("fatal: Out of memory, malloc failed\nfatal: early EOF"));
+    }
+
+    /// Over real HTTP servers, with the messages this Git really gives.
+    #[test]
+    fn a_failing_or_missing_server_reads_as_unavailable() {
+        use std::net::TcpListener;
+        let t = TestRepo::new("git-down");
+        t.commit(&[("a", "1")], "a");
+        let fetch = |port: u16| {
+            let mut cmd = GitRepo::new(t.path()).command();
+            cmd.env("NO_PROXY", "127.0.0.1").env("no_proxy", "127.0.0.1");
+            cmd.args(["fetch", "--quiet", &format!("http://127.0.0.1:{port}/a.git"), "main"]);
+            stream(cmd, "fetch", &Limits::default(), |_| Ok(())).unwrap_err()
+        };
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(fetch(free).is_unavailable(), "{}", fetch(free));
+        for (answer, unavailable) in [
+            ("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", true),
+            ("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", true),
+            ("", true),
+            ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", false),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for c in l.incoming().flatten() {
+                    let mut line = String::new();
+                    let mut r = BufReader::new(c);
+                    while r.read_line(&mut line).is_ok_and(|n| n > 2) {}
+                    let _ = r.get_mut().write_all(answer.as_bytes());
+                }
+            });
+            let e = fetch(port);
+            assert_eq!(e.is_unavailable(), unavailable, "{e}");
+        }
+    }
+
+    /// `cat-file` is stopped while Rivet works on what it read. That it is
+    /// gone then shows as a broken pipe.
+    #[test]
+    fn a_reader_stopped_for_its_time_says_so() {
+        let t = TestRepo::new("git-late");
+        t.commit(&[("a", "1")], "a");
+        let blob = t.git(&["rev-parse", "HEAD:a"]);
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let repo = GitRepo::new(t.path()).with_limits(Limits { until: Some(until), ..Default::default() });
+        let mut reader = repo.blob_reader().unwrap();
+        assert_eq!(reader.read(&[&blob]).unwrap()[&blob], b"1");
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        let e = reader.read(&[&blob]).unwrap_err();
+        assert!(e.is_timed_out(), "{e:?}");
     }
 
     #[test]

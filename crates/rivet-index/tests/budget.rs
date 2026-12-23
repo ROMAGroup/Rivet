@@ -4,11 +4,13 @@
 use rivet_core::cache::{BlobCache, MemoryCache, Never};
 use rivet_index::diff::{MAX_CHANGED_FILES, MAX_HUNKS};
 use rivet_index::git::{GitRepo, MAX_TREE_FILES, testrepo::TestRepo};
-use rivet_index::{ChangeGraph, IndexOptions, IndexStats, compare, index_commit};
+use rivet_index::process::Limits;
+use rivet_index::{ChangeGraph, IndexError, IndexOptions, IndexStats, compare, index_commit};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// A cache that counts the bytes it is given to store.
 #[derive(Default)]
@@ -218,4 +220,37 @@ fn nested_projects_do_not_multiply_module_names() {
     assert!(g.left_out.iter().any(|l| l.contains("fewer names")), "{:?}", g.left_out);
     let (g, ..) = index(&files[..200], &IndexOptions::default());
     assert!(g.left_out.is_empty(), "{:?}", g.left_out);
+}
+
+/// Everything comes from the cache, slowly, so no Git process is running
+/// that its deadline could stop.
+struct SlowCache(MemoryCache, Duration);
+
+impl BlobCache for SlowCache {
+    type Error = Never;
+    fn get_many(&self, a: &str, v: u32, ids: &[&str]) -> Result<HashMap<String, Vec<u8>>, Self::Error> {
+        std::thread::sleep(self.1);
+        self.0.get_many(a, v, ids)
+    }
+    fn put_many(&self, a: &str, v: u32, entries: &[(&str, &[u8])]) -> Result<(), Self::Error> {
+        self.0.put_many(a, v, entries)
+    }
+}
+
+/// The deadline is for the whole of the work, not only for Git's share.
+#[test]
+fn the_time_for_all_of_it_covers_the_analysis_too() {
+    let t = TestRepo::new("budget-time");
+    let files: Vec<(String, String)> = (0..640).map(|i| (format!("f{i}.rs"), format!("fn f{i}() {{}}\n"))).collect();
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+    let head = t.commit(&files, "many");
+    let mut cache = SlowCache(MemoryCache::default(), Duration::ZERO);
+    let opts = IndexOptions::default();
+    index_commit(&GitRepo::new(t.path()), &head, &cache, &opts).unwrap();
+    cache.1 = Duration::from_millis(300); // ten batches
+    let limits = Limits { until: Some(Instant::now() + Duration::from_millis(1500)), ..Default::default() };
+    let e = index_commit(&GitRepo::new(t.path()).with_limits(limits), &head, &cache, &opts).unwrap_err();
+    assert!(matches!(&e, IndexError::Git(e) if e.is_timed_out()), "{e:?}");
+    let far = Limits { until: Some(Instant::now() + Duration::from_secs(600)), ..Default::default() };
+    index_commit(&GitRepo::new(t.path()).with_limits(far), &head, &cache, &opts).unwrap();
 }

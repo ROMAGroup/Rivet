@@ -961,18 +961,54 @@ pub fn counts_are_minimum(p: &ChangePassport) -> bool {
     p.unknowns.iter().any(|u| u.code == INCOMPLETE)
 }
 
-/// Code of the unknown that says the change was never fetched.
-const NOT_FETCHED: &str = "not-fetched";
-
-/// True for a passport that says only that the change was not analysed.
-pub fn is_not_fetched(p: &ChangePassport) -> bool {
-    p.unknowns.iter().any(|u| u.code == NOT_FETCHED)
+/// Why nothing in a change was analysed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GaveUp {
+    /// Fetching it goes over a limit.
+    TooLarge,
+    /// Fetching and reading it takes longer than Rivet spends on one change.
+    TooSlow,
 }
 
-/// The passport of a change that is too large to fetch: nothing is known
-/// about what it touches, and `why` says so in place of empty lists that
-/// would read as "no impact".
-pub fn not_fetched(repo: &RepoKey, number: u64, base_sha: &str, head_sha: &str, why: &str) -> ChangePassport {
+impl GaveUp {
+    /// Code of the unknown that says so.
+    fn code(self) -> &'static str {
+        match self {
+            GaveUp::TooLarge => "not-fetched",
+            GaveUp::TooSlow => "took-too-long",
+        }
+    }
+
+    /// For after "this change".
+    pub fn says(self) -> &'static str {
+        match self {
+            GaveUp::TooLarge => "is too large to fetch",
+            GaveUp::TooSlow => "takes too long",
+        }
+    }
+}
+
+/// Why a passport says only that the change was not analysed, if it does.
+pub fn gave_up(p: &ChangePassport) -> Option<GaveUp> {
+    let says = |why: &GaveUp| p.unknowns.iter().any(|u| u.code == why.code());
+    [GaveUp::TooLarge, GaveUp::TooSlow].into_iter().find(says)
+}
+
+/// The passport of a change that Rivet gave up on: nothing is known about
+/// what it touches, and `limit` says so in place of empty lists that would
+/// read as "no impact".
+pub fn not_analysed(
+    repo: &RepoKey,
+    number: u64,
+    base_sha: &str,
+    head_sha: &str,
+    why: GaveUp,
+    limit: &str,
+) -> ChangePassport {
+    let what = match why {
+        GaveUp::TooLarge => "fetching it takes",
+        GaveUp::TooSlow => "fetching and reading it takes",
+    };
     let unknown = |code: &str, summary: String| Unknown { code: code.into(), summary, evidence: vec![] };
     ChangePassport {
         schema: PASSPORT_SCHEMA.into(),
@@ -992,9 +1028,9 @@ pub fn not_fetched(repo: &RepoKey, number: u64, base_sha: &str, head_sha: &str, 
         ci_failures: vec![],
         collisions: vec![],
         unknowns: vec![unknown(
-            NOT_FETCHED,
+            why.code(),
             format!(
-                "Rivet did not analyse this change: fetching it takes {why}. What it touches and what depends on it is unknown. A new push is tried again."
+                "Rivet did not analyse this change: {what} {limit}. What it touches and what depends on it is unknown. A new push is tried again."
             ),
         )],
         stats: PassportStats::default(),

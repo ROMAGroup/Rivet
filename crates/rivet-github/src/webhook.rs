@@ -53,6 +53,38 @@ impl WebhookHeaders {
     }
 }
 
+/// Whose a delivery is, read without looking at the rest of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Source {
+    /// `owner/name` of the repository, when it is about one.
+    pub repo: Option<String>,
+    /// The installation it was sent for.
+    pub installation: Option<u64>,
+}
+
+impl Source {
+    /// Reads a stored body. One that can't be read has no source.
+    pub fn of(body: &[u8]) -> Source {
+        #[derive(serde::Deserialize)]
+        struct Named {
+            full_name: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Numbered {
+            id: u64,
+        }
+        #[derive(serde::Deserialize)]
+        struct Body {
+            repository: Option<Named>,
+            installation: Option<Numbered>,
+        }
+        serde_json::from_slice::<Body>(body).map_or_else(
+            |_| Source::default(),
+            |b| Source { repo: b.repository.map(|r| r.full_name), installation: b.installation.map(|i| i.id) },
+        )
+    }
+}
+
 /// True when a signature has the form GitHub gives it: `sha256=` and 64 hex
 /// digits. Any other can't be right, so its body need not be read.
 pub fn signature_is_well_formed(header: &str) -> bool {
@@ -82,6 +114,18 @@ pub fn sign(secret: &[u8], body: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_is_read_from_any_event() {
+        let of = |body: &str| Source::of(body.as_bytes());
+        let both =
+            of(r#"{"action":"x","installation":{"id":7,"node_id":"n"},"repository":{"id":1,"full_name":"a/b"}}"#);
+        assert_eq!(both, Source { repo: Some("a/b".into()), installation: Some(7) });
+        assert_eq!(of(r#"{"installation":{"id":7},"repositories":[]}"#), Source { repo: None, installation: Some(7) });
+        for odd in ["", "{", "[]", "{}", r#"{"repository":null}"#, r#"{"repository":3}"#] {
+            assert_eq!(of(odd), Source::default(), "{odd}");
+        }
+    }
 
     #[test]
     fn github_documented_example() {

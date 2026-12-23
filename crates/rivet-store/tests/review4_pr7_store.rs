@@ -51,9 +51,9 @@ fn requeue_dead_leaves_done_and_leased_events_alone() {
         store.append_event(&ev).unwrap();
     }
     let done = store.claim_next(0, 1_000, policy).unwrap().unwrap();
-    store.complete(done.seq, "ok").unwrap();
+    store.complete(done.lease, "ok").unwrap();
     let dead = store.claim_next(0, 1_000, policy).unwrap().unwrap();
-    assert_eq!(store.fail(dead.seq, "boom", 0, policy).unwrap(), FailOutcome::Dead);
+    assert_eq!(store.fail(dead.lease, "boom", 0, policy).unwrap(), FailOutcome::Dead);
     let leased = store.claim_next(0, 1_000, policy).unwrap().unwrap();
     assert_eq!(leased.delivery_id, "leased");
 

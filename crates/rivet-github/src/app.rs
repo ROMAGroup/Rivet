@@ -47,6 +47,57 @@ pub enum GithubError {
     },
 }
 
+/// Seconds GitHub asks for when it limits without saying how long.
+const LEAST_LIMIT_WAIT: u64 = 60;
+
+/// GitHub can't be reached, is failing or is limiting us: the same request
+/// may work later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outage {
+    /// How many seconds to wait, if known.
+    pub seconds: Option<u64>,
+    /// What else would have ended like this.
+    pub whose: Whose,
+}
+
+/// Whose requests an [`Outage`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whose {
+    /// Any request: a limit on this App or address.
+    Everyone,
+    /// The hourly limit of one installation.
+    Installation,
+    /// GitHub did not say. It may be down, or fail for one repository.
+    Unclear,
+}
+
+impl GithubError {
+    /// What is wrong with GitHub, or `None` when it is about this request.
+    pub fn outage(&self) -> Option<Outage> {
+        let unclear = |seconds| Some(Outage { seconds, whose: Whose::Unclear });
+        match self {
+            GithubError::Transport(_) => unclear(None),
+            GithubError::Status { status, retry_after, message, .. } => {
+                let message = message.to_ascii_lowercase();
+                match status {
+                    408 | 500..=599 => unclear(*retry_after),
+                    // A 403 is also the answer to a missing permission, which
+                    // does not go away by waiting.
+                    429 | 403 if *status == 429 || retry_after.is_some() || message.contains("rate limit") => {
+                        // Going on after any other limit can get the App
+                        // blocked, so what isn't known is for everyone.
+                        let one = message.contains("rate limit exceeded for installation");
+                        let whose = if one { Whose::Installation } else { Whose::Everyone };
+                        Some(Outage { seconds: Some(retry_after.unwrap_or(LEAST_LIMIT_WAIT)), whose })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A secret value whose `Debug` output is redacted.
 #[derive(Clone)]
 pub struct Secret(Vec<u8>);
@@ -329,6 +380,15 @@ impl AppClient {
         Ok(created.id)
     }
 
+    /// Asks GitHub who this App is, which has to do with no repository or
+    /// installation. An answer only when GitHub fails even at that.
+    pub fn outage(&self) -> Option<Outage> {
+        let url = format!("{}/app", self.config.api_base);
+        let answer =
+            self.app_jwt().and_then(|jwt| self.send::<serde_json::Value>("read the App", "GET", &url, &jwt, None));
+        answer.err().and_then(|e| e.outage())
+    }
+
     /// Every open pull request, for reconciliation after missed webhooks.
     pub fn open_pull_requests(
         &self,
@@ -413,7 +473,34 @@ impl AppClient {
 
 #[cfg(test)]
 mod tests {
-    use super::is_plain_loopback;
+    use super::{GithubError, is_plain_loopback};
+
+    #[test]
+    fn an_outage_or_a_limit_is_told_from_a_bad_request() {
+        use super::{Outage, Whose};
+        let outage = |status, message: &str, retry_after| {
+            GithubError::Status { status, what: "x".into(), message: message.into(), retry_after }.outage()
+        };
+        let of = |seconds, whose| Some(Outage { seconds, whose });
+        let everyone = |s| of(Some(s), Whose::Everyone);
+        assert_eq!(outage(403, "API rate limit exceeded", Some(900)), everyone(900));
+        assert_eq!(outage(403, "You have exceeded a secondary rate limit", None), everyone(60));
+        assert_eq!(outage(403, "x", Some(5)), everyone(5));
+        assert_eq!(outage(429, "", None), everyone(60));
+        for s in [403, 429] {
+            let e = outage(s, "API rate limit exceeded for installation ID 12.", Some(900));
+            assert_eq!(e, of(Some(900), Whose::Installation));
+        }
+        assert_eq!(outage(503, "", Some(7)), of(Some(7), Whose::Unclear));
+        for s in [408, 500, 502, 504] {
+            assert_eq!(outage(s, "", None), of(None, Whose::Unclear), "{s}");
+        }
+        assert_eq!(GithubError::Transport("timed out".into()).outage(), of(None, Whose::Unclear));
+        for (s, m) in [(403, "Resource not accessible by integration"), (404, "Not Found"), (422, "x"), (401, "x")] {
+            assert_eq!(outage(s, m, None), None, "{s}");
+        }
+        assert_eq!(GithubError::Key("x".into()).outage(), None);
+    }
 
     #[test]
     fn only_127_0_0_1_itself_may_skip_tls() {

@@ -64,7 +64,7 @@ fn backoff_is_capped() {
     let mut delays = vec![];
     loop {
         let c = store.claim_next(now, 50, policy).unwrap().expect("ready");
-        match store.fail(c.seq, "boom", now, policy).unwrap() {
+        match store.fail(c.lease, "boom", now, policy).unwrap() {
             FailOutcome::RetryAt(at) => {
                 delays.push(at - now);
                 now = at;
@@ -84,7 +84,7 @@ fn requeue_dead_restores_attempts() {
     let mut now = 0;
     loop {
         let c = store.claim_next(now, 50, POLICY).unwrap().unwrap();
-        match store.fail(c.seq, "boom", now, POLICY).unwrap() {
+        match store.fail(c.lease, "boom", now, POLICY).unwrap() {
             FailOutcome::RetryAt(at) => now = at,
             FailOutcome::Dead => break,
         }
@@ -92,7 +92,7 @@ fn requeue_dead_restores_attempts() {
     assert_eq!(store.requeue_dead().unwrap(), 1);
     let c = store.claim_next(now, 50, POLICY).unwrap().unwrap();
     assert_eq!(c.attempts, 1, "requeue must reset attempts");
-    assert!(matches!(store.fail(c.seq, "boom", now, POLICY).unwrap(), FailOutcome::RetryAt(_)));
+    assert!(matches!(store.fail(c.lease, "boom", now, POLICY).unwrap(), FailOutcome::RetryAt(_)));
 }
 
 // S18, S19: pruning drops only bodies of processed events older than the
@@ -104,7 +104,7 @@ fn pruning_never_touches_unprocessed_or_recent_bodies() {
     store.append_event(&ev("new-done", b"{\"b\":1}", 100)).unwrap();
     for _ in 0..2 {
         let c = store.claim_next(0, 10, POLICY).unwrap().unwrap();
-        store.complete(c.seq, "ok").unwrap();
+        store.complete(c.lease, "ok").unwrap();
     }
     store.append_event(&ev("old-pending", b"{\"c\":1}", 1)).unwrap();
     assert_eq!(store.prune_payloads(5).unwrap(), 1, "only the old processed body goes");
@@ -242,7 +242,7 @@ fn failure_message_is_bounded() {
     let mut store = Store::open(&path).unwrap();
     store.append_event(&ev("a", b"{}", 1)).unwrap();
     let c = store.claim_next(0, 10, POLICY).unwrap().unwrap();
-    store.fail(c.seq, &"x".repeat(100_000), 0, POLICY).unwrap();
+    store.fail(c.lease, &"x".repeat(100_000), 0, POLICY).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     let len: i64 = conn.query_row("SELECT length(last_error) FROM events", [], |r| r.get(0)).unwrap();
     assert!(len <= 2000, "stored {len} chars");

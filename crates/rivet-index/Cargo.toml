@@ -14,9 +14,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
-# Free space on the volume, without `unsafe` here.
+# Free space on the volume, and stopping Git with all it started, without
+# `unsafe` here.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
 
 [dev-dependencies]
 # The crate's own integration tests build repositories with `git::testrepo`.
