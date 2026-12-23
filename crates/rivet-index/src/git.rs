@@ -67,6 +67,8 @@ pub const MAX_TREE_FILES: usize = 40_000;
 pub const MAX_TREE_PATH_BYTES: usize = 4 * 1024 * 1024;
 /// Longest path kept.
 pub const MAX_PATH_BYTES: usize = 1000;
+/// Said of a list of files that ends early, so that any file can be missing.
+pub const LIST_CUT: &str = "the list of files was too long to read to its end";
 
 /// A repository on disk (working copy or bare).
 #[derive(Debug, Clone)]
@@ -180,7 +182,7 @@ impl GitRepo {
                 entries.push(TreeEntry { path: path.to_string(), oid: oid.to_string(), size });
             }
             let cut = if out.limit() == 0 {
-                Some("the list of files was too long to read to its end".to_string())
+                Some(LIST_CUT.to_string())
             } else {
                 (left_out > 0)
                     .then(|| format!("{left_out} file(s) were left out: more files, or longer paths, than Rivet keeps"))

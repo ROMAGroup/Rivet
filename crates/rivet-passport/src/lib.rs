@@ -14,6 +14,7 @@ use rivet_core::finding::{Confidence, Evidence, EvidenceKind};
 use rivet_core::passport::*;
 use rivet_core::repo::RepoKey;
 use rivet_index::diff::{FileDiff, Hunk};
+use rivet_index::git::LIST_CUT;
 use rivet_index::graph::{ChangeGraph, FileNode, Reach};
 use rivet_index::lang::is_build_file;
 use std::cmp::Reverse;
@@ -581,10 +582,13 @@ fn symbol_edits<'a>(input: &PassportInput<'a>, max_items: usize, unknowns: &mut 
         let base =
             (d.kind != ChangeKind::Added).then(|| input.base.file(base_path)).flatten().map(|i| &input.base.files[i]);
         // With one side unread, a symbol of the other side can't be called
-        // new, changed or gone. A file can also be missing from a list of
-        // files that was cut short.
+        // new, changed or gone. A changed file can also be missing because
+        // the list of files wasn't read to its end.
         let cut = |there: bool, node: Option<&FileNode>, side: &'a ChangeGraph| {
-            (there && node.is_none()).then(|| side.left_out.first()).flatten().map(|why| (&d.path, why.as_str()))
+            (there && node.is_none())
+                .then(|| side.left_out.iter().find(|why| *why == LIST_CUT))
+                .flatten()
+                .map(|why| (&d.path, why.as_str()))
         };
         let skipped = [head, base]
             .into_iter()

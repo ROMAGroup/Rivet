@@ -4,7 +4,7 @@
 use rivet_core::cache::MemoryCache;
 use rivet_core::passport::{ChangeKind, ChangePassport, ChangedSymbol, SymbolChange};
 use rivet_core::repo::RepoKey;
-use rivet_index::git::{GitRepo, testrepo::TestRepo};
+use rivet_index::git::{GitRepo, LIST_CUT, testrepo::TestRepo};
 use rivet_index::{Comparison, IndexOptions, compare, index_commit};
 use rivet_passport::{OpenChange, PassportInput, PassportOptions, compute, counts_are_minimum, render_markdown};
 
@@ -104,11 +104,11 @@ fn a_changed_file_missing_from_a_cut_list_is_unread() {
     for on_head in [true, false] {
         let mut c = compare(&repo, &base, &head, &cache, &opts).unwrap();
         let mut cut = index_commit(&repo, &without, &cache, &opts).unwrap().0;
-        cut.left_out.push("the list of files was cut".into());
+        cut.left_out.push(LIST_CUT.into());
         *(if on_head { &mut c.head } else { &mut c.base }) = cut;
         let p = passport_of(&c, &[]);
         assert!(p.changed_symbols.is_empty(), "{:?}", p.changed_symbols);
-        assert!(summary(&p, "file-not-analysed").starts_with("z.rs was not analysed (the list of files was cut)"));
+        assert!(summary(&p, "file-not-analysed").starts_with("z.rs was not analysed (the list of files was too long"));
     }
 }
 
@@ -196,4 +196,46 @@ fn a_collision_counts_every_use_and_describes_a_few() {
     assert!(c.summary.starts_with("#7 removes `s7` in `lib.ts`, which `u0.ts`"), "{}", c.summary);
     assert!(c.summary.ends_with(", and 1499 more"), "{}", c.summary);
     assert_eq!(c.evidence.len(), 5);
+}
+
+/// Only a file the cut list doesn't hold is unknown: the ones it holds, and
+/// a side the file was never on, are read as usual.
+#[test]
+fn a_cut_list_leaves_the_changed_files_it_holds_readable() {
+    let t = TestRepo::new("pb-held");
+    let base = t.commit(&[("a.rs", "fn a() {}\n"), ("old.rs", "fn old() {}\n")], "base");
+    t.git(&["rm", "-q", "old.rs"]);
+    let head = t.commit(&[("a.rs", "fn a() { 1; }\n"), ("new.rs", "fn new() {}\n")], "head");
+    let mut c =
+        compare(&GitRepo::new(t.path()), &base, &head, &MemoryCache::default(), &IndexOptions::default()).unwrap();
+    c.base.left_out.push(LIST_CUT.into());
+    c.head.left_out.push(LIST_CUT.into());
+    let p = passport_of(&c, &[]);
+    assert_eq!(p.changed_symbols.len(), 3, "{:?}", p.unknowns);
+}
+
+/// A large change can push unchanged files out of what is read at head only.
+#[test]
+fn a_file_unread_at_head_only_makes_the_counts_minimums() {
+    let t = TestRepo::new("pb-head-only");
+    let base = t.commit(&[("lib.ts", "export const a = 1;\n"), ("z.ts", "import './lib';\n")], "base");
+    let head = t.commit(&[("lib.ts", &"export const a = 2;\n".repeat(10))], "head");
+    let p = passport(&t, &base, &head, &IndexOptions { max_source_bytes: 205, ..Default::default() }, &[]);
+    assert!(counts_are_minimum(&p), "{:?}", p.unknowns);
+}
+
+/// A symlink is never in the graph, so its absence says nothing.
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_by_a_symlink_is_gone_when_only_names_were_cut() {
+    let t = TestRepo::new("pb-link");
+    let base = t.commit(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n")], "base");
+    std::fs::remove_file(t.path().join("a.rs")).unwrap();
+    std::os::unix::fs::symlink("b.rs", t.path().join("a.rs")).unwrap();
+    let head = t.commit(&[], "head");
+    let mut c =
+        compare(&GitRepo::new(t.path()), &base, &head, &MemoryCache::default(), &IndexOptions::default()).unwrap();
+    c.head.left_out.push("some Python files are known by fewer names than they can be imported by".into());
+    let p = passport_of(&c, &[]);
+    assert_eq!(p.changed_symbols.len(), 1, "{:?}", p.unknowns);
 }
