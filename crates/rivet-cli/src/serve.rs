@@ -73,6 +73,20 @@ pub fn handle(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Answer {
+    handle_signed(store, secret, method, path, headers, body, || {})
+}
+
+/// As [`handle`]. Says when a signature is good, before the delivery is
+/// stored: that can take a while, and who sent it is known now.
+fn handle_signed(
+    store: &Store,
+    secret: &Secret,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    is_signed: impl FnOnce(),
+) -> Answer {
     match (method, path) {
         ("GET", "/healthz") => match store.schema_version() {
             Ok(_) => answer(200, "ok"),
@@ -94,6 +108,7 @@ pub fn handle(
                 // Logged by `Server::bad_signature`, which counts them.
                 return answer(401, "bad signature");
             }
+            is_signed();
             let ev = NewEvent {
                 provider: Provider::Github,
                 delivery_id: &headers.delivery_id,
@@ -178,13 +193,14 @@ pub fn run_with(
         // The last store answers everything that is not a delivery, so the
         // health check never waits behind one.
         for (store, queue) in stores.into_iter().map(|s| (s, &delivered)).chain([(health_store, &asked)]) {
-            let secret = &secret;
+            let (secret, gate) = (&secret, &server.gate);
             s.spawn(move || {
                 loop {
                     let job = queue.lock().unwrap_or_else(|p| p.into_inner()).recv();
                     let Ok(job) = job else { break };
                     let r = &job.request;
-                    let a = handle(&store, secret, &r.method, &r.path, &r.headers, &r.body);
+                    let is_signed = || job.conn.into_iter().for_each(|id| gate.good_signature(id, Instant::now()));
+                    let a = handle_signed(&store, secret, &r.method, &r.path, &r.headers, &r.body, is_signed);
                     let _ = job.reply.send(a);
                 }
             });
@@ -287,13 +303,7 @@ impl Server {
             Ok(None) | Err(Fail::Gone) => return,
             // Closed for another in the last moment: too late to be answered.
             Ok(Some(_)) if !self.gate.has_sent_all(id) => return,
-            Ok(Some((request, held))) if is_delivery(&request) => {
-                let a = dispatch(&jobs.deliveries, request, held);
-                if matches!(a.status, 200 | 202) {
-                    self.gate.good_signature(id, Instant::now()); // or it would not be stored
-                }
-                a
-            }
+            Ok(Some((request, held))) if is_delivery(&request) => dispatch(&jobs.deliveries, request, held),
             Ok(Some((request, held))) if request.method == "GET" && request.path == "/readyz" => {
                 dispatch(&jobs.readiness, request, held)
             }
@@ -393,6 +403,8 @@ fn is_delivery(r: &Request) -> bool {
 
 struct Job {
     request: Request,
+    /// The connection it came over, by its number at the gate.
+    conn: Option<u64>,
     reply: mpsc::Sender<Answer>,
 }
 
@@ -725,7 +737,7 @@ fn read_request<'b, W: Wire>(
 /// until then, so bodies waiting for a database thread count too.
 fn dispatch(jobs: &mpsc::Sender<Job>, request: Request, held: Held<'_>) -> Answer {
     let (reply, answered) = mpsc::channel();
-    let a = match jobs.send(Job { request, reply }) {
+    let a = match jobs.send(Job { request, conn: held.gate.map(|(_, id)| id), reply }) {
         Ok(()) => answered.recv().unwrap_or_else(|_| answer(503, "not stored")),
         Err(_) => answer(503, "not stored"),
     };

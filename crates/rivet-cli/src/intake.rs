@@ -183,11 +183,19 @@ impl Gate {
         let mut is_spare = false;
         if s.is_full(&self.limits) {
             // The newest go last: a burst from an address GitHub has not used
-            // since the start is that of a client with most, until its first
-            // delivery is read.
+            // since the start is that of a client with most, until the
+            // signature of its first delivery is checked. When all are new,
+            // whoever has many goes, else the oldest: then each has at least
+            // the time in which as many others come as there are places.
             let settled = |c: &Conn| now.saturating_duration_since(c.since) >= SILENT_GRACE;
             let victim = s.takes_most(now, |c| !c.spare && settled(c), |_| 1);
-            match victim.or_else(|| s.takes_most(now, |c| !c.spare, |_| 1)) {
+            let victim = victim.or_else(|| {
+                let mut has: HashMap<IpAddr, usize> = HashMap::new();
+                s.conns.values().for_each(|c| *has.entry(c.client).or_default() += 1);
+                let many = self.limits.open_per_client / 2;
+                s.takes_most(now, |c| !c.spare && has.get(&c.client).is_some_and(|n| *n > many), |_| 1)
+            });
+            match victim.or_else(|| s.takes_most(now, |c| !c.spare, |_| 0)) {
                 Some(victim) => self.close(&mut s, victim, now),
                 None => is_spare = true,
             }
@@ -637,6 +645,54 @@ mod tests {
         assert!(!g.bad_signature(id, now + g.limits.forget_after * 2), "forgotten with time");
         g.good_signature(b, now);
         assert!(turn(&g, a).is_ok() && turn(&g, id).is_ok(), "a good one ends it");
+    }
+
+    /// Every place is taken by somebody new, as when a flood is faster than
+    /// `settle`. A burst that has only just begun is not what goes.
+    #[test]
+    fn when_all_are_new_the_oldest_makes_way() {
+        let g = Gate::new(small());
+        let now = Instant::now();
+        let strangers: Vec<u64> = (0..8).map(|i| g.enter(ip(&format!("198.51.100.{i}")), None, now).unwrap()).collect();
+        let burst: Vec<u64> = (0..2).map(|_| g.enter(ip("192.0.2.1"), None, now).unwrap()).collect();
+        for i in 8..15 {
+            g.enter(ip(&format!("198.51.100.{i}")), None, now).unwrap();
+        }
+        let left = open(&g);
+        assert!(burst.iter().all(|id| left.contains(id)), "{burst:?} not in {left:?}");
+        assert_eq!(left.iter().filter(|id| strangers.contains(id)).count(), 1);
+    }
+
+    /// The same when one address is behind the flood: then the oldest would
+    /// soon be GitHub's. That is so however many GitHub has, as long as
+    /// someone has more.
+    #[test]
+    fn when_all_are_new_an_address_with_many_makes_way_before_the_oldest() {
+        for github_has in [1, 20, 40] {
+            let g = Gate::new(IntakeLimits { behind_fly: true, ..IntakeLimits::default() });
+            let now = Instant::now();
+            let enter = |from: String| {
+                let id = g.enter(ip("172.16.0.1"), None, now).unwrap();
+                let _ = g.is_from(id, ip(&from), now); // one too many closes one of its own
+                id
+            };
+            let burst: Vec<u64> = (0..github_has).map(|_| enter("192.0.2.1".into())).collect();
+            for i in 0..120 {
+                enter(format!("198.51.100.{i}"));
+            }
+            for _ in 0..500 {
+                enter("203.0.113.7".into());
+            }
+            let left = open(&g);
+            assert_eq!(left.len(), 120 + github_has + 64.min(136 - github_has));
+            assert!(burst.iter().all(|id| left.contains(id)), "{github_has}: {left:?}");
+            // Strangers with one each take its places first.
+            for i in 0..50 {
+                enter(format!("198.51.101.{i}"));
+            }
+            let left = open(&g);
+            assert!(burst.iter().all(|id| left.contains(id)), "{github_has} and strangers: {left:?}");
+        }
     }
 
     #[test]

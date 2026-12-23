@@ -305,6 +305,34 @@ fn a_burst_gets_in_when_every_place_is_taken_by_another_address() {
     assert!(s.healthy());
 }
 
+/// GitHub is known from the moment its first signature is checked, however
+/// long the volume takes to store what was signed. Or the rest of its burst,
+/// still on its way, would be what makes way meanwhile.
+#[test]
+fn a_burst_is_not_closed_while_its_first_delivery_is_stored() {
+    let settled = Duration::from_millis(600); // more than twice what it takes
+    let s = Server::start("storing", 1, IntakeLimits { open: 30, ..behind_fly() });
+    let blocker = rusqlite::Connection::open(s.dir.join("r.db")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let body = vec![b'x'; 2000];
+    let part = |i: usize, n: usize| {
+        s.connect(&[head(&format!("d{i}"), GITHUB, &sign(&body), body.len()).as_bytes(), &body[..n]].concat())
+    };
+    let first = part(0, 2000);
+    let mut rest: Vec<TcpStream> = (1..8).map(|i| part(i, 1000)).collect();
+    std::thread::sleep(settled);
+    let slow = |i: usize| s.connect(head(&format!("s{i}"), &format!("198.51.100.{i}"), &forged(), 9000).as_bytes());
+    let held: Vec<TcpStream> = (0..40).map(slow).collect();
+    std::thread::sleep(settled);
+    for c in &mut rest {
+        let _ = c.write_all(&body[1000..]); // it may be closed
+    }
+    blocker.execute_batch("COMMIT").unwrap();
+    let lost = rest.into_iter().chain([first]).map(answer).filter(|(status, _)| *status != 202).count();
+    assert_eq!((lost, s.stored()), (0, 8));
+    drop(held);
+}
+
 /// A deploy: whoever is still sending when the time to stop is over is cut
 /// off, or the server would wait as long as they like.
 #[test]

@@ -166,8 +166,8 @@ share, and make way (`intake`):
   client is an IPv4 address or an IPv6 /64.
 - At 256 connections, or when bodies fill their 64 MiB, the oldest connection
   of whoever has most is closed, one open for less than a quarter of a second
-  only when there is no other: until its first delivery is read, a burst from
-  GitHub is that of a client with most. Behind a proxy nobody knows whose a
+  only when there is no other. Then the oldest of whoever has over 32 goes, or
+  simply the oldest: until its first signature is checked, a burst from GitHub is that of a client with most. Behind a proxy nobody knows whose a
   connection is until its head is read, so until then it is closed only after
   2 seconds, or a quarter of one when a request with its head needs the place.
   16 more places are only for requests without a body, so `/healthz` is
