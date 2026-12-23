@@ -135,7 +135,32 @@ pub struct QueueCounts {
     pub dead: u64,
 }
 
+/// How long events have waited, in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueAge {
+    /// Since the oldest waiting event arrived.
+    pub pending_ms: Option<i64>,
+    /// The longest that a waiting event could have been worked on.
+    pub due_ms: Option<i64>,
+}
+
 impl Store {
+    /// How long events have waited at `now_ms`.
+    pub fn queue_age(&self, now_ms: i64) -> Result<QueueAge> {
+        let since = |sql: &str, at: &[&dyn rusqlite::ToSql]| -> Result<Option<i64>> {
+            let first: Option<i64> = self.conn.query_row(sql, at, |r| r.get(0))?;
+            Ok(first.map(|at| (now_ms - at).max(0)))
+        };
+        Ok(QueueAge {
+            pending_ms: since("SELECT MIN(received_at_ms) FROM events WHERE state = 'pending'", &[])?,
+            due_ms: since(
+                "SELECT MIN(MAX(received_at_ms, available_at_ms)) FROM events
+                 WHERE state = 'pending' AND available_at_ms <= ?1",
+                &[&now_ms],
+            )?,
+        })
+    }
+
     /// Appends a delivery durably. Returns once it is committed.
     pub fn append_event(&self, ev: &NewEvent<'_>) -> Result<Appended> {
         let sha = hex::encode(Sha256::digest(ev.payload));
@@ -348,6 +373,17 @@ mod tests {
         let c = store.append_event(&ev("d1", b"{\"x\":1}")).unwrap();
         assert!(c.duplicate && c.body_differs);
         assert_eq!(store.queue_counts().unwrap().pending, 1);
+    }
+
+    #[test]
+    fn an_event_is_as_old_as_the_time_it_could_have_been_worked_on() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.queue_age(100).unwrap(), QueueAge::default());
+        for (id, at, due) in [("a", 10, 50), ("b", 20, 0), ("c", 30, 200)] {
+            store.append_event(&NewEvent { received_at_ms: at, ..ev(id, b"{}") }).unwrap();
+            store.conn.execute("UPDATE events SET available_at_ms = ?2 WHERE delivery_id = ?1", (id, due)).unwrap();
+        }
+        assert_eq!(store.queue_age(100).unwrap(), QueueAge { pending_ms: Some(90), due_ms: Some(80) });
     }
 
     #[test]

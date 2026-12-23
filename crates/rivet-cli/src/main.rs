@@ -1,7 +1,7 @@
 //! `rivet`: webhook server, event worker and local analysis.
 
 use anyhow::{Context, Result, bail};
-use rivet_cli::{flow, intake, local, mcp, serve, worker};
+use rivet_cli::{flow, intake, local, mcp, ready, serve, worker};
 use rivet_core::repo::RepoKey;
 use rivet_github::app::{AppClient, AppConfig, webhook_secret_from_lookup};
 use rivet_index::disk::DiskLimits;
@@ -215,7 +215,8 @@ fn main() -> Result<()> {
             let db = a.path("db")?;
             let mut store = Store::open(&db)?;
             let forge = github_forge(!a.flag("no-publish"))?;
-            let cfg = worker_config(&a)?;
+            let mut cfg = worker_config(&a)?;
+            cfg.beat = Some(ready::beat_file(&db));
             let _only = only_worker(&db, &mut store, &cfg)?;
             let (shift, path) = (cfg.shift.clone(), db.clone());
             let grace = stop_grace(std::env::var("RIVET_STOP_SECONDS").ok())?;
@@ -245,8 +246,8 @@ fn main() -> Result<()> {
         }
         "status" => {
             let a = Args::parse(rest, &[])?;
-            let store = Store::open(&a.path("db")?)?;
-            println!("{}", serde_json::to_string_pretty(&store.queue_counts()?)?);
+            let db = a.path("db")?;
+            println!("{}", serde_json::to_string_pretty(&ready::status(&Store::open(&db)?, &db)?)?);
         }
         "requeue-dead" => {
             let a = Args::parse(rest, &[])?;

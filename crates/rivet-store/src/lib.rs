@@ -15,7 +15,7 @@ mod pushes;
 mod work;
 
 pub use changes::ApplyOutcome;
-pub use events::{Appended, Claim, ClaimedEvent, FailOutcome, Lease, NewEvent, QueueCounts, RetryPolicy};
+pub use events::{Appended, Claim, ClaimedEvent, FailOutcome, Lease, NewEvent, QueueAge, QueueCounts, RetryPolicy};
 pub use pushes::StoredPush;
 pub use work::{OUTCOMES, WorkResult};
 
@@ -129,6 +129,13 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Writes something and waits until it is on the disk, to see that this
+    /// works: a number in the file's header that nothing else uses.
+    pub fn probe_write(&self) -> Result<()> {
+        let n: i32 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(self.conn.pragma_update(None, "user_version", n.wrapping_add(1).max(0))?)
     }
 
     /// The connection, for tests that make its writes fail.

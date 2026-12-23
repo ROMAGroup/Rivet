@@ -42,7 +42,9 @@ stop() { kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }
 as_rivet() { setpriv --reuid=rivet --regid=rivet --init-groups "$@"; }
 
 # First boot: store and key are set up as intended.
+touch "$work/data/rivet.db.worker.beat"
 boot
+check "the last worker's sign of life is gone" '[ ! -e "$work/data/rivet.db.worker.beat" ]'
 check "key file is mode 600 and owned by rivet" \
     '[ "$(stat -c %a:%U /run/rivet/github-app.pem)" = 600:rivet ]'
 check "key file matches the secret" 'cmp -s "$work/key.pem" /run/rivet/github-app.pem'

@@ -68,7 +68,8 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    ("Intake under attack" below).
 2. The delivery is inserted under `UNIQUE(provider, delivery_id)`. A repeat
    delivery answers `200` and is not queued again.
-3. `rivet worker` claims the oldest ready event with a lease of 10 minutes.
+3. `rivet worker` claims the oldest ready event with a lease of 10 minutes,
+   passing over those of a repository that has to wait.
    Only the holder of a lease can finish the event. After six claims it is
    parked as dead, however each one ended, except those that were put back
    ("What does not use an attempt" below).
@@ -141,6 +142,16 @@ What a pull request costs is up to its author, so:
 - After an event that took over 30 seconds, its repository rests for as long as
   it took. So one repository gets at most half of the worker's time while
   others wait.
+
+### Health and readiness
+`/healthz` says that the database can be read. Fly stops sending requests when
+it fails, so nothing else counts there: a delivery that can be stored is worth
+taking even while the worker hangs. `/readyz` says whether Rivet does its work
+(`ready`): a write that reaches the disk, 64 MiB free, a sign of life from the
+worker within 10 minutes (`<db>.worker.beat`, touched between events and while
+it waits), and no event that has been due for 2 hours. Anyone can ask, so the
+answer is one of five fixed texts, given again for 5 seconds without looking.
+The numbers are only in `rivet status`.
 
 ### Intake under attack
 Whether a request comes from GitHub is known only once its whole body is

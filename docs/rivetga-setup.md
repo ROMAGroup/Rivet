@@ -84,8 +84,9 @@ deliveries were missed:
 rivet reconcile --db /var/lib/rivet/rivet.db --data /var/lib/rivet/data --repo github:OWNER/NAME
 ```
 
-`GET /healthz` answers `200` when the database is reachable. `rivet status`
-prints queue counts; `rivet requeue-dead` retries events that ran out of
+`GET /healthz` answers `200` when the database is reachable, and `GET /readyz`
+when Rivet does its work: see [fly.md](fly.md#running-it). `rivet status`
+prints queue counts, ages and free space; `rivet requeue-dead` retries events that ran out of
 attempts. Run only one worker per data directory.
 
 To try the analysis without the App: `rivet passport --repo-dir <clone>

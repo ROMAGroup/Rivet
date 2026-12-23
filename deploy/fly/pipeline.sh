@@ -51,6 +51,7 @@ head="$(git rev-parse --verify --quiet "$main_ref^{commit}")" || refuse "$main_r
 app="$(sed -n 's/^app *= *"\([a-z0-9-]*\)".*/\1/p' "$config" | head -n 1)"
 [ -n "$app" ] || refuse "no app name in $config"
 health_url="${HEALTH_URL:-https://$app.fly.dev/healthz}"
+ready_url="${health_url%/healthz}/readyz"
 
 # GitHub's setup-flyctl puts only `flyctl` on PATH; a desktop install also
 # has `fly`. Call whichever is there, by its full path.
@@ -202,9 +203,46 @@ verify() {
     [ "$(label_of "$(jq -r '.[0].config.image // empty' <<< "$now")")" = "$want" ]
 }
 
+# What Rivet says of its own work: "ready", "not ready: <why>", "none" from a
+# build that is older than the question, or "no answer". Never more than these
+# words, whatever comes back: it ends up in the log.
+readiness() {
+    local got
+    # The answer can wait 10 seconds for the database.
+    got="$(curl -sS --max-time 15 -w ' %{http_code}' "$ready_url" 2>/dev/null)" || got=""
+    case "$got" in
+    "ready 200") echo ready ;;
+    *" 404") echo none ;;
+    *) grep -oxE 'not ready: [a-z ]{1,30} 503' <<< "$got" | sed 's/ 503$//' | grep . || echo "no answer" ;;
+    esac
+}
+# Ready within the wait: the worker starts after the server. On top of
+# verify, never instead of it. What was wrong before the deploy already is
+# not its doing, and rolling back would keep out the build that repairs it;
+# `rolled_back` allows a build from before there was a /readyz.
+works() {
+    local i now=""
+    for ((i = 1; i <= probe_tries; i++)); do
+        now="$(readiness)"
+        [ "$now" != ready ] || return 0
+        [ "${1:-}:$now" != rolled_back:none ] || return 0
+        [ "$i" = "$probe_tries" ] || sleep "$probe_pause"
+    done
+    case "$was:$now" in
+    *": no answer" | "no answer:"* | none:none) ;;
+    "$now:$now" | "none:not ready: disk full" | "none:not ready: queue old")
+        echo "::warning::Rivet is $now, as before this deploy; see docs/fly.md (Running it)"
+        summary "Warning: Rivet is $now, as before this deploy."
+        return 0 ;;
+    esac
+    say "Rivet is up but does not work: $now"
+    return 1
+}
+was="$(readiness)"
+
 say "deploying $sha to $app (running: ${prev_sha:-unknown}, schema: $schema)"
 if fly deploy --app "$app" --config "$config" --ha=false --image-label "$sha" --wait-timeout 5m --yes \
-    && verify "$sha"; then
+    && verify "$sha" && works; then
     say "deployed $sha; $health_url answers ok"
     summary "Deployed \`$sha\` to $app."
     exit 0
@@ -217,7 +255,7 @@ say "rolling back to $prev_sha"
 rollback_config="$(mktemp)" || fail "could not make a temporary file for the rollback"
 git show "$prev_sha:$config" > "$rollback_config" || fail "could not read $config at $prev_sha for the rollback"
 if fly deploy --app "$app" --config "$rollback_config" --ha=false --image "$prev_image" --wait-timeout 5m --yes \
-    && verify "$prev_sha"; then
+    && verify "$prev_sha" && works rolled_back; then
     fail "$sha was not healthy; rolled back to $prev_sha, which answers ok"
 fi
 fail "$sha was not healthy and the rollback to $prev_sha failed too; turn RIVET_DEPLOY off and follow docs/fly.md (Rolling back by hand)"
