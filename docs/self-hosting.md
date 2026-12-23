@@ -112,9 +112,10 @@ rivet.example.com {
 `https://rivet.example.com/readyz` now answers `ready` from anywhere.
 
 Rivet [counts everyone behind your proxy as one client](design.md#intake-under-attack).
-So from a start until the first delivery with a good signature, a flood of junk
-requests can also turn GitHub's away. **Advanced** (step 7) then shows a `429`:
-redeliver those.
+So a flood of junk requests can turn GitHub's away too, most easily after a start
+or a day without a delivery with a good signature. **Advanced** (step 7) then
+shows those as failed, with `429`, `502` or `503`: redeliver them once the flood
+is over.
 
 ## 6. Install the App
 On your App's page, **Install App**, pick **Only select repositories** and the
@@ -133,7 +134,8 @@ docker exec rivet rivet-cmd reconcile --db /data/rivet.db --data /data/repos --r
 3. If not, look at `docker logs rivet` and at the queue:
    `docker exec rivet rivet-cmd status --db /data/rivet.db`. What the answers
    mean: [Running it](fly.md#running-it). Its `fly` commands are for Fly.io: here,
-   `docker restart rivet` restarts Rivet, and a full disk is the machine's own.
+   use `docker restart rivet` and `docker exec rivet rivet-cmd …`, and for
+   `disk full`, free space on the machine.
 
 GitHub does not send a delivery again that failed while Rivet was down.
 Redeliver it under **Advanced**. For open pull requests, `reconcile` (step 6)
@@ -217,7 +219,8 @@ Machine runs in Virginia (`iad`) unless you change `primary_region` in `fly.toml
 before the first deploy. In steps 6 and 7,
 `fly ssh console --app "$FLY_APP" -C "rivet-cmd …"` takes the place of
 `docker exec rivet rivet-cmd …`. To update, `git pull` and the same `fly deploy`;
-Fly.io keeps daily snapshots of the volume.
+if the pull stops at your `fly.toml`, run `git stash` before it and
+`git stash pop` after. Fly.io keeps daily snapshots of the volume.
 
 [fly.md](fly.md) is how ROMA runs its own. What the Machine needs, what it costs
 and what to do when something is wrong hold for yours too; its automated deploys
