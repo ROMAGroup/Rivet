@@ -40,8 +40,8 @@ struct Hold {
 #[derive(Debug, Default)]
 pub(crate) struct Holds {
     waits: HashMap<Who, Hold>,
-    /// Slow repositories: their installation, and until when they count.
-    slow: HashMap<String, (Option<u64>, i64)>,
+    /// Slow repositories, and until when they count as that.
+    slow: HashMap<Who, i64>,
     /// Until when all slow ones rest together.
     slow_until_ms: i64,
 }
@@ -50,32 +50,20 @@ impl Holds {
     /// Until when an event of these has to wait, if it does.
     pub(crate) fn until(&self, whose: &[Who], now_ms: i64) -> Option<i64> {
         let own = whose.iter().filter_map(|w| self.waits.get(w)).map(|h| h.until_ms);
-        let shared = self.is_slow(whose).then_some(self.slow_until_ms);
+        // Not their installation: its quick ones have to wait least of all.
+        let shared = whose.iter().any(|w| self.slow.contains_key(w)).then_some(self.slow_until_ms);
         own.chain(shared).filter(|until| *until > now_ms).max()
-    }
-
-    /// Whether the repository was slow lately, or two others of its
-    /// installation: whoever has many could go on with a new one each time.
-    fn is_slow(&self, whose: &[Who]) -> bool {
-        let slow = |test: &dyn Fn(&str, Option<u64>) -> bool| {
-            self.slow.iter().filter(|(repo, (of, _))| test(repo, *of)).count()
-        };
-        whose.iter().any(|w| match w {
-            Who::Repo(name) => slow(&|repo, _| repo == name) > 0,
-            Who::Installation(id) => slow(&|_, of| of == Some(*id)) > 1,
-        })
     }
 
     /// Notes that an event of these took so long, until now.
     pub(crate) fn took_long(&mut self, whose: &[Who], took: Duration, now_ms: i64) {
-        let Some(who @ Who::Repo(name)) = whose.first() else { return };
+        let Some(who @ Who::Repo(_)) = whose.first() else { return };
         let until_ms = now_ms + ms(took);
         self.rest(who.clone(), until_ms, now_ms);
-        let of = whose.iter().find_map(|w| if let Who::Installation(id) = w { Some(*id) } else { None });
-        self.slow.retain(|_, (_, until)| *until > now_ms);
+        self.slow.retain(|_, until| *until > now_ms);
         // An hour has no room for more unless they were hardly slow.
         if self.slow.len() < REMEMBERED {
-            self.slow.insert(name.clone(), (of, now_ms + ms(SLOW_FOR)));
+            self.slow.insert(who.clone(), now_ms + ms(SLOW_FOR));
         }
         self.slow_until_ms = self.slow_until_ms.max(until_ms);
     }
@@ -170,12 +158,11 @@ mod tests {
         assert_eq!(h.until(&of("a", 0), 180_000), Some(240_000));
         assert_eq!(h.until(&of("d", 3), 180_000), None, "nobody else waits");
         assert_eq!(h.until(&of("a", 0), 240_000), None);
-        // Another of an installation counts once two of it were slow.
+        // Nor do the quick ones of an installation that has slow ones.
         h.took_long(&of("a", 0), took, 300_000);
-        assert_eq!(h.until(&of("new", 0), 300_000), None);
         h.took_long(&of("a2", 0), took, 360_000);
-        assert_eq!(h.until(&of("new", 0), 360_000), Some(420_000));
-        assert_eq!(h.until(&of("new", 5), 360_000), None);
+        assert_eq!(h.until(&of("a", 0), 360_000), Some(420_000));
+        assert_eq!(h.until(&of("quick", 0), 360_000), None);
         // For an hour.
         h.took_long(&of("z", 9), took, 360_000 + 3_600_000);
         assert_eq!(h.until(&of("a2", 0), 360_000 + 3_600_000), None);

@@ -946,7 +946,9 @@ fn however_many_are_slow_others_get_every_second_turn() {
     for (repo, id, number) in ids() {
         deliver_for(&s.store, 1, number, &id, repo, &s.head, now_ms());
     }
-    deliver_for(&s.store, 2, 1, "fine", "fine", &s.head, now_ms());
+    // One of the same installation, as in ROMA's, and one of another.
+    deliver_for(&s.store, 1, 1, "fine", "fine", &s.head, now_ms());
+    deliver_for(&s.store, 2, 1, "other", "other", &s.head, now_ms());
     let done = |s: &Setup| ids().filter(|(_, id, _)| s.is_done(id)).count();
     let work_until = |s: &mut Setup, id: &str| {
         let started = Instant::now();
@@ -958,6 +960,7 @@ fn however_many_are_slow_others_get_every_second_turn() {
         }
     };
     work_until(&mut s, "fine");
+    work_until(&mut s, "other");
     assert!(done(&s) <= 3, "{} slow ones went first", done(&s));
     for (_, id, _) in ids() {
         work_until(&mut s, &id); // and nobody is forgotten
