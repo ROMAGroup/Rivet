@@ -51,7 +51,8 @@ https://github.com/settings/apps/new?url=https://github.com/ROMAGroup/Rivet&publ
 
 Then, on the form:
 1. Pick a name. It has to be unique on GitHub.
-2. Paste the webhook secret: the part after `=` in `rivet-config/rivet.env`.
+2. Paste the webhook secret: the part after `=` in `rivet-config/rivet.env`. If
+   the form asks for a content type, pick `application/json`: Rivet reads no other.
 3. Compare the [permissions](rivetga-setup.md#permissions) and
    [events](rivetga-setup.md#webhook-events) with the two lists, and set what is
    missing. Rivet needs nothing else.
@@ -114,8 +115,8 @@ rivet.example.com {
 Rivet [counts everyone behind your proxy as one client](design.md#intake-under-attack).
 So a flood of junk requests can turn GitHub's away too, most easily after a start
 or a day without a delivery with a good signature. **Advanced** (step 7) then
-shows those as failed, with `429`, `502` or `503`: redeliver them once the flood
-is over.
+shows those as failed (`429`, `502`, `503` or timed out): redeliver them once the
+flood is over.
 
 ## 6. Install the App
 On your App's page, **Install App**, pick **Only select repositories** and the
@@ -220,7 +221,7 @@ before the first deploy. In steps 6 and 7,
 `fly ssh console --app "$FLY_APP" -C "rivet-cmd …"` takes the place of
 `docker exec rivet rivet-cmd …`. To update, `git pull` and the same `fly deploy`;
 if the pull stops at your `fly.toml`, run `git stash` before it and
-`git stash pop` after. Fly.io keeps daily snapshots of the volume.
+`git stash pop` after, and settle any conflict before you deploy. Fly.io keeps daily snapshots of the volume.
 
 [fly.md](fly.md) is how ROMA runs its own. What the Machine needs, what it costs
 and what to do when something is wrong hold for yours too; its automated deploys
