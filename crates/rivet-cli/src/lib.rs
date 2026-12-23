@@ -6,5 +6,6 @@ mod holds;
 pub mod intake;
 pub mod local;
 pub mod mcp;
+pub mod ready;
 pub mod serve;
 pub mod worker;

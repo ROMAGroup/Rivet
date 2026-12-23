@@ -76,6 +76,18 @@ cat > "$work/bin/curl" <<'STUB'
 # Pretend health check: "ok" unless the running image is listed as
 # unhealthy, or as crashing after its first few answers.
 i="$(cat "$S/image")"; l="${i##*:}"
+if [[ "$*" == */readyz ]]; then
+    # What Rivet says of itself: "ready", unless the running image has its
+    # own answer in $S/says as "<label> <answer> <status>"; "late" is not
+    # ready at the first question.
+    echo "$l" >> "$S/asked"
+    grep -qx "$l" "$S/late" 2>/dev/null && [ "$(grep -cx "$l" "$S/asked")" -lt 2 ] && { printf 'not ready: worker stalled 503'; exit 0; }
+    if says="$(grep "^$l " "$S/says" 2>/dev/null)"; then
+        [ "${says#* }" = "" ] && exit 28
+        printf '%s' "${says#* }"; exit 0
+    fi
+    printf 'ready 200'; exit 0
+fi
 p=$(( $(cat "$S/probes") + 1 )); echo "$p" > "$S/probes"
 grep -qx "$l" "$S/unhealthy" 2>/dev/null && exit 22
 grep -qx "$l" "$S/crashes" 2>/dev/null && [ "$p" -gt 1 ] && exit 22
@@ -330,6 +342,35 @@ reset "$c1"; echo "$c2" > "$S/slow"; run "$c2"
 check "slow to start, then healthy: deployed" '[ $code = 0 ] && [ "$(running)" = "$c2" ] && [ "$(deploys)" = 1 ]'
 reset "$c1"; echo "$c2" > "$S/doubles"; run "$c2"
 check "two Machines after deploy: counted as unhealthy" '[ $code = 1 ] && [ "$(deploys)" = 2 ]'
+
+# Up, but does Rivet work? On top of the health check.
+reset "$c1"; run "$c2"
+check "readiness is asked before and after a deploy" '[ $code = 0 ] && [ "$(tr "\n" " " < "$S/asked")" = "$c1 $c2 " ]'
+reset "$c1"; echo "$c2" > "$S/late"; run "$c2"
+check "the worker starts a little later than the server: deployed" '[ $code = 0 ] && [ "$(running)" = "$c2" ] && [ "$(grep -cx "$c2" "$S/asked")" = 2 ]'
+for wrong in "not ready: worker stalled 503" "not ready: queue old 503" "not ready: disk full 503" "not ready: database failing 503" \
+    "not found 404" "" "ready 503" "bad gateway 502" "NOT READY: x 503"; do
+    reset "$c1"; echo "$c2 $wrong" > "$S/says"; run "$c2"
+    check "healthy but says \"$wrong\", which it did not before: rolled back" '[ $code = 1 ] && [ "$(running)" = "$c1" ] && [ "$(deploys)" = 2 ] && grep -q "does not work" "$work/out"'
+done
+reset "$c1"; printf '%s\n' "$c1 not ready: queue old 503" "$c2 not ready: queue old 503" > "$S/says"; run "$c2"
+check "not ready for the same reason as before: deployed with a warning" '[ $code = 0 ] && [ "$(running)" = "$c2" ] && grep -q "^::warning::Rivet is not ready: queue old, as before" "$work/out" && grep -q "Warning: Rivet is not ready" "$S/summary"'
+reset "$c1"; printf '%s\n' "$c1 not ready: queue old 503" "$c2 not ready: worker stalled 503" > "$S/says"; run "$c2"
+check "not ready for another reason than before: rolled back" '[ $code = 1 ] && [ "$(deploys)" = 2 ]'
+reset "$c1"; printf '%s\n' "$c1 " "$c2 " > "$S/says"; run "$c2"
+check "no answer before or after: rolled back, and that fails too" '[ $code = 1 ] && grep -q "rollback to $c1 failed too" "$work/out"'
+# The first deploy of the build that knows the question.
+for wrong in "queue old:0:1" "disk full:0:1" "worker stalled:1:2" "database failing:1:2"; do
+    IFS=: read -r what want n <<< "$wrong"
+    reset "$c1"; printf '%s\n' "$c1 not found 404" "$c2 not ready: $what 503" > "$S/says"; run "$c2"
+    check "the build before has no /readyz, then $what: $([ "$want" = 0 ] && echo "deployed with a warning" || echo "rolled back")" '[ $code = "$want" ] && [ "$(deploys)" = "$n" ] && { [ "$want" = 0 ] || grep -q "rolled back to $c1" "$work/out"; }'
+done
+reset "$c1"; printf '%s\n' "$c1 not found 404" "$c2 not found 404" > "$S/says"; run "$c2"
+check "neither has a /readyz: the new one has to: rolled back" '[ $code = 1 ] && grep -q "rolled back to $c1" "$work/out"'
+reset "$c1"; echo "$c2 not ready: \$(id) 503" > "$S/says"; run "$c2"
+check "words that are not Rivet's are not repeated" '[ $code = 1 ] && grep -q "does not work: no answer" "$work/out" && ! grep -q "(id)" "$work/out"'
+reset "$c1"; echo "$c2" > "$S/unhealthy"; echo "$c2 ready 200" > "$S/says"; run "$c2"
+check "ready but not healthy: rolled back" '[ $code = 1 ] && [ "$(running)" = "$c1" ]'
 
 reset "$c1" 1 stopped; run "$c2"
 # The stub keeps the Machine stopped whatever is deployed, so the rollback fails too.

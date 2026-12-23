@@ -122,6 +122,11 @@ pub struct WorkerConfig {
     /// How long an event waits for GitHub to answer again, counted from its
     /// arrival, before failures count as attempts.
     pub patience: Duration,
+    /// The file that shows that the worker is alive ([`crate::ready`]).
+    pub beat: Option<PathBuf>,
+    /// How often a pausing worker shows that it is alive, and sees to the
+    /// disk space.
+    pub look_around: Duration,
     /// The time, in Unix milliseconds.
     pub clock: fn() -> i64,
     /// What the worker is doing, and whether it was asked to stop.
@@ -209,9 +214,17 @@ impl WorkerConfig {
             disk: DiskLimits::default(),
             full_pause: Duration::from_secs(5),
             patience: Duration::from_secs(24 * 60 * 60),
+            beat: None,
+            look_around: Duration::from_secs(30),
             clock: rivet_store::now_ms,
             shift: Arc::default(),
         }
+    }
+
+    /// Gives a sign of life. Called between events and while waiting, never
+    /// beside an event that hangs.
+    fn beat(&self) {
+        self.beat.iter().for_each(|file| crate::ready::beat(file));
     }
 
     /// The mirrors under `data_dir`.
@@ -243,8 +256,6 @@ const LAST_WAIT: Duration = Duration::from_secs(60);
 /// Longest pause when GitHub says how long to wait. Its limits are by the
 /// hour.
 const LONGEST_PAUSE: Duration = Duration::from_secs(65 * 60);
-/// How often a pausing worker sees to the disk space.
-const LOOK_AROUND: Duration = Duration::from_secs(30);
 /// How long one turn waits for the mirrors. The next goes on waiting.
 const MIRRORS_WAIT: Duration = Duration::from_secs(1);
 
@@ -286,9 +297,10 @@ fn pause(cfg: &WorkerConfig, time: Duration) {
     let end = Instant::now() + time;
     loop {
         let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() || cfg.shift.stop.wait(left.min(LOOK_AROUND)) {
+        if left.is_zero() || cfg.shift.stop.wait(left.min(cfg.look_around)) {
             return;
         }
+        cfg.beat();
         let mirrors = cfg.mirrors();
         if let Some(_lock) = mirrors.lock() {
             mirrors.free_reserve();
@@ -302,6 +314,7 @@ pub fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<
     if stop.asked().is_some() {
         return Ok(Turn::Stop);
     }
+    cfg.beat();
     let mirrors = cfg.mirrors();
     let give_up = Instant::now() + MIRRORS_WAIT;
     let Some(_lock) = mirrors.lock_in_turn(|| stop.asked().is_some() || Instant::now() >= give_up) else {

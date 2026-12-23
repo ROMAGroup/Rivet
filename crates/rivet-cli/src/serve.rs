@@ -3,6 +3,7 @@
 //! the worker's job, so GitHub always gets a fast answer.
 
 use crate::intake::{Gate, IntakeLimits, Refused, Tally};
+use crate::ready::{Readiness, ReadyLimits};
 use rivet_core::repo::Provider;
 use rivet_github::app::Secret;
 use rivet_github::webhook::{MAX_PAYLOAD_BYTES, WebhookHeaders, signature_is_well_formed, verify_signature};
@@ -119,8 +120,16 @@ pub fn handle(
                 }
             }
         }
-        (_, "/healthz" | "/webhooks/github") => answer(405, "method not allowed"),
+        (_, "/healthz" | "/readyz" | "/webhooks/github") => answer(405, "method not allowed"),
         _ => answer(404, "not found"),
+    }
+}
+
+/// Answers `GET /readyz`: whether Rivet does its work, in a few fixed words.
+fn readyz(readiness: &mut Readiness, store: &Store) -> Answer {
+    match readiness.check(store) {
+        None => answer(200, "ready"),
+        Some(wrong) => answer(503, format!("not ready: {wrong}")),
     }
 }
 
@@ -149,6 +158,7 @@ pub fn run_with(
     // is returned instead of leaving threads running.
     let stores = (0..cfg.threads.max(1)).map(|_| Store::open(&cfg.db)).collect::<Result<Vec<_>, _>>()?;
     let health_store = Store::open(&cfg.db)?;
+    let ready_store = Store::open(&cfg.db)?;
     let listener = TcpListener::bind(addr).map_err(|e| anyhow::anyhow!("cannot listen on {addr}: {e}"))?;
     listener.set_nonblocking(true)?;
     let bound = listener.local_addr()?;
@@ -156,6 +166,7 @@ pub fn run_with(
     on_ready(bound);
     let (deliveries, delivered) = mpsc::channel::<Job>();
     let (others, asked) = mpsc::channel::<Job>();
+    let (readiness, asked_ready) = mpsc::channel::<Job>();
     let (delivered, asked) = (Mutex::new(delivered), Mutex::new(asked));
     let server = Server {
         gate: Gate::new(limits),
@@ -178,6 +189,15 @@ pub fn run_with(
                 }
             });
         }
+        // Apart from the rest: its write can wait 10 seconds for the database,
+        // and the health check may not wait for it.
+        let mut ready = Readiness::new(&cfg.db, ReadyLimits::default());
+        s.spawn(move || {
+            for job in asked_ready {
+                let _ = job.reply.send(readyz(&mut ready, &ready_store));
+            }
+        });
+        let jobs = Jobs { deliveries, others, readiness };
         while !stop.load(Ordering::Relaxed) {
             server.log_unlogged();
             match listener.accept() {
@@ -190,11 +210,11 @@ pub fn run_with(
                             continue;
                         }
                     };
-                    let (deliveries, others, server) = (deliveries.clone(), others.clone(), &server);
+                    let (jobs, server) = (jobs.clone(), &server);
                     let place = Place(&server.gate, id);
                     let started = std::thread::Builder::new().stack_size(CONNECTION_STACK).spawn_scoped(s, move || {
                         let place = place; // all of it, so that it ends with the thread
-                        server.serve_connection(place.1, &sock, peer.ip(), &deliveries, &others);
+                        server.serve_connection(place.1, &sock, peer.ip(), &jobs);
                     });
                     if let Err(e) = started {
                         tracing::error!(error = %e, "could not start a thread for a connection");
@@ -222,9 +242,17 @@ pub fn run_with(
         server.log_unlogged();
         // Database threads end once the open connections, which hold the
         // other senders, have answered.
-        drop((deliveries, others));
+        drop(jobs);
     });
     Ok(())
+}
+
+/// Where requests go for their answers.
+#[derive(Clone)]
+struct Jobs {
+    deliveries: mpsc::Sender<Job>,
+    others: mpsc::Sender<Job>,
+    readiness: mpsc::Sender<Job>,
 }
 
 /// Ends a connection's place at the gate, whatever happens to its thread.
@@ -247,14 +275,7 @@ struct Server {
 }
 
 impl Server {
-    fn serve_connection(
-        &self,
-        id: u64,
-        sock: &TcpStream,
-        peer: IpAddr,
-        deliveries: &mpsc::Sender<Job>,
-        others: &mpsc::Sender<Job>,
-    ) {
+    fn serve_connection(&self, id: u64, sock: &TcpStream, peer: IpAddr, jobs: &Jobs) {
         let _ = sock.set_nonblocking(false);
         let _ = sock.set_write_timeout(Some(WRITE_TIMEOUT));
         let l = self.gate.limits();
@@ -267,13 +288,16 @@ impl Server {
             // Closed for another in the last moment: too late to be answered.
             Ok(Some(_)) if !self.gate.has_sent_all(id) => return,
             Ok(Some((request, held))) if is_delivery(&request) => {
-                let a = dispatch(deliveries, request, held);
+                let a = dispatch(&jobs.deliveries, request, held);
                 if matches!(a.status, 200 | 202) {
                     self.gate.good_signature(id, Instant::now()); // or it would not be stored
                 }
                 a
             }
-            Ok(Some((request, held))) => dispatch(others, request, held),
+            Ok(Some((request, held))) if request.method == "GET" && request.path == "/readyz" => {
+                dispatch(&jobs.readiness, request, held)
+            }
+            Ok(Some((request, held))) => dispatch(&jobs.others, request, held),
             Err(Fail::Answer(a)) => a,
         };
         let result = if result.status == 401 { self.bad_signature(id, result) } else { result };

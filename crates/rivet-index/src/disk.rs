@@ -399,14 +399,14 @@ fn clean_unfinished(dir: &Path) {
 
 /// Bytes an ordinary user can still write on the volume holding `path`.
 #[cfg(unix)]
-fn free_bytes(path: &Path) -> std::io::Result<u64> {
+pub fn free_bytes(path: &Path) -> std::io::Result<u64> {
     let v = rustix::fs::statvfs(path)?;
     Ok(v.f_bavail.saturating_mul(v.f_frsize))
 }
 
 /// Rivet is hosted on Linux; elsewhere it only runs on developers' disks.
 #[cfg(not(unix))]
-fn free_bytes(_: &Path) -> std::io::Result<u64> {
+pub fn free_bytes(_: &Path) -> std::io::Result<u64> {
     Ok(u64::MAX)
 }
 

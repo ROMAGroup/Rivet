@@ -42,6 +42,9 @@ export MALLOC_ARENA_MAX=2
 # Create or migrate the store once, before two processes open it.
 "${as_rivet[@]}" rivet status --db "$db" > /dev/null
 
+# Left by the last worker. What `/readyz` says is about this one.
+rm -f "$db.worker.beat"
+
 "${as_rivet[@]}" rivet serve --db "$db" --addr 0.0.0.0:8080 &
 serve=$!
 "${as_rivet[@]}" rivet worker --db "$db" --data "$data/repos" &

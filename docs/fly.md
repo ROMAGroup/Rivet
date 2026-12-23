@@ -132,6 +132,9 @@ What a run does, in order:
 - Waits up to a minute for `/healthz` to answer `ok`, then after 30
   seconds needs `ok` three times in a row with no retries, and the Machine
   started on the new image.
+- Asks `/readyz` for up to a minute, on top of that. Rivet has to be `ready`,
+  or not ready for the same reason as before the deploy: that is a warning on
+  the run, since rolling back would not help.
 - If any check fails, marks the run failed. When the schema did not change,
   it first deploys the previous image with the previous commit's `fly.toml`
   and checks it the same way.
@@ -197,7 +200,20 @@ a dropped or edited migration.
 
 ## Running it
 - Logs: `fly logs`. State: `fly status`.
-- Queue counts: `fly ssh console -C "rivet-cmd status --db /data/rivet.db"`.
+- Does it work? `https://<app name>.fly.dev/readyz` answers `ready`, or `not
+  ready:` and why. Nobody is told by itself yet: an uptime monitor can watch it.
+
+  | Answer | What to do |
+  |--------|------------|
+  | `worker stalled` | No sign of life for 10 minutes: `fly machine restart`, then read the log |
+  | `disk full` | Under 64 MiB are free, or a write failed for it: see "Disk" above |
+  | `database failing` | A write failed otherwise: read the log |
+  | `queue old` | An event has been due for over 2 hours, also when GitHub is away that long: look at the numbers below and at the log |
+
+- The numbers: `fly ssh console -C "rivet-cmd status --db /data/rivet.db"`.
+  Events by state, `oldest_pending_s` and `oldest_due_s` (some wait for a time
+  of their own, so only the second means that the worker is behind),
+  `worker_beat_s` and `free_disk_mb`.
 - Retry events that ran out of attempts:
   `fly ssh console -C "rivet-cmd requeue-dead --db /data/rivet.db"`.
 - Changing a secret or deploying restarts the Machine. Requests and events

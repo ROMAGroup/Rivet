@@ -731,6 +731,7 @@ fn a_worker_told_to_stop_puts_its_event_back() {
     let store = Store::open(&w.db()).unwrap();
     deliver(&store, "d1", "a", &"a".repeat(40), now_ms());
     let mut child = w.start();
+    assert!(age(&rivet_cli::ready::beat_file(&w.db())) < MINUTE);
     signal(&child.0, "-TERM");
     let started = Instant::now();
     wait_for("the worker to stop", || row(&store, "d1").state == "pending");
@@ -819,4 +820,51 @@ fn reconcile_gets_its_turn_beside_a_busy_worker() {
     busy.join().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(store.passport(&repo("a"), 1, &head).unwrap().is_some());
+}
+
+/// How long ago a file was changed.
+fn age(file: &Path) -> Duration {
+    std::fs::metadata(file).unwrap().modified().unwrap().elapsed().unwrap_or_default()
+}
+
+/// `/readyz` goes by this. A worker that waits for GitHub is alive; one that
+/// hangs in an event must not look so.
+#[test]
+fn the_worker_shows_that_it_is_alive_while_it_waits_but_not_while_it_works() {
+    let mut s = Setup::new("beat", |_| Ok(()));
+    let file = s.dir.join("beat");
+    s.cfg.beat = Some(file.clone());
+    s.cfg.look_around = Duration::from_millis(50);
+    assert!(!s.step());
+    let long_ago = {
+        let file = file.clone();
+        move || {
+            let f = std::fs::File::options().append(true).open(&file).unwrap();
+            f.set_modified(std::time::SystemTime::now() - HOUR).unwrap();
+        }
+    };
+    let (seen, stop) = (Arc::new(Mutex::new(Vec::new())), s.cfg.shift.stop.clone());
+    let (log, watched, make_old) = (seen.clone(), file.clone(), long_ago.clone());
+    *s.forge.publish.borrow_mut() = Box::new(move |_| {
+        make_old();
+        std::thread::sleep(Duration::from_millis(300));
+        log.lock().unwrap().push(age(&watched));
+        Err(status(429, Some(600)))
+    });
+    s.deliver("d1", "a", now_ms());
+    let watcher = std::thread::spawn(move || {
+        let started = Instant::now();
+        // Old while it worked, and new again in the middle of the pause.
+        let mut alive = false;
+        while !alive && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+            alive = !seen.lock().unwrap().is_empty() && age(&file) < MINUTE;
+        }
+        stop.ask(); // or the worker would wait out its pause
+        assert!(alive, "no sign of life");
+        let during = seen.lock().unwrap()[0];
+        assert!(during > MINUTE * 50, "{during:?}");
+    });
+    work(&mut s.store, &s.forge, &s.cfg, Duration::from_millis(10)).unwrap();
+    watcher.join().unwrap();
 }

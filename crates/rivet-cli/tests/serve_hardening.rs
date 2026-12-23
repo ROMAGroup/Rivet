@@ -72,9 +72,13 @@ impl Served {
     }
 
     fn healthz(&self) -> std::io::Result<String> {
+        self.get("/healthz")
+    }
+
+    fn get(&self, path: &str) -> std::io::Result<String> {
         let mut s = TcpStream::connect_timeout(&self.addr, Duration::from_secs(2))?;
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        s.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?;
+        s.set_read_timeout(Some(Duration::from_secs(15)))?;
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes())?;
         let mut out = String::new();
         s.read_to_string(&mut out)?;
         Ok(out)
@@ -231,4 +235,42 @@ fn a_server_told_to_stop_finishes_the_delivery_it_is_reading() {
     }
     assert!(srv.child.wait().unwrap().success());
     assert_eq!(Store::open(&srv.dir.join("r.db")).unwrap().queue_counts().unwrap().pending, 1);
+}
+
+/// `/readyz` tells anyone whether Rivet works, in fixed words and without a
+/// number; `/healthz`, which decides whether deliveries come here at all,
+/// does not fail for it.
+#[test]
+fn readiness_is_told_apart_from_health() {
+    let srv = Served::start("ready", &["--addr", "127.0.0.1:0", "--threads", "1"]);
+    let not = srv.get("/readyz").unwrap();
+    assert!(not.starts_with("HTTP/1.1 503") && not.ends_with("\r\n\r\nnot ready: worker stalled"), "{not}");
+    assert!(srv.healthz().unwrap().starts_with("HTTP/1.1 200"));
+    let db = srv.dir.join("r.db");
+    std::fs::write(rivet_cli::ready::beat_file(&db), "").unwrap();
+    let started = std::time::Instant::now();
+    let yes = loop {
+        let answer = srv.get("/readyz").unwrap();
+        if answer.starts_with("HTTP/1.1 200") {
+            break answer;
+        }
+        assert!(started.elapsed() < Duration::from_secs(15), "{answer}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(yes.ends_with("\r\n\r\nready"), "{yes}");
+
+    // The database is busy: the question waits for it, the health check not.
+    let c = rusqlite::Connection::open(&db).unwrap();
+    std::thread::sleep(Duration::from_millis(5100)); // until the last answer is too old
+    c.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| srv.get("/readyz").unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        assert!(srv.healthz().unwrap().starts_with("HTTP/1.1 200"));
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert!(!asked.is_finished());
+        c.execute_batch("COMMIT").unwrap();
+        assert!(asked.join().unwrap().starts_with("HTTP/1.1 200"));
+    });
 }
