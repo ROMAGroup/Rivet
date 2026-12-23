@@ -31,6 +31,49 @@ pub enum GitError {
     /// Git printed something this code does not understand.
     #[error("unexpected git output: {0}")]
     Parse(String),
+    /// What a fetch would write is over the limit for one fetch. Trying
+    /// again would end the same.
+    #[error("more than the {} MiB that one fetch may write", limit_bytes / (1024 * 1024))]
+    TooLarge {
+        /// The limit, in bytes.
+        limit_bytes: u64,
+    },
+    /// Git needed more memory than it may use. Trying again would end the
+    /// same.
+    #[error("more than the {} MiB of memory that Git may use", GIT_MEMORY_KIB / 1024)]
+    TooMuchMemory,
+    /// The volume has too little room. Trying again later may work.
+    #[error("not enough disk space: {0}")]
+    NoSpace(String),
+}
+
+impl GitError {
+    /// True when the disk had no room: nothing is wrong with what was asked.
+    pub fn is_no_space(&self) -> bool {
+        match self {
+            GitError::NoSpace(_) => true,
+            GitError::Spawn(e) => e.kind() == std::io::ErrorKind::StorageFull,
+            GitError::Failed { .. } => self.said("no space left on device"),
+            _ => false,
+        }
+    }
+
+    /// True when the same request can never work: it is over a limit.
+    pub fn is_final(&self) -> bool {
+        matches!(self, GitError::TooLarge { .. } | GitError::TooMuchMemory)
+    }
+
+    /// True when Git's own message (not one passed on from the server)
+    /// contains `what`, in any case.
+    fn said(&self, what: &str) -> bool {
+        let GitError::Failed { stderr, .. } = self else { return false };
+        stderr.lines().any(|l| !l.starts_with("remote:") && l.to_ascii_lowercase().contains(what))
+    }
+
+    /// True when a write went over the size Git's files may have.
+    pub(crate) fn is_file_too_large(&self) -> bool {
+        self.said("file too large")
+    }
 }
 
 /// Result alias.
@@ -74,12 +117,19 @@ pub const LIST_CUT: &str = "the list of files was too long to read to its end";
 #[derive(Debug, Clone)]
 pub struct GitRepo {
     dir: PathBuf,
+    max_file_bytes: Option<u64>,
 }
 
 impl GitRepo {
     /// Uses the repository at `dir`. Nothing is checked until first use.
     pub fn new(dir: &Path) -> GitRepo {
-        GitRepo { dir: dir.to_path_buf() }
+        GitRepo { dir: dir.to_path_buf(), max_file_bytes: None }
+    }
+
+    /// The same repository, where no file Git writes may grow past `bytes`
+    /// (Linux). A fetch writes one pack, so this bounds what it can add.
+    pub fn with_max_file(self, bytes: u64) -> GitRepo {
+        GitRepo { max_file_bytes: Some(bytes), ..self }
     }
 
     /// The repository directory.
@@ -89,8 +139,14 @@ impl GitRepo {
 
     pub(crate) fn command(&self) -> Command {
         let mut cmd = if cfg!(target_os = "linux") {
+            // POSIX counts file sizes in blocks of 512 bytes. With the signal
+            // ignored, a write over the limit fails and Git says so. Should
+            // the limit not take, nothing runs.
+            let files = self
+                .max_file_bytes
+                .map_or(String::new(), |max| format!("trap '' XFSZ; ulimit -f {} || exit 126; ", max / 512));
             let mut sh = Command::new("sh");
-            sh.args(["-c", &format!("ulimit -d {GIT_MEMORY_KIB} 2>/dev/null; exec git \"$@\""), "git"]);
+            sh.args(["-c", &format!("ulimit -d {GIT_MEMORY_KIB} 2>/dev/null; {files}exec git \"$@\""), "git"]);
             sh
         } else {
             Command::new("git")
@@ -102,6 +158,8 @@ impl GitRepo {
             // Larger files are streamed, and compared as binary: Rivet reads
             // none of them. The default cache for deltas is 96 MB.
             .args(["-c", "core.bigFileThreshold=1m", "-c", "core.deltaBaseCacheLimit=16m"])
+            // What went wrong is read from Git's messages.
+            .env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_DIR")
@@ -300,9 +358,7 @@ pub(crate) fn stream<T>(mut cmd: Command, args: &str, read: impl FnOnce(&mut dyn
 
 /// True when Git failed for want of memory. Trying again would end the same.
 pub(crate) fn out_of_memory(e: &GitError) -> bool {
-    let GitError::Failed { stderr, .. } = e else { return false };
-    let said = stderr.to_ascii_lowercase();
-    said.contains("out of memory") || said.contains("cannot allocate memory")
+    e.said("out of memory") || e.said("cannot allocate memory")
 }
 
 /// Reads up to `end` (not included) into `rec`, keeping at most `max` bytes
@@ -451,6 +507,15 @@ mod tests {
         let t = TestRepo::new("git-limit");
         let out = GitRepo::new(t.path()).run(&["-c", "alias.limit=!ulimit -d", "limit"]).unwrap();
         assert_eq!(String::from_utf8(out).unwrap().trim(), GIT_MEMORY_KIB.to_string());
+    }
+
+    #[test]
+    fn what_the_server_says_is_not_taken_for_gits_own_trouble() {
+        let failed = |stderr: &str| GitError::Failed { args: "fetch".into(), stderr: stderr.into() };
+        assert!(out_of_memory(&failed("x\nfatal: Out of memory, malloc failed (tried to allocate 9 bytes)")));
+        assert!(!out_of_memory(&failed("remote: fatal: Out of memory, malloc failed\nfatal: early EOF")));
+        assert!(failed("fatal: write error: No space left on device").is_no_space());
+        assert!(!failed("remote: No space left on device").is_no_space());
     }
 
     #[test]

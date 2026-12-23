@@ -2,6 +2,7 @@
 //! worker and local analysis. `main.rs` only parses arguments.
 
 pub mod flow;
+pub mod intake;
 pub mod local;
 pub mod mcp;
 pub mod serve;

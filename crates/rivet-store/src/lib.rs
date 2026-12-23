@@ -44,6 +44,23 @@ pub enum StoreError {
     },
 }
 
+impl StoreError {
+    /// True when the volume had no room for a write. Nothing was written,
+    /// and the same write may work once there is room.
+    pub fn is_full(&self) -> bool {
+        // A full disk shows as SQLITE_FULL, or as an I/O error where SQLite
+        // was not writing to the database itself: the WAL index, a sync.
+        const NO_ROOM: [i32; 4] = [
+            rusqlite::ffi::SQLITE_IOERR_WRITE,
+            rusqlite::ffi::SQLITE_IOERR_FSYNC,
+            rusqlite::ffi::SQLITE_IOERR_TRUNCATE,
+            rusqlite::ffi::SQLITE_IOERR_SHMSIZE,
+        ];
+        let StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _)) = self else { return false };
+        e.code == rusqlite::ErrorCode::DiskFull || NO_ROOM.contains(&e.extended_code.get())
+    }
+}
+
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, StoreError>;
 
@@ -108,6 +125,12 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The connection, for tests that make its writes fail.
+    #[cfg(feature = "testing")]
+    pub fn connection(&self) -> &Connection {
+        &self.conn
     }
 
     /// Current schema version.

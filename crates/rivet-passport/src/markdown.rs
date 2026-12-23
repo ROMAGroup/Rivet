@@ -12,16 +12,21 @@ const ROWS: usize = 15;
 pub fn render_markdown(p: &ChangePassport) -> String {
     let mut s = String::new();
     let t = headline_totals(p);
-    let _ = writeln!(
-        s,
-        "**{} file(s) changed** (+{} / -{}), **{} downstream consumer(s)**, **{} validation target(s)**, **{} unknown(s)**.\n",
-        t.files_changed,
-        t.lines_added,
-        t.lines_removed,
-        t.downstream_consumers,
-        t.validation_targets,
-        p.unknowns.len()
-    );
+    if crate::is_not_fetched(p) {
+        // Counts of zero would read as a small change.
+        s.push_str("**Not analysed: this change is too large to fetch.**\n\n");
+    } else {
+        let _ = writeln!(
+            s,
+            "**{} file(s) changed** (+{} / -{}), **{} downstream consumer(s)**, **{} validation target(s)**, **{} unknown(s)**.\n",
+            t.files_changed,
+            t.lines_added,
+            t.lines_removed,
+            t.downstream_consumers,
+            t.validation_targets,
+            p.unknowns.len()
+        );
+    }
     if crate::counts_are_minimum(p) {
         s.push_str("**Rivet did not read all of this repository, so these counts are minimums.**\n\n");
     }
@@ -249,6 +254,16 @@ mod tests {
         let mut short = passport();
         short.unknowns = vec![unknown("fine")];
         assert!(!render_markdown(&short).contains("cut to fit"));
+    }
+
+    #[test]
+    fn a_change_that_was_not_fetched_shows_no_counts() {
+        let repo = RepoKey::parse("github:roma/fixture").unwrap();
+        let p = crate::not_fetched(&repo, 1, &"a".repeat(40), &"b".repeat(40), "too much");
+        let out = render_markdown(&p);
+        assert!(out.starts_with("**Not analysed: this change is too large to fetch.**\n"), "{out}");
+        assert!(!out.contains("file(s) changed"), "{out}");
+        assert!(out.contains("### What Rivet could not determine\n\n- Rivet did not analyse this change"), "{out}");
     }
 
     #[test]

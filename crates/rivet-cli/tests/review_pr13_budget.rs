@@ -8,9 +8,10 @@
 //!   connections that send only headers refuse every delivery with 503
 //!   until their 30 s deadline, and can repeat. GitHub does not redeliver
 //!   failed deliveries by itself.
-//! - idle_connections_do_not_refuse_deliveries_for_the_whole_deadline is
-//!   #[ignore]d: it shows the connection-cap form of the same attack
-//!   (64 silent sockets) for the record; not a blocking item.
+//! - idle_connections_do_not_refuse_deliveries_for_the_whole_deadline: the
+//!   connection-cap form of the same attack (as many silent sockets as the
+//!   server takes). Recorded as #[ignore]d until unfinished connections
+//!   made way for new ones.
 
 use hmac::{KeyInit, Mac};
 use rivet_cli::serve::{BODY_BUDGET_BYTES, MAX_CONNECTIONS, ServeConfig, run};
@@ -82,7 +83,8 @@ fn declare_only(addr: SocketAddr, n: usize) -> TcpStream {
     let mut s = TcpStream::connect(addr).unwrap();
     let head = format!(
         "POST /webhooks/github HTTP/1.1\r\nHost: x\r\nX-GitHub-Event: ping\r\nX-GitHub-Delivery: x\r\n\
-         X-Hub-Signature-256: sha256=00\r\nContent-Length: {n}\r\n\r\n"
+         X-Hub-Signature-256: sha256={}\r\nContent-Length: {n}\r\n\r\n",
+        "0".repeat(64) // of the right form, or it is refused by its head
     );
     s.write_all(head.as_bytes()).unwrap();
     s
@@ -111,7 +113,6 @@ fn declared_lengths_do_not_hold_the_body_budget() {
 }
 
 #[test]
-#[ignore = "connection-cap form of the same attack; recorded, not blocking"]
 fn idle_connections_do_not_refuse_deliveries_for_the_whole_deadline() {
     let srv = Server::start("cap");
     let idle: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| TcpStream::connect(srv.addr).unwrap()).collect();

@@ -4,7 +4,7 @@ What this repo produces that other ROMA repos read. Rules:
 https://github.com/ROMAGroup/About/blob/main/working-across-repos.md
 
 ## Change Passport
-- Version: 1.5.0 (schema id `rivet.change-passport/1`)
+- Version: 1.6.0 (schema id `rivet.change-passport/1`)
 - What: JSON describing one change request's impact, with evidence and
   confidence on every item. Fields are in [docs/design.md](docs/design.md).
 - Where: `rivet passport --repo-dir DIR --base REV` prints it; the worker
@@ -72,6 +72,10 @@ Example (trimmed):
   `unknowns`. When either side of a changed file wasn't read, none of its
   symbols are listed. `affected_modules` and an unknown's evidence are cut at
   200 items too. Additive.
+- 1.6.0: new unknown code `not-fetched`: the change is too large to fetch,
+  so every list is empty and nothing is known about it. The check run's title
+  is then `not analysed: too large to fetch`, and its summary starts with
+  `**Not analysed:` in place of the counts. Additive.
 
 ## Flow Autopsy report
 - Version: 1.0.0 (schema id `rivet.flow-autopsy/1`)

@@ -16,6 +16,9 @@ kill_timeout = "30s"
 [env]
   RIVET_DATA = "/data"
   RIVET_LOG = "info"
+  # Fly's proxy names the client in Fly-Client-IP, and nothing else reaches
+  # the Machine from outside. Never set this where that is not so.
+  RIVET_BEHIND_FLY = "true"
 
 [mounts]
   source = "rivet_data"
@@ -30,6 +33,15 @@ kill_timeout = "30s"
   auto_stop_machines = "off"
   auto_start_machines = false
   min_machines_running = 1
+
+  # Well over the 256 connections `rivet serve` keeps open. It decides who
+  # makes way when it is full; with a lower hard limit (25 was once Fly's
+  # default) the proxy would hold back whoever comes last, GitHub included.
+  # Only one Machine runs, so these start no other and cost nothing.
+  [http_service.concurrency]
+    type = "connections"
+    soft_limit = 500
+    hard_limit = 1000
 
   [[http_service.checks]]
     method = "GET"

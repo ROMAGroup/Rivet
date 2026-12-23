@@ -61,6 +61,8 @@ open pull requests target is indexed at once, to keep passports fast.
 | `RIVET_GITHUB_WEBHOOK_SECRET` | The secret itself, if the host only offers env vars |
 | `RIVET_GITHUB_API_BASE` | API URL, default `https://api.github.com` (GitHub Enterprise only) |
 | `RIVET_GITHUB_GIT_BASE` | Git URL, default `https://github.com` |
+| `RIVET_BEHIND_FLY` | `true` only behind Fly's proxy: clients are then told apart by `Fly-Client-IP` |
+| `RIVET_MAX_FETCH_MB`, `RIVET_MAX_MIRROR_MB`, `RIVET_MAX_MIRRORS_MB`, `RIVET_DISK_RESERVE_MB` | How the volume is shared out ([design.md](design.md#disk-space)) |
 | `RIVET_LOG` | `error`, `warn`, `info` (default), `debug`, `trace` |
 
 The secret must be at least 16 bytes; Rivet refuses to start otherwise.

@@ -58,6 +58,10 @@ impl GitRepo {
             // Git would send the token on to wherever a redirect leads.
             "-c",
             "http.followRedirects=false",
+            // Always one pack: unpacked, each object would be a file of its
+            // own, and the limit on file size would hold for none of them.
+            "-c",
+            "fetch.unpackLimit=1",
             "fetch",
             "--quiet",
             "--no-tags",
