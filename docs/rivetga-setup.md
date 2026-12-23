@@ -7,6 +7,9 @@ rule, which also says what still needs a yes. Anything that handles the
 App's private key or webhook secret is marked **(studio lead)**: agents
 never do it.
 
+To run a Rivet of your own, follow [self-hosting.md](self-hosting.md); it uses
+the tables below.
+
 ## Permissions
 Least privilege for what Rivet reads and writes. Set under the App's settings, Permissions
 and events.
@@ -50,6 +53,9 @@ open pull requests target is indexed at once, to keep passports fast.
 6. Note the App's Client ID (shown on its settings page).
 7. Install RivetGA on the repositories Rivet should analyse ("Only select
    repositories").
+
+RivetGA stays private: under Advanced, never make it public. Anyone could then
+install it, and ROMA's host would do their work at ROMA's cost.
 
 ## Configuration
 | Variable | Meaning |

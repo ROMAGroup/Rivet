@@ -1,5 +1,8 @@
 # Hosting Rivet on Fly.io
 
+This is how ROMA hosts its own Rivet. To host yours, start with
+[self-hosting.md](self-hosting.md#on-flyio-instead).
+
 The studio lead chose Fly.io on 2026-12-14. The repository has everything
 Fly needs: [`Dockerfile`](../Dockerfile), [`fly.toml`](../fly.toml) and the
 start script [`deploy/fly/start.sh`](../deploy/fly/start.sh). The steps

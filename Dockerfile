@@ -1,5 +1,6 @@
 # Rivet's container image: the `rivet` binary plus git, run by
-# deploy/fly/start.sh. Built by `fly deploy`; see docs/fly.md.
+# deploy/fly/start.sh. Built by `fly deploy` (docs/fly.md)
+# or `docker build` (docs/self-hosting.md).
 
 FROM rust:1.97.0-slim-trixie@sha256:686a437ead83701e8f871e66e838c3ec55f46b5fc235b025756396ac823bdc51 AS build
 WORKDIR /src
