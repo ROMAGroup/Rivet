@@ -196,17 +196,40 @@ a dropped or edited migration.
 
 ### Rolling back by hand
 1. Turn the kill switch off.
-2. `fly releases --image` lists past images; `fly deploy --ha=false --image <image>`
-   puts one back. After a schema change, an older image refuses the newer
-   database; restore the volume from the snapshot the failed run names instead
-   (`fly volumes create rivet_data --snapshot-id <id> --region iad`, and
-   move the Machine to it), or fix forward.
-3. After a restore, check the database before anything else:
-   `fly ssh console -C "rivet-cmd verify-db --db /data/rivet.db"`. It changes
-   nothing, compares every stored delivery with its checksum and ends with an
-   error if something is wrong. Then run `reconcile` for each repository: what
-   arrived after the snapshot is not in it.
+2. `fly releases --image` lists past images. Without a schema change,
+   `fly deploy --ha=false --image <image>` puts one back, and you are done.
+3. After a schema change an older image refuses the newer database, so it needs
+   the snapshot that the failed run names, as below. Or fix forward: that loses
+   nothing.
 4. Turn the kill switch on when `main` is good again.
+
+**Back to the snapshot.** Fly documents no way to give a Machine another volume, so the
+restored one needs a new Machine. The old image must be the first to start on it: the
+newer one would change the schema again within seconds, and a clone starts
+whatever image its Machine has.
+```sh
+fly machine list                                   # the Machine's id, and its volume
+fly machine stop <machine>
+fly machine update <machine> --image <old image> --skip-start --yes
+fly volumes create rivet_data --snapshot-id <snapshot> --region iad --size 3
+fly machine clone <machine> --attach-volume <new volume>:/data
+fly ssh console --machine <new machine> -C "rivet-cmd verify-db --db /data/rivet.db"
+```
+- `--size` is at least that of the old volume (`fly volumes list`); without it
+  Fly makes 1 GB, which is too small.
+- `verify-db` changes nothing, compares every stored delivery with its checksum
+  and ends with an error if something is wrong. Go on only if it doesn't.
+- `fly machine destroy <machine>` then removes the old one: the pipeline
+  deploys only to a single Machine. Its volume stays, with what arrived after
+  the snapshot. Keep it until nothing is missed; deleting it is for good.
+- What arrived after the snapshot isn't in the restored database. Redeliver it
+  from RivetGA's Advanced tab (possible for 3 days), or run
+  `reconcile` for each repository.
+
+The database side was tried with real builds: a copy taken under load had every
+delivery answered until then, the older build refused the newer schema, ran on
+the copy, took redeliveries, and the newer build could change the schema later.
+The Fly commands follow Fly's documentation and were not run.
 
 ## Running it
 - Logs: `fly logs`. State: `fly status`.
