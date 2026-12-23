@@ -53,6 +53,12 @@ impl WebhookHeaders {
     }
 }
 
+/// True when a signature has the form GitHub gives it: `sha256=` and 64 hex
+/// digits. Any other can't be right, so its body need not be read.
+pub fn signature_is_well_formed(header: &str) -> bool {
+    header.strip_prefix("sha256=").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Checks `X-Hub-Signature-256` against `body` in constant time.
 pub fn verify_signature(secret: &[u8], body: &[u8], header: &str) -> Result<(), WebhookError> {
     let hex_sig = header.strip_prefix("sha256=").ok_or(WebhookError::MalformedHeader("X-Hub-Signature-256"))?;
@@ -102,6 +108,19 @@ mod tests {
         );
         let truncated = &good[..good.len() - 2];
         assert_eq!(verify_signature(b"s3cret", b"{}", truncated), Err(WebhookError::BadSignature));
+    }
+
+    #[test]
+    fn signatures_that_cannot_be_right_are_told_by_their_form() {
+        let good = sign(b"s3cret", b"{}");
+        assert!(
+            signature_is_well_formed(&good) && signature_is_well_formed(&good.to_uppercase().replace("SHA", "sha"))
+        );
+        let non_hex = good.replace(char::is_numeric, "g");
+        for bad in ["", "sha256=", "sha256=00", &good[..70], &format!("{good}0"), &good[7..], &non_hex] {
+            assert!(!signature_is_well_formed(bad), "{bad:?}");
+            assert!(verify_signature(b"s3cret", b"{}", bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

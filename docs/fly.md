@@ -24,6 +24,20 @@ vite (an 80 MB repository) at 133 MB, so 256 MB is too tight for large
 repositories. Measured 2026-12-14. Since 2026-12-22 analysis has
 [limits](design.md#limits) that hold whatever a commit contains.
 
+Intake: `fly.toml` sets `RIVET_BEHIND_FLY`, so that Rivet's
+[limits](design.md#intake-under-attack) count clients and not Fly's proxy, and
+lets the proxy pass on more connections than Rivet keeps. `turned a request
+away` or `closed a connection to make room` in the log means that a delivery
+may have been refused: look at RivetGA's
+Advanced tab and redeliver, or run `reconcile`.
+
+Disk: Git mirrors keep to a [share of the volume](design.md#disk-space),
+with 512 MiB left for the database, and are removed by themselves when space
+is short. `no disk space` in the log means that even so there was none: look
+at `fly ssh console -C "df -h /data"` and grow the volume
+(`fly volumes extend`), which costs $0.15 a month for each GB. The limits are
+environment variables; after a change of volume size, set them in `fly.toml`.
+
 ## Cost
 From Fly's pricing page, read 2026-12-14, for `iad`:
 
@@ -90,6 +104,9 @@ Commands are for PowerShell on Windows.
    repositories").
 10. Optional, for pull requests opened before step 9:
     `fly ssh console -C "rivet-cmd reconcile --db /data/rivet.db --data /data/repos --repo github:ROMAGroup/<repo>"`
+    It shares the mirrors with the worker, so run it while `rivet status`
+    shows nothing pending. If the two do meet, one of them fails and the event
+    is tried again.
 
 ## Automated deploys
 After the first deploy, `.github/workflows/deploy.yml` deploys every

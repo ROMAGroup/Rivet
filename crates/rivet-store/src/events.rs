@@ -53,6 +53,8 @@ pub struct ClaimedEvent {
     pub payload: Vec<u8>,
     /// Claims so far, this one included.
     pub attempts: u32,
+    /// When it arrived, Unix milliseconds.
+    pub received_at_ms: i64,
 }
 
 /// When failed events are retried.
@@ -129,7 +131,7 @@ impl Store {
                               WHERE (state = 'pending' AND available_at_ms <= ?1)
                                  OR (state = 'processing' AND lease_until_ms < ?1)
                               ORDER BY seq LIMIT 1)
-                 RETURNING seq, provider, kind, delivery_id, payload, attempts",
+                 RETURNING seq, provider, kind, delivery_id, payload, attempts, received_at_ms",
                 params![now_ms, now_ms + lease_ms],
                 |r| {
                     Ok((
@@ -139,15 +141,19 @@ impl Store {
                         r.get::<_, String>(3)?,
                         r.get::<_, Option<Vec<u8>>>(4)?,
                         r.get::<_, u32>(5)?,
+                        r.get::<_, i64>(6)?,
                     ))
                 },
             )
             .optional()?;
         tx.commit()?;
-        let Some((seq, provider, kind, delivery_id, payload, attempts)) = claimed else { return Ok(None) };
+        let Some((seq, provider, kind, delivery_id, payload, attempts, received_at_ms)) = claimed else {
+            return Ok(None);
+        };
         let provider = Provider::parse(&provider)
             .ok_or_else(|| crate::StoreError::Corrupt(format!("event {seq} has unknown provider {provider:?}")))?;
-        Ok(Some(ClaimedEvent { seq, provider, kind, delivery_id, payload: payload.unwrap_or_default(), attempts }))
+        let payload = payload.unwrap_or_default();
+        Ok(Some(ClaimedEvent { seq, provider, kind, delivery_id, payload, attempts, received_at_ms }))
     }
 
     /// Marks a claimed event processed, recording a short outcome.
@@ -180,6 +186,20 @@ impl Store {
             params![seq, error, at],
         )?;
         Ok(FailOutcome::RetryAt(at))
+    }
+
+    /// Puts a claimed event back, to be claimed again from `at_ms` on, as if
+    /// it had not been: this claim does not count as an attempt. For when
+    /// something other than the event stood in the way.
+    pub fn put_back(&self, seq: i64, why: &str, at_ms: i64) -> Result<()> {
+        let why: String = why.chars().take(2000).collect();
+        self.conn.execute(
+            "UPDATE events SET state = 'pending', attempts = MAX(attempts - 1, 0), lease_until_ms = NULL,
+                 last_error = ?2, available_at_ms = ?3
+             WHERE seq = ?1",
+            params![seq, why, at_ms],
+        )?;
+        Ok(())
     }
 
     /// Puts dead events back in the queue, for an operator after a fix.
@@ -278,6 +298,43 @@ mod tests {
         assert_eq!(store.queue_counts().unwrap().dead, 1);
         assert_eq!(store.requeue_dead().unwrap(), 1);
         assert!(store.claim_next(now, 50, POLICY).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_event_put_back_has_not_used_an_attempt() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.append_event(&ev("a", b"{}")).unwrap();
+        for now in 0..10 {
+            let c = store.claim_next(now, 50, POLICY).unwrap().expect("ready again");
+            assert_eq!((c.attempts, c.received_at_ms), (1, 1));
+            store.put_back(c.seq, "no room", now + 1).unwrap();
+            assert!(store.claim_next(now, 50, POLICY).unwrap().is_none(), "not before its time");
+        }
+        assert_eq!(store.queue_counts().unwrap().pending, 1);
+    }
+
+    /// The real thing: SQLite refuses to grow past a page limit just as it
+    /// does on a full volume.
+    #[test]
+    fn a_full_database_is_told_from_other_errors() {
+        let store = Store::open_in_memory().unwrap();
+        let pages: i64 = store.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        store.conn.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
+        let e = store.append_event(&ev("a", &[b'x'; 100_000])).unwrap_err();
+        assert!(e.is_full(), "{e:?}");
+        store.conn.execute_batch("DROP TABLE events").unwrap();
+        assert!(!store.append_event(&ev("a", b"{}")).unwrap_err().is_full());
+    }
+
+    #[test]
+    fn an_io_error_for_want_of_room_counts_as_full_and_no_other_does() {
+        use rusqlite::ffi;
+        let is_full =
+            |code| crate::StoreError::from(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None)).is_full();
+        let room =
+            [ffi::SQLITE_IOERR_WRITE, ffi::SQLITE_IOERR_FSYNC, ffi::SQLITE_IOERR_TRUNCATE, ffi::SQLITE_IOERR_SHMSIZE];
+        assert!(room.into_iter().chain([ffi::SQLITE_FULL]).all(is_full));
+        assert!(![ffi::SQLITE_IOERR_READ, ffi::SQLITE_CORRUPT, ffi::SQLITE_BUSY].into_iter().any(is_full));
     }
 
     #[test]

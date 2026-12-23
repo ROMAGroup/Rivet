@@ -64,7 +64,8 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
 
 ### Event flow
 1. `rivet serve` checks size (25 MB, GitHub's limit), headers and the
-   `X-Hub-Signature-256` HMAC. Bad signature: `401`, nothing stored.
+   `X-Hub-Signature-256` HMAC. Bad signature: `401`, nothing stored
+   ("Intake under attack" below).
 2. The delivery is inserted under `UNIQUE(provider, delivery_id)`. A repeat
    delivery answers `200` and is not queued again.
 3. `rivet worker` claims the oldest ready event with a lease. A crashed
@@ -98,6 +99,40 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    sends `pull_request` `synchronize`, which re-analyses it.
 10. `rivet reconcile` lists open pull requests through the API and applies
    them, to recover from deliveries missed while Rivet was down.
+
+### Intake under attack
+Whether a request comes from GitHub is known only once its whole body is
+read, and GitHub does not send a refused delivery again. So a signed delivery
+is never refused for the rate requests come at; unsigned ones get a small
+share, and make way (`intake`):
+- Before any of a body is read, its head must have GitHub's headers, a
+  signature of the right form and a length.
+- A head has 5 seconds, a body 5 seconds plus one for each 64 KiB received, a
+  request 30 in all.
+- One client may have 64 connections open, and 8 bodies read at once. A
+  client is an IPv4 address or an IPv6 /64.
+- At 256 connections, or when bodies fill their 64 MiB, the oldest connection
+  of whoever has most is closed, one open for less than a quarter of a second
+  only when there is no other: until its first delivery is read, a burst from
+  GitHub is that of a client with most. Behind a proxy nobody knows whose a
+  connection is until its head is read, so until then it is closed only after
+  2 seconds, or a quarter of one when a request with its head needs the place.
+  16 more places are only for requests without a body, so `/healthz` is
+  answered however full the server is.
+- After 20 bad signatures (one is forgotten every 3 seconds) a client's bodies
+  are read one at a time, and the bad ones answered `429`. It is not shut
+  out: anyone can have GitHub send webhooks here with a wrong secret, from the
+  addresses the real ones use.
+- A client that sent a good signature has none of these limits for a day, and
+  makes way last.
+- Ten rejections, and ten connections closed to make room, are logged one by
+  one each minute, the rest as a count.
+
+Behind Fly every connection comes from its proxy, so with
+`RIVET_BEHIND_FLY=true` the client is the one in `Fly-Client-IP`. Anywhere
+else clients could write that header themselves, so it is not read. Behind
+another proxy all clients count as one: a good signature then lifts the limits
+for everyone, and only slow connections make way.
 
 ### Change Graph
 - Files come from `git ls-tree` of one commit; content from one batched
@@ -158,6 +193,32 @@ path. The choice depends on sizes, not on what is cached, so it is the same
 every time. A file that doesn't fit stays in the graph as not analysed; a
 changed one is listed as `file-not-analysed` and none of its symbols are
 called new or gone. `graph-incomplete` says that others weren't read.
+
+### Disk space
+The queue and the mirrors share one volume, and a pull request can hold any
+amount of data, so the mirrors get a share of it (`rivet-index`'s `disk`).
+Defaults are for the 3 GB volume of [fly.md](fly.md), in MiB:
+
+| What | Default | Set with |
+|------|---------|----------|
+| One fetch (Linux) | 384 | `RIVET_MAX_FETCH_MB` |
+| One mirror, before it starts over | 768, or 500 fetches | `RIVET_MAX_MIRROR_MB` |
+| All mirrors, before a fetch | 1536 | `RIVET_MAX_MIRRORS_MB` |
+| Kept free for the database | 512 | `RIVET_DISK_RESERVE_MB` |
+
+- A mirror can be fetched again, so it is what goes: first the repository's
+  own when it grew too large, then the ones used longest ago. The one in use
+  stays, unless nothing else gives a fetch 64 MiB.
+- A fetch over its limit is final: the check run and the passport say
+  `not-fetched`, and a new push is tried again.
+- What a failed fetch leaves behind (`tmp_*`, locks) is deleted.
+- Without room, for a fetch or in the database, the worker keeps running and
+  the event waits (30 s to 15 min, longer the older it is) without using an
+  attempt. Mirrors are removed while less than the reserve is free, and once
+  by `rivet make-room` before the services start: SQLite can't open its files
+  on a full volume.
+- The database itself has no limit yet. If it fills the volume, deliveries
+  are answered `503` until the volume grows.
 
 ### Adaptive Validation
 `required_validation` comes from the graph: tests that reach the change.

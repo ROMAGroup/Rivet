@@ -31,6 +31,14 @@ unset RIVET_GITHUB_PRIVATE_KEY_B64
 install -d -m 700 /run/rivet-admin
 (umask 077 && declare -px | grep '^declare -x RIVET_' > /run/rivet-admin/env || true)
 
+# glibc keeps freed memory for each thread, and `rivet serve` starts one for
+# each connection: large bodies left it holding a third more than it used.
+export MALLOC_ARENA_MAX=2
+
+# A full volume would keep the store from opening at all. Git mirrors can be
+# fetched again, so they give way first.
+"${as_rivet[@]}" rivet make-room --data "$data/repos" || true
+
 # Create or migrate the store once, before two processes open it.
 "${as_rivet[@]}" rivet status --db "$db" > /dev/null
 

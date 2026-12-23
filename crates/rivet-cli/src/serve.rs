@@ -2,13 +2,14 @@
 //! then acknowledges. Nothing else happens on the request path: analysis is
 //! the worker's job, so GitHub always gets a fast answer.
 
+use crate::intake::{Gate, IntakeLimits, Refused, Tally};
 use rivet_core::repo::Provider;
 use rivet_github::app::Secret;
-use rivet_github::webhook::{MAX_PAYLOAD_BYTES, WebhookHeaders, verify_signature};
+use rivet_github::webhook::{MAX_PAYLOAD_BYTES, WebhookHeaders, signature_is_well_formed, verify_signature};
 use rivet_store::NewEvent;
 use rivet_store::Store;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -20,22 +21,20 @@ pub struct ServeConfig {
     /// Database file.
     pub db: PathBuf,
     /// Database threads, each with its own connection. Connections are read
-    /// on threads of their own (at most [`MAX_CONNECTIONS`] at once), so a
-    /// slow client never holds a database thread.
+    /// on threads of their own, so a slow client never holds a database
+    /// thread.
     pub threads: usize,
 }
 
-/// Connections served at once. Over this, a connection gets 503 at once.
-/// Silent connections hold a slot until [`REQUEST_DEADLINE`], so whatever
-/// sits in front of the server should limit connections per client.
-pub const MAX_CONNECTIONS: usize = 64;
+/// Connections open at once. Over this, one that has not finished sending
+/// makes way for the next.
+pub const MAX_CONNECTIONS: usize = 256;
 /// The request line and headers. GitHub's are well under 4 KiB.
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
-/// How long a client has to send its whole request.
-pub const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 /// Bodies held in memory at once, across all connections, counted as the
-/// bytes arrive and kept until the request is answered. Past this, a
-/// request gets 503. GitHub does not retry that by itself: the delivery
+/// bytes arrive and kept until the request is answered. Past this, the
+/// client that holds most makes way ([`crate::intake`]), and if none can,
+/// a request gets 503. GitHub does not retry that by itself: the delivery
 /// stays in the App's delivery log to redeliver, and `rivet reconcile`
 /// catches up on open pull requests.
 pub const BODY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -43,6 +42,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Body bytes charged to the budget at a time, just before they are read,
 /// so a client that declares a body and sends nothing holds almost none.
 const CHARGE_STEP: usize = 64 * 1024;
+/// Stack of a connection's thread: it only copies bytes.
+const CONNECTION_STACK: usize = 256 * 1024;
 
 /// What one request produced.
 #[derive(Debug, PartialEq, Eq)]
@@ -85,7 +86,7 @@ pub fn handle(
                 Err(e) => return answer(400, e.to_string()),
             };
             if verify_signature(secret.expose(), body, &headers.signature).is_err() {
-                tracing::warn!(delivery = %headers.delivery_id, "rejected webhook with a bad signature");
+                // Logged by `Server::bad_signature`, which counts them.
                 return answer(401, "bad signature");
             }
             let ev = NewEvent {
@@ -128,21 +129,41 @@ pub fn run(
     stop: Arc<AtomicBool>,
     on_ready: impl FnOnce(std::net::SocketAddr),
 ) -> anyhow::Result<()> {
+    run_with(cfg, IntakeLimits::default(), addr, secret, stop, on_ready)
+}
+
+/// As [`run`], with limits of your own.
+pub fn run_with(
+    cfg: &ServeConfig,
+    limits: IntakeLimits,
+    addr: &str,
+    secret: Secret,
+    stop: Arc<AtomicBool>,
+    on_ready: impl FnOnce(std::net::SocketAddr),
+) -> anyhow::Result<()> {
     // Every connection is opened before anything starts, so a failure here
     // is returned instead of leaving threads running.
     let stores = (0..cfg.threads.max(1)).map(|_| Store::open(&cfg.db)).collect::<Result<Vec<_>, _>>()?;
+    let health_store = Store::open(&cfg.db)?;
     let listener = TcpListener::bind(addr).map_err(|e| anyhow::anyhow!("cannot listen on {addr}: {e}"))?;
     listener.set_nonblocking(true)?;
     let bound = listener.local_addr()?;
-    tracing::info!(%bound, threads = cfg.threads, "listening");
+    tracing::info!(%bound, threads = cfg.threads, behind_fly = limits.behind_fly, "listening");
     on_ready(bound);
-    let (jobs, queue) = mpsc::channel::<Job>();
-    let queue = Mutex::new(queue);
-    let live = AtomicUsize::new(0);
-    let budget = Budget::new(BODY_BUDGET_BYTES);
+    let (deliveries, delivered) = mpsc::channel::<Job>();
+    let (others, asked) = mpsc::channel::<Job>();
+    let (delivered, asked) = (Mutex::new(delivered), Mutex::new(asked));
+    let server = Server {
+        gate: Gate::new(limits),
+        budget: Budget::new(BODY_BUDGET_BYTES),
+        rejected: Tally::default(),
+        turned_away: Tally::default(),
+    };
     std::thread::scope(|s| {
-        for store in stores {
-            let (queue, secret) = (&queue, &secret);
+        // The last store answers everything that is not a delivery, so the
+        // health check never waits behind one.
+        for (store, queue) in stores.into_iter().map(|s| (s, &delivered)).chain([(health_store, &asked)]) {
+            let secret = &secret;
             s.spawn(move || {
                 loop {
                     let job = queue.lock().unwrap_or_else(|p| p.into_inner()).recv();
@@ -154,18 +175,27 @@ pub fn run(
             });
         }
         while !stop.load(Ordering::Relaxed) {
+            server.log_unlogged();
             match listener.accept() {
-                Ok((sock, _)) => {
-                    if live.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
-                        live.fetch_sub(1, Ordering::AcqRel);
-                        refuse_busy(sock);
-                        continue;
-                    }
-                    let (jobs, live, budget) = (jobs.clone(), &live, &budget);
-                    s.spawn(move || {
-                        let _slot = Slot(live);
-                        serve_connection(sock, &jobs, budget);
+                Ok((sock, peer)) => {
+                    let sock = Arc::new(sock);
+                    let id = match server.gate.enter(peer.ip(), Some(sock.clone()), Instant::now()) {
+                        Ok(id) => id,
+                        Err(why) => {
+                            server.turn_away(&sock, peer.ip(), why);
+                            continue;
+                        }
+                    };
+                    let (deliveries, others, server) = (deliveries.clone(), others.clone(), &server);
+                    let place = Place(&server.gate, id);
+                    let started = std::thread::Builder::new().stack_size(CONNECTION_STACK).spawn_scoped(s, move || {
+                        let place = place; // all of it, so that it ends with the thread
+                        server.serve_connection(place.1, &sock, peer.ip(), &deliveries, &others);
                     });
+                    if let Err(e) = started {
+                        tracing::error!(error = %e, "could not start a thread for a connection");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
                 Err(e) => {
@@ -176,17 +206,149 @@ pub fn run(
         }
         // Database threads end once the open connections, which hold the
         // other senders, have answered.
-        drop(jobs);
+        drop((deliveries, others));
     });
     Ok(())
 }
 
-struct Slot<'a>(&'a AtomicUsize);
+/// Ends a connection's place at the gate, whatever happens to its thread.
+struct Place<'a>(&'a Gate, u64);
 
-impl Drop for Slot<'_> {
+impl Drop for Place<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.leave(self.1);
     }
+}
+
+/// What all connections share.
+struct Server {
+    gate: Gate,
+    budget: Budget,
+    /// Bad signatures.
+    rejected: Tally,
+    /// Requests refused for want of room.
+    turned_away: Tally,
+}
+
+impl Server {
+    fn serve_connection(
+        &self,
+        id: u64,
+        sock: &TcpStream,
+        peer: IpAddr,
+        deliveries: &mpsc::Sender<Job>,
+        others: &mpsc::Sender<Job>,
+    ) {
+        let _ = sock.set_nonblocking(false);
+        let _ = sock.set_write_timeout(Some(WRITE_TIMEOUT));
+        let l = self.gate.limits();
+        let now = Instant::now();
+        let held = Held { budget: &self.budget, gate: Some((&self.gate, id)), bytes: 0 };
+        let deadline = now + l.request;
+        let admit = |r: &Request| self.admit(id, r, peer, deadline);
+        let result = match read_request(&mut &*sock, held, now + l.head, deadline, admit) {
+            Ok(None) | Err(Fail::Gone) => return,
+            // Closed for another in the last moment: too late to be answered.
+            Ok(Some(_)) if !self.gate.has_sent_all(id) => return,
+            Ok(Some((request, held))) if is_delivery(&request) => {
+                let a = dispatch(deliveries, request, held);
+                if matches!(a.status, 200 | 202) {
+                    self.gate.good_signature(id, Instant::now()); // or it would not be stored
+                }
+                a
+            }
+            Ok(Some((request, held))) => dispatch(others, request, held),
+            Err(Fail::Answer(a)) => a,
+        };
+        let result = if result.status == 401 { self.bad_signature(id, result) } else { result };
+        let _ = (&mut &*sock).send(&encode(&result));
+        self.gate.is_answered(id);
+        finish(sock);
+    }
+
+    /// Decides whether a delivery's body is read, from its head alone, and
+    /// waits until it may be.
+    fn admit(&self, id: u64, r: &Request, peer: IpAddr, deadline: Instant) -> Result<Option<Pace>, Fail> {
+        let refused = |why| match why {
+            Refused::Closed => Fail::Gone,
+            why => {
+                self.log_turned_away(self.gate.client_of(id), why);
+                Fail::Answer(refusal(why))
+            }
+        };
+        let client = if self.gate.limits().behind_fly { fly_client_ip(&r.headers).unwrap_or(peer) } else { peer };
+        self.gate.is_from(id, client, Instant::now()).map_err(refused)?;
+        let get = |name: &str| r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+        let headers = WebhookHeaders::parse(get).map_err(|e| bad(400, &e.to_string()))?;
+        if !signature_is_well_formed(&headers.signature) {
+            return Err(bad(401, "bad signature"));
+        }
+        if get("content-length").is_none() && get("transfer-encoding").is_none() {
+            return Err(bad(411, "Content-Length is required"));
+        }
+        self.gate.wait_turn(id, deadline).map_err(refused)?;
+        let l = self.gate.limits();
+        Ok(Some(Pace { start: Instant::now(), grace: l.body_grace, rate: l.body_rate.max(1), received: 0 }))
+    }
+
+    /// Notes a bad signature and gives the answer to send for it.
+    fn bad_signature(&self, id: u64, unauthorized: Answer) -> Answer {
+        let (now, client) = (Instant::now(), self.gate.client_of(id));
+        if self.rejected.add(client, now) {
+            let client = client.map(|c| c.to_string()).unwrap_or_default();
+            tracing::warn!(%client, "rejected webhook with a bad signature");
+        }
+        if self.gate.bad_signature(id, now) { answer(429, "too many bad signatures") } else { unauthorized }
+    }
+
+    fn log_turned_away(&self, client: Option<IpAddr>, why: Refused) {
+        if self.turned_away.add(client, Instant::now()) {
+            let client = client.map(|c| c.to_string()).unwrap_or_default();
+            tracing::warn!(%client, ?why, "turned a request away for want of room");
+        }
+    }
+
+    /// Answers a connection that never got in, without reading, and closes.
+    fn turn_away(&self, sock: &TcpStream, peer: IpAddr, why: Refused) {
+        self.log_turned_away(Some(peer), why);
+        let _ = sock.set_nonblocking(true);
+        let _ = (&mut &*sock).write_all(&encode(&refusal(why)));
+    }
+
+    /// Once a minute, says how much was not logged line by line.
+    fn log_unlogged(&self) {
+        let now = Instant::now();
+        for (tally, what) in [
+            (&self.rejected, "bad signatures"),
+            (&self.turned_away, "requests turned away"),
+            (&self.gate.made_way, "connections closed to make room"),
+        ] {
+            if let Some((more, last)) = tally.unlogged(now) {
+                let last = last.map(|c| c.to_string()).unwrap_or_default();
+                tracing::warn!(more, last_client = %last, "more {what} in the last minute");
+            }
+        }
+    }
+}
+
+fn refusal(why: Refused) -> Answer {
+    match why {
+        Refused::TooMany => answer(429, "too many open connections"),
+        Refused::Busy | Refused::Closed => answer(503, "busy, try again later"),
+    }
+}
+
+/// The client's address as Fly's proxy gives it, when it gives exactly one.
+fn fly_client_ip(headers: &[(String, String)]) -> Option<IpAddr> {
+    let mut given = headers.iter().filter(|(k, _)| k == "fly-client-ip").map(|(_, v)| v);
+    match (given.next(), given.next()) {
+        (Some(one), None) => one.parse().ok(),
+        _ => None,
+    }
+}
+
+fn is_delivery(r: &Request) -> bool {
+    r.method == "POST" && r.path == "/webhooks/github"
 }
 
 struct Job {
@@ -223,13 +385,21 @@ impl Budget {
 /// Body bytes one request has taken from the budget; returned on drop.
 struct Held<'a> {
     budget: &'a Budget,
+    /// Who can make others give way for this one, and its number there.
+    gate: Option<(&'a Gate, u64)>,
     bytes: usize,
 }
 
 impl Held<'_> {
     fn grow(&mut self, n: usize) -> Result<(), Fail> {
-        if !self.budget.take(n) {
-            return Err(Fail::Answer(answer(503, "busy, try again later")));
+        let took = match self.gate {
+            Some((gate, id)) => gate.hold(id, n, || self.budget.take(n)),
+            None => self.budget.take(n).then_some(()).ok_or(Refused::Busy),
+        };
+        match took {
+            Ok(()) => {}
+            Err(Refused::Closed) => return Err(Fail::Gone),
+            Err(why) => return Err(Fail::Answer(refusal(why))),
         }
         self.bytes += n;
         Ok(())
@@ -263,7 +433,7 @@ trait Wire {
     fn send(&mut self, bytes: &[u8]) -> std::io::Result<()>;
 }
 
-impl Wire for TcpStream {
+impl Wire for &TcpStream {
     fn read_by(&mut self, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -278,10 +448,27 @@ impl Wire for TcpStream {
     }
 }
 
+/// The least speed a body must arrive at.
+struct Pace {
+    start: Instant,
+    grace: Duration,
+    /// Bytes a second, on average, once the grace is over.
+    rate: u32,
+    received: u64,
+}
+
+impl Pace {
+    /// When the next byte has to be here.
+    fn deadline(&self) -> Instant {
+        self.start + self.grace + Duration::from_millis(self.received.saturating_mul(1000) / u64::from(self.rate))
+    }
+}
+
 /// Reads one request from `wire` with buffering.
 struct Reader<'w, W: Wire> {
     wire: &'w mut W,
     deadline: Instant,
+    pace: Option<Pace>,
     buf: Vec<u8>,
     pos: usize,
 }
@@ -294,9 +481,13 @@ impl<W: Wire> Reader<'_, W> {
             self.pos = 0;
         }
         let mut chunk = [0u8; 8192];
-        match self.wire.read_by(&mut chunk, self.deadline) {
+        let by = self.pace.as_ref().map_or(self.deadline, |p| self.deadline.min(p.deadline()));
+        match self.wire.read_by(&mut chunk, by) {
             Ok(0) => Ok(false),
             Ok(n) => {
+                if let Some(p) = &mut self.pace {
+                    p.received += n as u64;
+                }
                 self.buf.extend_from_slice(&chunk[..n]);
                 Ok(true)
             }
@@ -358,13 +549,19 @@ impl<W: Wire> Reader<'_, W> {
 /// Reads one request. `Ok(None)` when the client closed before sending
 /// anything. Only `POST /webhooks/github` has its body read; other requests
 /// are answered without it. The returned [`Held`] keeps the body's bytes
-/// charged to `budget` until it is dropped.
+/// charged to its budget until it is dropped.
+///
+/// `head_by` is when the head has to be here, `deadline` the whole request.
+/// `admit` sees the head before anything of a body is asked for or read,
+/// and may refuse it there.
 fn read_request<'b, W: Wire>(
     wire: &mut W,
-    budget: &'b Budget,
+    mut held: Held<'b>,
+    head_by: Instant,
     deadline: Instant,
+    admit: impl FnOnce(&Request) -> Result<Option<Pace>, Fail>,
 ) -> Result<Option<(Request, Held<'b>)>, Fail> {
-    let mut r = Reader { wire, deadline, buf: Vec::new(), pos: 0 };
+    let mut r = Reader { wire, deadline: head_by.min(deadline), pace: None, buf: Vec::new(), pos: 0 };
     let head_end = loop {
         if let Some(i) = r.buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i;
@@ -402,8 +599,8 @@ fn read_request<'b, W: Wire>(
     let path = target.split('?').next().unwrap_or("").to_string();
     r.pos = head_end + 4;
     let mut request = Request { method, path, headers, body: Vec::new() };
-    let mut held = Held { budget, bytes: 0 };
-    if !(request.method == "POST" && request.path == "/webhooks/github") {
+    r.deadline = deadline;
+    if !is_delivery(&request) {
         return Ok(Some((request, held)));
     }
     let values = |name: &str| request.headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.clone()).collect();
@@ -436,14 +633,14 @@ fn read_request<'b, W: Wire>(
         }
         Some(declared)
     };
-    match &expect[..] {
-        [] => {}
-        [one] if one.eq_ignore_ascii_case("100-continue") => {
-            if declared != Some(0) && r.wire.send(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
-                return Err(Fail::Gone);
-            }
-        }
+    let to_continue = match &expect[..] {
+        [] => false,
+        [one] if one.eq_ignore_ascii_case("100-continue") => declared != Some(0),
         _ => return Err(bad(417, "unsupported Expect")),
+    };
+    r.pace = admit(&request)?;
+    if to_continue && r.wire.send(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+        return Err(Fail::Gone);
     }
     let mut body = Vec::new();
     match declared {
@@ -496,27 +693,9 @@ fn dispatch(jobs: &mpsc::Sender<Job>, request: Request, held: Held<'_>) -> Answe
     a
 }
 
-fn serve_connection(mut sock: TcpStream, jobs: &mpsc::Sender<Job>, budget: &Budget) {
-    let _ = sock.set_nonblocking(false);
-    let _ = sock.set_write_timeout(Some(WRITE_TIMEOUT));
-    let result = match read_request(&mut sock, budget, Instant::now() + REQUEST_DEADLINE) {
-        Ok(None) | Err(Fail::Gone) => return,
-        Ok(Some((request, held))) => dispatch(jobs, request, held),
-        Err(Fail::Answer(a)) => a,
-    };
-    let _ = sock.send(&encode(&result));
-    finish(sock);
-}
-
-/// Over [`MAX_CONNECTIONS`]: answer without reading and close.
-fn refuse_busy(mut sock: TcpStream) {
-    let _ = sock.set_nonblocking(true);
-    let _ = sock.write_all(&encode(&answer(503, "busy, try again later")));
-}
-
 /// Closes our side, then reads a little of what the client still sends,
 /// so an answer sent before the body was read is not lost to a reset.
-fn finish(mut sock: TcpStream) {
+fn finish(mut sock: &TcpStream) {
     let _ = sock.shutdown(std::net::Shutdown::Write);
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut sink = [0u8; 8192];
@@ -538,16 +717,19 @@ fn encode(a: &Answer) -> Vec<u8> {
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
+        411 => "Length Required",
         413 => "Content Too Large",
         417 => "Expectation Failed",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         503 => "Service Unavailable",
         505 => "HTTP Version Not Supported",
         _ => "Unknown",
     };
+    let wait = if a.status == 429 { "Retry-After: 60\r\n" } else { "" };
     format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\n{wait}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         a.status,
         a.body.len(),
         a.body
@@ -596,6 +778,17 @@ mod tests {
             self.sent.extend_from_slice(bytes);
             Ok(())
         }
+    }
+
+    const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+
+    /// Reads one request with nobody at the gate.
+    fn read_request<'b, W: Wire>(
+        wire: &mut W,
+        budget: &'b Budget,
+        deadline: Instant,
+    ) -> Result<Option<(Request, Held<'b>)>, Fail> {
+        super::read_request(wire, Held { budget, gate: None, bytes: 0 }, deadline, deadline, |_| Ok(None))
     }
 
     fn read(c: &mut Script<'_>, budget: &Budget) -> Result<Option<Request>, Fail> {
@@ -771,7 +964,7 @@ mod tests {
         let budget = Budget::new(10);
         let req = || Request { method: "GET".into(), path: "/healthz".into(), headers: vec![], body: vec![] };
         let held = |n| {
-            let mut h = Held { budget: &budget, bytes: 0 };
+            let mut h = Held { budget: &budget, gate: None, bytes: 0 };
             h.grow(n).unwrap();
             h
         };
@@ -811,11 +1004,11 @@ mod tests {
     #[test]
     fn socket_reads_stop_at_the_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let sock = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _peer = listener.accept().unwrap(); // connected, never sends
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut buf = [0u8; 8];
+            let (mut sock, mut buf) = (&sock, [0u8; 8]);
             let near = sock.read_by(&mut buf, Instant::now() + Duration::from_millis(200)).map_err(|e| e.kind());
             let passed = sock.read_by(&mut buf, Instant::now()).map_err(|e| e.kind());
             let _ = done.send((near, passed));
@@ -860,6 +1053,84 @@ mod tests {
             let (request, _held) = read_request(&mut c, &budget, deadline).unwrap().unwrap();
             assert_eq!(request.body, b"hello");
             assert_eq!(c.deadlines, vec![deadline; reads], "{extra:?}");
+        }
+    }
+
+    /// A client that sends its head at once and then a little each second,
+    /// on a clock of its own.
+    struct Trickle {
+        input: std::collections::VecDeque<u8>,
+        head: usize,
+        piece: usize,
+        now: Instant,
+    }
+
+    impl Wire for Trickle {
+        fn read_by(&mut self, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
+            let piece = std::mem::replace(&mut self.head, self.piece);
+            self.now += Duration::from_secs(1);
+            if self.now > deadline {
+                self.now = deadline;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let n = piece.min(buf.len()).min(self.input.len());
+            self.input.drain(..n).zip(buf).for_each(|(b, to)| *to = b);
+            Ok(n)
+        }
+
+        fn send(&mut self, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// How many seconds a request that trickles in is read for, and what
+    /// came of it.
+    fn trickle(extra: &str, body: &str, piece: usize) -> (u64, Result<usize, u16>) {
+        let start = Instant::now();
+        let head = post(extra, "").len();
+        let mut c = Trickle { input: post(extra, body).into(), head, piece, now: start };
+        let (budget, l) = (big(), IntakeLimits::default());
+        let held = Held { budget: &budget, gate: None, bytes: 0 };
+        let pace = Pace { start, grace: l.body_grace, rate: 100, received: 0 };
+        let got = super::read_request(&mut c, held, start + l.head, start + l.request, |_| Ok(Some(pace)));
+        let got = match got {
+            Ok(r) => Ok(r.unwrap().0.body.len()),
+            Err(Fail::Answer(a)) => Err(a.status),
+            Err(Fail::Gone) => panic!("gone"),
+        };
+        ((c.now - start).as_secs(), got)
+    }
+
+    #[test]
+    fn a_body_must_keep_up_a_least_speed() {
+        let body = "x".repeat(2000);
+        // 100 bytes a second are asked for, after five seconds of grace.
+        assert_eq!(trickle("Content-Length: 2000\r\n", &body, 200), (11, Ok(2000)));
+        assert_eq!(trickle("Content-Length: 2000\r\n", &body, 1), (5, Err(408)));
+        assert_eq!(trickle("Content-Length: 2000\r\n", &body, 50), (8, Err(408)));
+        let chunked = "1\r\nx\r\n".repeat(400);
+        assert_eq!(trickle("Transfer-Encoding: chunked\r\n", &chunked, 1), (5, Err(408)));
+    }
+
+    #[test]
+    fn a_head_has_a_short_deadline_of_its_own() {
+        let start = Instant::now();
+        let mut c = Drip { input: b"GET /healthz HTTP/1.1\r\n\r\n".to_vec().into(), deadlines: Vec::new() };
+        let held = Held { budget: &big(), gate: None, bytes: 0 };
+        let head_by = start + Duration::from_secs(5);
+        super::read_request(&mut c, held, head_by, start + REQUEST_DEADLINE, |_| Ok(None)).unwrap();
+        assert!(c.deadlines.iter().all(|d| *d == head_by));
+    }
+
+    #[test]
+    fn the_client_address_is_read_from_fly_only_when_it_is_one() {
+        let h = |v: &[&str]| -> Vec<(String, String)> {
+            v.iter().map(|v| ("fly-client-ip".to_string(), v.to_string())).collect()
+        };
+        assert_eq!(fly_client_ip(&h(&["192.0.2.1"])), Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(fly_client_ip(&h(&["2001:db8::1"])), Some("2001:db8::1".parse().unwrap()));
+        for bad in [&[][..], &["192.0.2.1", "192.0.2.2"], &["192.0.2.1, 192.0.2.2"], &["x"], &[""]] {
+            assert_eq!(fly_client_ip(&h(bad)), None, "{bad:?}");
         }
     }
 

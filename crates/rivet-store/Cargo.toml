@@ -16,5 +16,9 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 sha2 = "0.11"
 hex = "0.4"
 
+[features]
+# Lets other crates' tests reach the connection. Never enable in release builds.
+testing = []
+
 [lints]
 workspace = true

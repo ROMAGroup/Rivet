@@ -1,0 +1,306 @@
+//! Requests nobody signed must not keep signed ones out, whatever they do,
+//! and a signed one is never refused for what others at its address did:
+//! GitHub sends anyone's webhooks from the same addresses, and does not send
+//! a refused delivery again.
+
+use hmac::{KeyInit, Mac};
+use rivet_cli::intake::IntakeLimits;
+use rivet_cli::serve::{ServeConfig, run_with};
+use rivet_github::app::Secret;
+use rivet_store::Store;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const SECRET: &[u8] = b"0123456789abcdef-intake";
+const GITHUB: &str = "192.0.2.1";
+
+fn sign(body: &[u8]) -> String {
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(SECRET).unwrap();
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+struct Server {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+    dir: PathBuf,
+}
+
+impl Server {
+    fn start(tag: &str, threads: usize, limits: IntakeLimits) -> Server {
+        let dir = std::env::temp_dir().join(format!("rivet-intake-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ServeConfig { db: dir.join("r.db"), threads };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = stop.clone();
+        let thread = std::thread::spawn(move || {
+            run_with(&cfg, limits, "127.0.0.1:0", Secret::new(SECRET.to_vec()), s, |a| tx.send(a).unwrap())
+        });
+        Server { addr: rx.recv().unwrap(), stop, thread: Some(thread), dir }
+    }
+
+    fn connect(&self, bytes: &[u8]) -> TcpStream {
+        let mut c = TcpStream::connect(self.addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let _ = c.write_all(bytes); // it may be refused before all is sent
+        c
+    }
+
+    /// Sends a request and returns the status, or 0 without an answer, and
+    /// the rest of the answer.
+    fn ask(&self, bytes: &[u8]) -> (u16, String) {
+        answer(self.connect(bytes))
+    }
+
+    fn deliver(&self, id: &str, from: &str) -> u16 {
+        let body = br#"{"zen":"hi"}"#;
+        self.ask(&[head(id, from, &sign(body), body.len()).as_bytes(), body].concat()).0
+    }
+
+    fn healthy(&self) -> bool {
+        self.ask(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n").0 == 200
+    }
+
+    fn stored(&self) -> u64 {
+        Store::open(&self.dir.join("r.db")).unwrap().queue_counts().unwrap().pending
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.thread.take().map(|t| t.join());
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn answer(mut c: TcpStream) -> (u16, String) {
+    let mut out = String::new();
+    let _ = c.read_to_string(&mut out);
+    (out.get(9..12).and_then(|s| s.parse().ok()).unwrap_or(0), out)
+}
+
+fn head(id: &str, from: &str, signature: &str, length: usize) -> String {
+    format!(
+        "POST /webhooks/github HTTP/1.1\r\nHost: x\r\nX-GitHub-Event: ping\r\nX-GitHub-Delivery: {id}\r\n\
+         X-Hub-Signature-256: {signature}\r\nFly-Client-IP: {from}\r\nContent-Length: {length}\r\n\r\n"
+    )
+}
+
+/// A signature of the right form that is not right.
+fn forged() -> String {
+    format!("sha256={}", "0".repeat(64))
+}
+
+fn behind_fly() -> IntakeLimits {
+    IntakeLimits { behind_fly: true, ..IntakeLimits::default() }
+}
+
+/// 300 connections from five addresses, each with a perfect head, an
+/// unfinished body and the patience to send it byte by byte.
+#[test]
+fn unfinished_requests_do_not_keep_signed_ones_out() {
+    let s = Server::start("slow", 2, behind_fly());
+    let mut held: Vec<TcpStream> = (0..300)
+        .map(|i| s.connect(head(&format!("x{i}"), &format!("198.51.100.{}", i % 5), &forged(), 5000).as_bytes()))
+        .collect();
+    let started = Instant::now();
+    for i in 0..20 {
+        held.iter_mut().for_each(|c| {
+            let _ = c.write_all(b"x");
+        });
+        assert_eq!(s.deliver(&format!("d{i}"), GITHUB), 202);
+        assert!(s.healthy());
+    }
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(s.stored(), 20);
+}
+
+/// Three addresses fill the memory for bodies with ones that never end.
+#[test]
+fn unfinished_bodies_do_not_use_up_the_memory_for_signed_ones() {
+    let s = Server::start("memory", 2, behind_fly());
+    let size = 24 * 1024 * 1024;
+    let body = vec![b'x'; size - 1];
+    let _held: Vec<TcpStream> = (0..3)
+        .map(|i| {
+            s.connect(&[head(&format!("x{i}"), &format!("198.51.100.{i}"), &forged(), size).as_bytes(), &body].concat())
+        })
+        .collect();
+    assert_eq!(s.deliver("d1", GITHUB), 202);
+    // Larger than all that is left, so somebody has to go.
+    let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(20 * 1024 * 1024));
+    let (status, out) =
+        s.ask(&[head("d2", GITHUB, &sign(big.as_bytes()), big.len()).as_bytes(), big.as_bytes()].concat());
+    assert_eq!(status, 202, "{out}");
+}
+
+#[test]
+fn a_signed_delivery_is_stored_whatever_its_address_did_before() {
+    let limits = behind_fly();
+    let most = limits.bad_signatures;
+    let s = Server::start("shared", 2, limits);
+    let bad = |i: u32| s.ask(&[head(&format!("x{i}"), GITHUB, &forged(), 2).as_bytes(), b"{}"].concat());
+    // As if someone pointed a webhook of their own here, with a secret of
+    // their own: GitHub sends it from its usual addresses.
+    let said: Vec<(u16, String)> = (0..most + 10).map(bad).collect();
+    assert_eq!(said[0].0, 401);
+    let (status, text) = said.last().unwrap();
+    assert!(*status == 429 && text.contains("\r\nRetry-After: 60\r\n"), "{text}");
+    assert_eq!(s.deliver("d1", GITHUB), 202, "refused for what others did");
+    assert_eq!(bad(999).0, 429, "a good one does not make bad ones right");
+    assert_eq!(s.deliver("d2", GITHUB), 202);
+    assert_eq!(bad(1000).0, 429);
+    let other = s.ask(&[head("y", "198.51.100.7", &forged(), 2).as_bytes(), b"{}"].concat());
+    assert_eq!(other.0, 401, "counted for each client");
+}
+
+/// Once an address has sent a good signature, nothing else it sends makes
+/// the next delivery wait.
+#[test]
+fn an_address_that_signed_well_never_waits() {
+    let s = Server::start("proven", 2, IntakeLimits { reading_per_client: 1, ..behind_fly() });
+    assert_eq!(s.deliver("d1", GITHUB), 202);
+    let _slow: Vec<TcpStream> =
+        (0..5).map(|i| s.connect(head(&format!("x{i}"), GITHUB, &forged(), 5000).as_bytes())).collect();
+    std::thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    assert_eq!(s.deliver("d2", GITHUB), 202);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+}
+
+/// Requests from an address that signed well are not closed at once for
+/// others, so they can fill the server. The health check still gets in, and
+/// so do deliveries once the slow ones have shown to be slow.
+#[test]
+fn a_server_full_of_proven_clients_still_answers() {
+    let s = Server::start("full", 2, IntakeLimits { open: 20, ..behind_fly() });
+    assert_eq!(s.deliver("d1", GITHUB), 202);
+    let _slow: Vec<TcpStream> =
+        (0..20).map(|i| s.connect(head(&format!("x{i}"), GITHUB, &forged(), 5000).as_bytes())).collect();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(s.healthy());
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(s.deliver("d2", GITHUB), 202);
+}
+
+/// The time a body has starts once, not again with every byte.
+#[test]
+fn a_body_that_trickles_in_is_cut_off() {
+    let grace = Duration::from_millis(500);
+    let s = Server::start("trickle", 1, IntakeLimits { body_grace: grace, ..behind_fly() });
+    let mut c = s.connect(head("x", "198.51.100.1", &forged(), 5000).as_bytes());
+    let started = Instant::now();
+    c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let mut out = [0u8; 12];
+    while c.read(&mut out).is_err() && started.elapsed() < grace * 10 {
+        let _ = c.write_all(b"x");
+    }
+    assert_eq!(&out, b"HTTP/1.1 408");
+    assert!(started.elapsed() < grace * 4, "{:?}", started.elapsed());
+}
+
+/// Anyone can write the header. Without the setting it says nothing.
+#[test]
+fn the_fly_header_is_not_believed_elsewhere() {
+    let s = Server::start("spoof", 1, IntakeLimits { bad_signatures: 3, ..IntakeLimits::default() });
+    let ask = |i: u32| s.ask(&[head("x", &format!("198.51.100.{i}"), &forged(), 2).as_bytes(), b"{}"].concat()).0;
+    assert_eq!((0..5).map(ask).collect::<Vec<_>>(), [401, 401, 401, 429, 429]);
+}
+
+/// Nothing of a body is asked for or read when its head already shows that
+/// it can't be a delivery. The client never sends one, so waiting for it
+/// would end in 408.
+#[test]
+fn heads_github_would_not_send_are_refused_before_the_body() {
+    let s = Server::start("heads", 1, behind_fly());
+    let good = head("d1", GITHUB, &forged(), 5000).replace("Host: x", "Host: x\r\nExpect: 100-continue");
+    let cases = [
+        (good.replace("X-GitHub-Event: ping\r\n", ""), 400),
+        (good.replace("X-GitHub-Delivery: d1\r\n", ""), 400),
+        (good.replace("X-Hub-Signature-256", "X-Hub-Signature"), 400),
+        (good.replace("Event: ping", "Event: Not An Event"), 400),
+        (good.replace("sha256=", "sha1="), 401),
+        (good.replace(&forged(), "sha256=00"), 401),
+        (good.replace("Content-Length: 5000\r\n", ""), 411),
+    ];
+    for (head, want) in cases {
+        let started = Instant::now();
+        let (status, out) = s.ask(head.as_bytes());
+        assert_eq!(status, want, "{head}{out}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{head}");
+    }
+}
+
+/// The health check has a database thread of its own.
+#[test]
+fn health_is_answered_while_deliveries_wait_for_the_database() {
+    let s = Server::start("health", 1, behind_fly());
+    let blocker = rusqlite::Connection::open(s.dir.join("r.db")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let body = br#"{"zen":"hi"}"#;
+    let waiting = s.connect(&[head("d1", GITHUB, &sign(body), body.len()).as_bytes(), body].concat());
+    std::thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    assert!(s.healthy());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    blocker.execute_batch("COMMIT").unwrap();
+    assert_eq!(answer(waiting).0, 202);
+}
+
+/// A request that anyone could send does not lift the limits, even when it
+/// was read to its end.
+#[test]
+fn a_finished_unsigned_request_does_not_lift_the_limits() {
+    let s = Server::start("unproven", 2, IntakeLimits { reading_per_client: 1, ..behind_fly() });
+    let from = "198.51.100.1";
+    let whole = |id: &str| [head(id, from, &forged(), 2).as_bytes(), b"{}"].concat();
+    assert_eq!(s.ask(&whole("x1")).0, 401);
+    let _slow = s.connect(head("x2", from, &forged(), 5000).as_bytes());
+    std::thread::sleep(Duration::from_millis(100));
+    let mut next = s.connect(&whole("x3"));
+    next.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    assert!(next.read(&mut [0u8; 12]).is_err(), "read before its turn");
+}
+
+/// A head has a time of its own, much shorter than the whole request's.
+#[test]
+fn a_head_that_never_ends_is_cut_off() {
+    let s = Server::start("head", 1, IntakeLimits { head: Duration::from_millis(300), ..behind_fly() });
+    let started = Instant::now();
+    assert_eq!(s.ask(b"GET /healthz HTTP/1.1\r\nHost: x\r\n").0, 408);
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+}
+
+/// The server is full of one unfinished request from each of many
+/// addresses. GitHub's burst, and strangers who keep coming, all find room.
+#[test]
+fn a_burst_gets_in_when_every_place_is_taken_by_another_address() {
+    let s = Server::start("burst", 2, behind_fly());
+    let slow =
+        |i: usize| s.connect(head(&format!("s{i}"), &format!("2001:db8:0:{i:x}::1"), &forged(), 9000).as_bytes());
+    let mut held: Vec<TcpStream> = (0..270).map(slow).collect();
+    let lost = std::thread::scope(|t| {
+        let flood = t.spawn(|| (270..400).map(slow).collect::<Vec<_>>());
+        let burst: Vec<_> = (0..20)
+            .map(|i| {
+                t.spawn({
+                    let s = &s;
+                    move || s.deliver(&format!("d{i}"), GITHUB)
+                })
+            })
+            .collect();
+        let lost = burst.into_iter().map(|b| b.join().unwrap()).filter(|status| *status != 202).count();
+        held.extend(flood.join().unwrap());
+        lost
+    });
+    assert_eq!((lost, s.stored()), (0, 20));
+    assert!(s.healthy());
+}

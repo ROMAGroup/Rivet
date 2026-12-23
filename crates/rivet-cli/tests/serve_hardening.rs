@@ -96,7 +96,8 @@ impl Drop for Served {
 fn post_head(delivery: &str, content_length: u64) -> String {
     format!(
         "POST /webhooks/github HTTP/1.1\r\nHost: x\r\nX-GitHub-Event: ping\r\nX-GitHub-Delivery: {delivery}\r\n\
-         X-Hub-Signature-256: sha256=00\r\nContent-Length: {content_length}\r\n\r\n"
+         X-Hub-Signature-256: sha256={}\r\nContent-Length: {content_length}\r\n\r\n",
+        "0".repeat(64) // of the right form, or it is refused by its head
     )
 }
 

@@ -176,16 +176,17 @@ fn a_database_that_cannot_open_is_an_error_not_a_hang() {
 }
 
 #[test]
-fn connections_past_the_limit_are_refused_then_served_again() {
+fn connections_past_the_limit_keep_nobody_out() {
     use std::io::Write;
     let (addr, stop, server, db) = start("limit");
     let health = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n";
+    let most = rivet_cli::serve::MAX_CONNECTIONS;
     let mut idle: Vec<std::net::TcpStream> =
-        (0..rivet_cli::serve::MAX_CONNECTIONS).map(|_| std::net::TcpStream::connect(addr).unwrap()).collect();
-    idle[0].write_all(b"GET /hea").unwrap(); // a client part-way through its head
+        (0..most + 10).map(|_| std::net::TcpStream::connect(addr).unwrap()).collect();
+    idle[most].write_all(b"GET /hea").unwrap(); // a client part-way through its head
     std::thread::sleep(std::time::Duration::from_millis(300));
     let out = exchange(addr, &[health]);
-    assert!(out.starts_with("HTTP/1.1 503 "), "{out}");
+    assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
     idle.clear();
     std::thread::sleep(std::time::Duration::from_millis(300));
     let out = exchange(addr, &[health]);

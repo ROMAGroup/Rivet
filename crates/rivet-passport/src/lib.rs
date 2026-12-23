@@ -961,6 +961,46 @@ pub fn counts_are_minimum(p: &ChangePassport) -> bool {
     p.unknowns.iter().any(|u| u.code == INCOMPLETE)
 }
 
+/// Code of the unknown that says the change was never fetched.
+const NOT_FETCHED: &str = "not-fetched";
+
+/// True for a passport that says only that the change was not analysed.
+pub fn is_not_fetched(p: &ChangePassport) -> bool {
+    p.unknowns.iter().any(|u| u.code == NOT_FETCHED)
+}
+
+/// The passport of a change that is too large to fetch: nothing is known
+/// about what it touches, and `why` says so in place of empty lists that
+/// would read as "no impact".
+pub fn not_fetched(repo: &RepoKey, number: u64, base_sha: &str, head_sha: &str, why: &str) -> ChangePassport {
+    let unknown = |code: &str, summary: String| Unknown { code: code.into(), summary, evidence: vec![] };
+    ChangePassport {
+        schema: PASSPORT_SCHEMA.into(),
+        repo: repo.clone(),
+        number: Some(number),
+        base_sha: base_sha.into(),
+        head_sha: head_sha.into(),
+        changed_files: vec![],
+        changed_symbols: vec![],
+        affected_modules: vec![],
+        downstream_consumers: vec![],
+        related_changes: vec![],
+        constraints: vec![],
+        required_validation: vec![],
+        completed_validation: vec![],
+        ci_risk: vec![],
+        ci_failures: vec![],
+        collisions: vec![],
+        unknowns: vec![unknown(
+            NOT_FETCHED,
+            format!(
+                "Rivet did not analyse this change: fetching it takes {why}. What it touches and what depends on it is unknown. A new push is tried again."
+            ),
+        )],
+        stats: PassportStats::default(),
+    }
+}
+
 /// True when part of either commit was not read.
 fn incomplete(input: &PassportInput<'_>) -> bool {
     unread(input).next().is_some() || !(input.head.left_out.is_empty() && input.base.left_out.is_empty())

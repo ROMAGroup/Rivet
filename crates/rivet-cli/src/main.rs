@@ -1,9 +1,10 @@
 //! `rivet`: webhook server, event worker and local analysis.
 
 use anyhow::{Context, Result, bail};
-use rivet_cli::{flow, local, mcp, serve, worker};
+use rivet_cli::{flow, intake, local, mcp, serve, worker};
 use rivet_core::repo::RepoKey;
 use rivet_github::app::{AppClient, AppConfig, webhook_secret_from_lookup};
+use rivet_index::disk::DiskLimits;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ USAGE:
   rivet serve     --db FILE [--addr 127.0.0.1:8080] [--threads 8]
   rivet worker    --db FILE --data DIR [--once] [--no-publish] [--poll-ms 1000]
   rivet reconcile --db FILE --data DIR --repo github:OWNER/NAME [--no-publish]
+  rivet make-room --data DIR
   rivet status    --db FILE
   rivet requeue-dead --db FILE
   rivet index     --repo-dir DIR [--rev HEAD] [--db FILE]
@@ -95,6 +97,23 @@ fn github_forge(publish: bool) -> Result<worker::GithubForge> {
     })
 }
 
+/// Whether Fly's proxy says who a client is. Anything but a clear answer is
+/// an error: a wrong yes lets clients choose their own address.
+fn behind_fly(setting: Option<String>) -> Result<bool> {
+    match setting.as_deref().map(str::trim) {
+        None | Some("" | "false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(other) => bail!("RIVET_BEHIND_FLY must be true or false, not {other:?}"),
+    }
+}
+
+/// Worker settings from `--data` and the environment.
+fn worker_config(a: &Args) -> Result<worker::WorkerConfig> {
+    let mut cfg = worker::WorkerConfig::new(a.path("data")?);
+    cfg.disk = DiskLimits::from_lookup(|k| std::env::var(k).ok()).map_err(anyhow::Error::msg)?;
+    Ok(cfg)
+}
+
 fn main() -> Result<()> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let Some((cmd, rest)) = raw.split_first() else {
@@ -103,8 +122,19 @@ fn main() -> Result<()> {
     };
     // `rivet <command> --help` prints the usage instead of reading `--help`
     // as an option that needs a value. A mistyped command still fails below.
-    const COMMANDS: &[&str] =
-        &["serve", "worker", "reconcile", "status", "requeue-dead", "index", "passport", "flow", "mcp", "version"];
+    const COMMANDS: &[&str] = &[
+        "serve",
+        "worker",
+        "reconcile",
+        "make-room",
+        "status",
+        "requeue-dead",
+        "index",
+        "passport",
+        "flow",
+        "mcp",
+        "version",
+    ];
     if COMMANDS.contains(&cmd.as_str()) && rest.iter().any(|a| a == "--help" || a == "-h") {
         print!("{USAGE}");
         return Ok(());
@@ -117,8 +147,12 @@ fn main() -> Result<()> {
             let a = Args::parse(rest, &[])?;
             let cfg = serve::ServeConfig { db: a.path("db")?, threads: a.num("threads", 8)? };
             let secret = webhook_secret_from_lookup(|k| std::env::var(k).ok())?;
-            serve::run(
+            serve::run_with(
                 &cfg,
+                intake::IntakeLimits {
+                    behind_fly: behind_fly(std::env::var("RIVET_BEHIND_FLY").ok())?,
+                    ..Default::default()
+                },
                 a.opt("addr").unwrap_or("127.0.0.1:8080"),
                 secret,
                 Arc::new(AtomicBool::new(false)),
@@ -129,15 +163,12 @@ fn main() -> Result<()> {
             let a = Args::parse(rest, &["once", "no-publish"])?;
             let mut store = rivet_store::Store::open(&a.path("db")?)?;
             let forge = github_forge(!a.flag("no-publish"))?;
-            let cfg = worker::WorkerConfig::new(a.path("data")?);
+            let cfg = worker_config(&a)?;
             let poll = std::time::Duration::from_millis(a.num("poll-ms", 1000)?);
-            loop {
-                let n = worker::drain(&mut store, &forge, &cfg)?;
-                if a.flag("once") {
-                    println!("processed {n} event(s)");
-                    break;
-                }
-                std::thread::sleep(poll);
+            if a.flag("once") {
+                println!("processed {} event(s)", worker::drain(&mut store, &forge, &cfg)?);
+            } else {
+                worker::work(&mut store, &forge, &cfg, poll)?;
             }
         }
         "reconcile" => {
@@ -145,8 +176,13 @@ fn main() -> Result<()> {
             let store = rivet_store::Store::open(&a.path("db")?)?;
             let repo = RepoKey::parse(a.req("repo")?)?;
             let forge = github_forge(!a.flag("no-publish"))?;
-            let cfg = worker::WorkerConfig::new(a.path("data")?);
+            let cfg = worker_config(&a)?;
             println!("{}", worker::reconcile(&store, &forge.client, &forge, &cfg, &repo)?);
+        }
+        // SQLite can't even open its files on a full volume, so this runs
+        // before the services do.
+        "make-room" => {
+            println!("removed {} mirror(s)", worker_config(&Args::parse(rest, &[])?)?.mirrors().free_reserve())
         }
         "status" => {
             let a = Args::parse(rest, &[])?;
@@ -199,4 +235,19 @@ fn main() -> Result<()> {
         other => bail!("unknown command {other:?}\n\n{USAGE}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::behind_fly;
+
+    #[test]
+    fn only_a_clear_yes_trusts_flys_header() {
+        let set = |v: &str| behind_fly(Some(v.to_string()));
+        assert!(set("true").unwrap() && set(" true ").unwrap());
+        assert!(!behind_fly(None).unwrap() && !set("").unwrap() && !set("false").unwrap());
+        for bad in ["1", "yes", "TRUE", "no"] {
+            assert!(set(bad).is_err(), "{bad}");
+        }
+    }
 }

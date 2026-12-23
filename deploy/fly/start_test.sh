@@ -14,9 +14,10 @@ chmod 755 "$work"
 mkdir -p "$work/bin" "$work/data" "$work/root"
 cat > "$work/bin/rivet" <<'STUB'
 #!/bin/sh
-case "$1" in status) exit 0 ;; *) exec sleep 60 ;; esac
+case "$1" in status|make-room) echo "$*" >> "$RIVET_DATA/../calls"; exit 0 ;; *) exec sleep 60 ;; esac
 STUB
 chmod 755 "$work/bin/rivet"
+install -o rivet -g rivet /dev/null "$work/calls"
 echo root-only > "$work/root/file"
 mkdir "$work/root/dir"
 openssl genrsa -out "$work/key.pem" 2048 2>/dev/null
@@ -47,6 +48,8 @@ check "key file is mode 600 and owned by rivet" \
 check "key file matches the secret" 'cmp -s "$work/key.pem" /run/rivet/github-app.pem'
 children=$(pgrep -P "$pid" -x sleep | tr '\n' ' ')
 check "both services run" '[ "$(wc -w <<< "$children")" -eq 2 ]'
+check "room is made before the store is opened" \
+    '[ "$(cut -d" " -f1 "$work/calls" | tr "\n" " ")" = "make-room status " ]'
 owners=$(for c in $children; do stat -c %U "/proc/$c"; done | sort -u)
 check "services run as rivet" '[ "$owners" = rivet ]'
 leaks=$(for c in $children; do tr '\0' '\n' < "/proc/$c/environ"; done | grep -c PRIVATE_KEY_B64)
