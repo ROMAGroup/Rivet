@@ -3,7 +3,8 @@
 //! was given up on but comes back.
 
 use anyhow::Result;
-use rivet_cli::worker::{Forge, Turn, WorkerConfig, step, turn, work};
+use rivet_cli::worker::{Forge, Turn, WorkerConfig, plan_catch_up, step, turn, work};
+use rivet_core::event::{ChangeRequestState, ChangeRequestStatus, InstallationChange};
 use rivet_core::repo::{Provider, RepoKey};
 use rivet_github::app::{CheckRun, GithubError, Outage, Whose};
 use rivet_index::git::testrepo::TestRepo;
@@ -34,6 +35,10 @@ struct TestForge {
     publish: RefCell<Publish>,
     /// Whether GitHub is away as a whole.
     away: Cell<Option<Outage>>,
+    /// The open pull requests, or the status that asking for them gets.
+    open: RefCell<Result<Vec<ChangeRequestState>, u16>>,
+    /// How long that takes.
+    open_takes: Cell<Duration>,
 }
 
 impl TestForge {
@@ -62,6 +67,19 @@ impl Forge for TestForge {
             return Err(status(503, seconds));
         }
         (self.publish.borrow())(repo).map(|()| Some(1))
+    }
+    fn open_changes(&self, installation: u64, repo: &RepoKey) -> Result<Vec<ChangeRequestState>> {
+        self.note("(open)");
+        std::thread::sleep(self.open_takes.get());
+        assert_eq!(installation, 1);
+        if let Some(Outage { seconds, .. }) = self.away.get() {
+            return Err(status(503, seconds));
+        }
+        self.open
+            .borrow()
+            .as_ref()
+            .map_err(|s| status(*s, None))
+            .map(|all| all.iter().filter(|c| c.repo == *repo).cloned().collect())
     }
     fn outage(&self) -> Option<Outage> {
         self.note("(itself)");
@@ -92,6 +110,8 @@ impl Setup {
             asked: Arc::default(),
             publish: RefCell::new(Box::new(publish)),
             away: Cell::new(None),
+            open: RefCell::new(Ok(Vec::new())),
+            open_takes: Cell::default(),
         };
         let cfg = WorkerConfig::new(dir.join("repos"));
         let store = Store::open(&dir.join("r.db")).unwrap();
@@ -761,6 +781,22 @@ fn a_worker_told_to_stop_puts_its_event_back() {
     assert!(gits(&w.dir).is_empty(), "{:?}", gits(&w.dir));
 }
 
+/// Every start looks for what was missed before it, once the server that
+/// started with it takes deliveries.
+#[test]
+#[cfg(unix)]
+fn a_worker_plans_to_catch_up_when_it_starts() {
+    let w = Worker::new("plan");
+    let store = Store::open(&w.db()).unwrap();
+    store.note_repository(&repo("a"), 1, 1).unwrap();
+    deliver(&store, "d1", "a", &"a".repeat(40), now_ms());
+    let _child = w.start();
+    let sql = "SELECT delivery_id FROM events WHERE kind = 'rivet.catch_up'";
+    let id: String = store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
+    let e = row(&store, &id);
+    assert!(e.state == "pending" && (40..=60).contains(&e.due_in), "{e:?}");
+}
+
 /// A crash leaves the lease behind. Only a worker that is alone may end it.
 #[test]
 #[cfg(unix)]
@@ -965,4 +1001,210 @@ fn however_many_are_slow_others_get_every_second_turn() {
     for (_, id, _) in ids() {
         work_until(&mut s, &id); // and nobody is forgotten
     }
+}
+
+/// An open pull request as GitHub lists it.
+fn open_change(name: &str, number: u64, sha: &str, updated_at_ms: i64) -> ChangeRequestState {
+    ChangeRequestState {
+        repo: repo(name),
+        number,
+        title: "t".into(),
+        status: ChangeRequestStatus::Open,
+        draft: false,
+        base_ref: "main".into(),
+        base_sha: sha.into(),
+        head_ref: "f".into(),
+        head_sha: sha.into(),
+        updated_at_ms,
+    }
+}
+
+/// GitHub sends nothing twice. What was pushed while Rivet started anew has
+/// to be found by itself.
+#[test]
+fn a_start_finds_what_was_missed_before_it() {
+    let mut s = Setup::new("missed", |_| Ok(()));
+    s.by_hand();
+    s.arrives("d1", "a");
+    s.until(HOUR, |s| s.is_done("d1"));
+    let known = s.store.change_request(&repo("a"), 1).unwrap().unwrap();
+    // A push to it, a new one, one that got another base, and one that
+    // nothing happened to.
+    let pushed = s.remote.commit(&[("a.rs", "fn a() {}\nfn b() {}\n")], "b");
+    s.arrives("d3", "a"); // number 2
+    s.arrives("d4", "a"); // number 3
+    s.until(HOUR, |s| s.is_done("d3") && s.is_done("d4"));
+    let moved = open_change("a", 3, &s.head, known.updated_at_ms + 1000);
+    *s.forge.open.borrow_mut() = Ok(vec![
+        open_change("a", 1, &pushed, known.updated_at_ms + 1000),
+        s.store.change_request(&repo("a"), 2).unwrap().unwrap(),
+        ChangeRequestState { base_ref: "dev".into(), ..moved },
+        open_change("a", 7, &pushed, NOW.get()),
+    ]);
+    let published = s.forge.times("a");
+
+    assert_eq!(plan_catch_up(&s.store, &s.cfg).unwrap(), 1);
+    assert_eq!(plan_catch_up(&s.store, &s.cfg).unwrap(), 0, "a worker that starts over and over");
+    s.until(Duration::from_secs(59), |_| false);
+    assert_eq!(s.forge.times("(open)"), 0, "the server may not take deliveries yet");
+    s.until(MINUTE, |_| false);
+    assert_eq!(s.forge.times("(open)"), 1);
+    for number in [1, 7] {
+        assert!(s.store.passport(&repo("a"), number, &pushed).unwrap().is_some(), "#{number}");
+        assert_eq!(s.store.change_request(&repo("a"), number).unwrap().unwrap().head_sha, pushed);
+    }
+    assert_eq!(s.store.change_request(&repo("a"), 3).unwrap().unwrap().base_ref, "dev");
+    assert_eq!(s.forge.times("a"), published + 2, "nothing is published twice");
+    let sql = "SELECT outcome FROM events WHERE kind = 'rivet.catch_up' ORDER BY seq LIMIT 1";
+    let said: String = s.store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(said, "4 open, 3 missed");
+    let counts = s.store.queue_counts().unwrap();
+    assert_eq!((counts.pending, counts.dead), (0, 0));
+
+    // With nothing missed it is one question.
+    s.until(MINUTE, |_| false);
+    assert_eq!(plan_catch_up(&s.store, &s.cfg).unwrap(), 1);
+    s.until(MINUTE * 2, |_| false);
+    assert_eq!((s.forge.times("(open)"), s.forge.times("a")), (2, published + 2));
+}
+
+/// What a webhook said since is newer than the list, also when it comes
+/// between the list and the work on it.
+#[test]
+fn catching_up_takes_nothing_back() {
+    let mut s = Setup::new("newer", |_| Ok(()));
+    s.by_hand();
+    s.arrives("d1", "a");
+    s.until(HOUR, |s| s.is_done("d1"));
+    let known = s.store.change_request(&repo("a"), 1).unwrap().unwrap();
+    let old = s.remote.commit(&[("a.rs", "fn old() {}\n")], "old");
+    let list = |at| Ok(vec![open_change("a", 1, &old, at)]);
+    *s.forge.open.borrow_mut() = list(known.updated_at_ms - 1000);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(MINUTE * 2, |_| false);
+    assert_eq!(s.store.change_request(&repo("a"), 1).unwrap().unwrap().head_sha, s.head);
+    // Closed after the list was made.
+    *s.forge.open.borrow_mut() = list(known.updated_at_ms + 1000);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    passes(MINUTE);
+    assert_eq!(turn(&mut s.store, &s.forge, &s.cfg).unwrap(), Turn::Worked);
+    let closed = ChangeRequestState {
+        status: ChangeRequestStatus::Closed,
+        ..open_change("a", 1, &old, known.updated_at_ms + 2000)
+    };
+    s.store.apply_change_request(&closed, Some(1), 99).unwrap();
+    s.until(MINUTE, |_| false);
+    assert_eq!(s.store.change_request(&repo("a"), 1).unwrap().unwrap().status, ChangeRequestStatus::Closed);
+    assert!(s.store.passport(&repo("a"), 1, &old).unwrap().is_none());
+}
+
+/// GitHub being away costs the search nothing, and a repository that cannot
+/// be read any more leaves no dead event at every start.
+#[test]
+fn catching_up_waits_for_github_and_gives_up_on_a_no() {
+    let mut s = Setup::new("list", |_| Ok(()));
+    s.by_hand();
+    s.arrives("d1", "a");
+    s.until(HOUR, |s| s.is_done("d1"));
+    *s.forge.open.borrow_mut() = Ok(vec![open_change("a", 5, &s.head, NOW.get())]);
+    s.forge.away.set(Some(Outage { seconds: None, whose: Whose::Everyone }));
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR * 3, |_| false);
+    assert_eq!(s.store.queue_counts().unwrap().pending, 1);
+    s.forge.away.set(None);
+    s.until(HOUR, |_| false);
+    assert!(s.store.passport(&repo("a"), 5, &s.head).unwrap().is_some());
+
+    *s.forge.open.borrow_mut() = Err(404);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |_| false);
+    let counts = s.store.queue_counts().unwrap();
+    assert_eq!((counts.pending, counts.dead), (0, 0));
+
+    let asked = s.forge.times("(open)");
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    let gone = InstallationChange { installation_id: 1, added: vec![], removed: vec![repo("a")], uninstalled: false };
+    s.store.apply_installation(&gone, i64::MAX).unwrap();
+    s.until(HOUR, |_| false);
+    assert_eq!(s.forge.times("(open)"), asked, "the App has left");
+    assert_eq!(s.store.queue_counts().unwrap().pending, 0);
+}
+
+/// What it found is work like any other: when GitHub fails at one for this
+/// repository, the rest of it waits instead of failing one by one.
+#[test]
+fn what_was_missed_waits_with_its_repository_when_github_fails() {
+    let mut s = Setup::new("found", |_| Err(status(502, None)));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    s.arrives("d1", "other"); // so that there is something of another one
+    *s.forge.open.borrow_mut() = Ok((5..15).map(|n| open_change("a", n, &s.head, NOW.get())).collect());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("a") > 0);
+    s.until(Duration::from_secs(5), |_| false);
+    let tried = s.forge.times("a");
+    assert!(tried <= 2, "{tried} of ten tried, and the others wait");
+    *s.forge.publish.borrow_mut() = Box::new(|_| Ok(()));
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!((s.forge.times("a"), s.store.queue_counts().unwrap().dead), (tried + 10, 0), "and none is lost");
+}
+
+/// The look for what was missed holds up nothing that arrives: not when
+/// GitHub fails at it for this repository alone, nor when it takes long.
+#[test]
+fn a_push_never_waits_for_the_look_at_what_was_missed() {
+    let mut s = Setup::new("live", |_| Ok(()));
+    s.by_hand();
+    s.arrives("d1", "a");
+    s.until(HOUR, |s| s.is_done("d1"));
+    for (answer, takes) in [(Err(502), 0), (Ok(vec![]), 300)] {
+        let fails = answer.is_err();
+        *s.forge.open.borrow_mut() = answer;
+        s.forge.open_takes.set(Duration::from_millis(takes));
+        s.cfg.long = Duration::from_millis(300);
+        let asked = s.forge.times("(open)");
+        plan_catch_up(&s.store, &s.cfg).unwrap();
+        for i in 0..20 {
+            s.until(MINUTE * 5, |_| false);
+            // (With what takes long, what is about it comes right after.)
+            let id = format!("live{i}-{takes}");
+            s.arrives(&id, "a");
+            let took = s.until(HOUR, |s| s.is_done(&id));
+            assert!(took < Duration::from_millis(200), "{id}: {took:?}");
+        }
+        // And GitHub is not asked about it all day.
+        let asked = s.forge.times("(open)") - asked;
+        assert!(if fails { (3..=25).contains(&asked) } else { asked == 1 }, "{asked}");
+        let counts = s.store.queue_counts().unwrap();
+        assert_eq!((counts.pending, counts.dead), (0, 0));
+    }
+}
+
+/// The three ways in which one known at its head has still been missed.
+#[test]
+fn a_start_finds_what_only_looks_known() {
+    let mut s = Setup::new("known", |_| Ok(()));
+    s.by_hand();
+    for (id, _) in [("d1", 1), ("d2", 2), ("d3", 3)] {
+        s.arrives(id, "a");
+        s.until(HOUR, |s| s.is_done(id));
+    }
+    let known = |s: &Setup, n: u64| s.store.change_request(&repo("a"), n).unwrap().unwrap();
+    // Closed, and opened again while Rivet started.
+    let reopened = ChangeRequestState { updated_at_ms: known(&s, 1).updated_at_ms + 2000, ..known(&s, 1) };
+    let closed = ChangeRequestState { status: ChangeRequestStatus::Closed, ..reopened.clone() };
+    let closed = ChangeRequestState { updated_at_ms: closed.updated_at_ms - 1000, ..closed };
+    s.store.apply_change_request(&closed, Some(1), 50).unwrap();
+    // Without a passport.
+    s.store.connection().execute("DELETE FROM passports WHERE number = 2", []).unwrap();
+    // At another head by the same time as the webhook's, which is right.
+    let other = s.remote.commit(&[("a.rs", "fn other() {}\n")], "other");
+    let tie = ChangeRequestState { head_sha: other.clone(), ..known(&s, 3) };
+    *s.forge.open.borrow_mut() = Ok(vec![reopened, known(&s, 2), tie]);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(MINUTE * 3, |_| false);
+    assert_eq!(known(&s, 1).status, ChangeRequestStatus::Open);
+    assert!(s.store.passport(&repo("a"), 2, &s.head).unwrap().is_some());
+    assert_eq!(known(&s, 3).head_sha, s.head);
+    assert!(s.store.passport(&repo("a"), 3, &other).unwrap().is_none());
 }

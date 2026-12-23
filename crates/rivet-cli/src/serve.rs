@@ -1201,6 +1201,19 @@ mod tests {
         }
     }
 
+    /// GitHub shows the number, and a person who tries by hand the words.
+    #[test]
+    fn each_status_has_its_name() {
+        let line = |status| {
+            let said = String::from_utf8(encode(&answer(status, "x"))).unwrap();
+            said.split("\r\n").next().unwrap().to_string()
+        };
+        assert_eq!(line(415), "HTTP/1.1 415 Unsupported Media Type");
+        for status in [200, 202, 400, 401, 404, 405, 408, 411, 413, 415, 417, 429, 431, 501, 503, 505] {
+            assert!(!line(status).ends_with("Unknown"), "{status}");
+        }
+    }
+
     #[test]
     fn the_client_address_is_read_from_fly_only_when_it_is_one() {
         let h = |v: &[&str]| -> Vec<(String, String)> {

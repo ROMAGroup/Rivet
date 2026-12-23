@@ -10,6 +10,7 @@ use crate::{Result, Store, StoreError};
 use rivet_core::Provider;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 /// A verified delivery to store.
 #[derive(Debug, Clone)]
@@ -163,11 +164,16 @@ impl Store {
 
     /// Appends a delivery durably. Returns once it is committed.
     pub fn append_event(&self, ev: &NewEvent<'_>) -> Result<Appended> {
+        self.append_event_for(ev, 0)
+    }
+
+    /// As [`Store::append_event`], for one to be worked on from `at_ms` on.
+    pub fn append_event_for(&self, ev: &NewEvent<'_>, at_ms: i64) -> Result<Appended> {
         let sha = hex::encode(Sha256::digest(ev.payload));
         let inserted = self.conn.execute(
-            "INSERT INTO events (provider, delivery_id, kind, received_at_ms, payload, payload_sha256)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (provider, delivery_id) DO NOTHING",
-            params![ev.provider.as_str(), ev.delivery_id, ev.kind, ev.received_at_ms, ev.payload, sha],
+            "INSERT INTO events (provider, delivery_id, kind, received_at_ms, payload, payload_sha256, available_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (provider, delivery_id) DO NOTHING",
+            params![ev.provider.as_str(), ev.delivery_id, ev.kind, ev.received_at_ms, ev.payload, sha, at_ms],
         )?;
         let (seq, stored_sha): (i64, String) = self.conn.query_row(
             "SELECT seq, payload_sha256 FROM events WHERE provider = ?1 AND delivery_id = ?2",
@@ -175,6 +181,14 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         Ok(Appended { seq, duplicate: inserted == 0, body_differs: inserted == 0 && stored_sha != sha })
+    }
+
+    /// The bodies of all events of a kind that still wait. Looks through the
+    /// queue once, which can be long.
+    pub fn waiting(&self, kind: &str) -> Result<HashSet<Vec<u8>>> {
+        let mut q = self.conn.prepare("SELECT payload FROM events WHERE state = 'pending' AND kind = ?1")?;
+        let all = q.query_map([kind], |r| r.get(0))?;
+        Ok(all.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Leases the oldest ready event for `lease_ms`. An event whose lease

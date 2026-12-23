@@ -208,6 +208,17 @@ impl Store {
             .optional()?)
     }
 
+    /// The repositories the App can read, those with the latest changes
+    /// first; `most` at most.
+    pub fn repositories(&self, most: u32) -> Result<Vec<RepoKey>> {
+        let sql = "SELECT repo FROM repositories r WHERE active = 1
+                   ORDER BY (SELECT MAX(updated_at_ms) FROM change_requests c WHERE c.repo = r.repo) DESC NULLS LAST, repo
+                   LIMIT ?1";
+        let mut q = self.conn.prepare(sql)?;
+        let names = q.query_map([most], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        names.iter().map(|n| RepoKey::parse(n).map_err(|e| StoreError::Corrupt(e.to_string()))).collect()
+    }
+
     /// Stores a passport. Recomputing for the same head replaces it.
     pub fn save_passport(&self, passport: &ChangePassport, computed_at_ms: i64) -> Result<()> {
         let Some(number) = passport.number else {
@@ -308,6 +319,24 @@ mod tests {
             head_sha: head.to_string().repeat(40),
             updated_at_ms: updated,
         }
+    }
+
+    #[test]
+    fn repositories_with_the_latest_changes_come_first() {
+        let store = Store::open_in_memory().unwrap();
+        let key = |name: &str| RepoKey::parse(&format!("github:o/{name}")).unwrap();
+        for name in ["none", "old", "new", "left"] {
+            store.note_repository(&key(name), 4, 1).unwrap();
+        }
+        for (name, at) in [("old", 100), ("new", 200), ("left", 300)] {
+            let change = ChangeRequestState { repo: key(name), ..state('1', at, ChangeRequestStatus::Merged) };
+            store.apply_change_request(&change, Some(4), 2).unwrap();
+        }
+        let gone =
+            InstallationChange { installation_id: 4, added: vec![], removed: vec![key("left")], uninstalled: false };
+        store.apply_installation(&gone, 3).unwrap();
+        assert_eq!(store.repositories(10).unwrap(), [key("new"), key("old"), key("none")]);
+        assert_eq!(store.repositories(1).unwrap(), [key("new")]);
     }
 
     #[test]

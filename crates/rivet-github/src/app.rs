@@ -411,10 +411,13 @@ impl AppClient {
         token: &InstallationToken,
         repo: &RepoKey,
     ) -> Result<Vec<ChangeRequestState>, GithubError> {
+        // So few that a page stays under 10 MB, the most that is read, when every description
+        // is as long as GitHub lets it be.
+        const PER_PAGE: usize = 30;
         let mut out = Vec::new();
-        for page in 1..=50 {
+        for page in 1..=5000_usize.div_ceil(PER_PAGE) {
             let url = format!(
-                "{}/repos/{}/{}/pulls?state=open&per_page=100&page={page}",
+                "{}/repos/{}/{}/pulls?state=open&per_page={PER_PAGE}&page={page}",
                 self.config.api_base, repo.owner, repo.name
             );
             let prs: Vec<PullRequest> = self.send("list pull requests", "GET", &url, token.expose(), None)?;
@@ -424,7 +427,7 @@ impl AppClient {
                     .map_err(|e| GithubError::Decode { what: "pull request".into(), detail: e.to_string() })?;
                 out.push(state);
             }
-            if n < 100 {
+            if n < PER_PAGE {
                 return Ok(out);
             }
         }

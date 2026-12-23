@@ -101,8 +101,13 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    the next passport against that branch reads every file from the cache.
    A push to a change request's own branch needs nothing more: GitHub also
    sends `pull_request` `synchronize`, which re-analyses it.
-10. `rivet reconcile` lists open pull requests through the API and applies
-   them, to recover from deliveries missed while Rivet was down.
+10. GitHub does not send a delivery again that found nobody. So a minute after
+   the worker starts, it lists the open pull requests of up to 200
+   repositories, those with the latest changes first, and works on each that is
+   new, changed or without a passport (`rivet.catch_up` events, which wait and
+   retry like any other). `rivet reconcile` does the same at once for one
+   repository. Neither finds a missed CI result, or that a pull request was
+   closed: the next event about it does.
 
 ### What does not use an attempt
 - **GitHub is away.** A network error, a 5xx, or a 403 or 429 that is a rate
@@ -213,6 +218,11 @@ One that differs starts afresh, even if it is the same owner's who installed the
 App anew just then: better than to show a stranger what isn't theirs. If a name
 changed hands before the ids were kept, and an event of the new owner's
 installation has come since, the old rows can't be told apart.
+
+One case stays open. The search for missed pull requests asks for a repository
+by its name. If the name changes hands within the minute or so between that and
+the work on what it found, one pull request of the old repository can be kept
+under the new one's name, with its title.
 
 ### Change Graph
 - Files come from `git ls-tree` of one commit; content from one batched

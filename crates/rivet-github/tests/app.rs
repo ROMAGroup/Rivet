@@ -72,6 +72,7 @@ fn mock() -> (String, Log) {
                 }
                 "/repos/roma/fixture/check-runs" => (201, "{\"id\": 7}".to_string()),
                 u if u.starts_with("/repos/roma/fixture/pulls") => (200, pulls()),
+                u if u.starts_with("/repos/roma/big/pulls") => (200, longest_pulls(u)),
                 _ => (403, "{\"message\":\"API rate limit exceeded\"}".to_string()),
             };
             let resp = tiny_http::Response::from_string(text)
@@ -90,6 +91,21 @@ fn pulls() -> String {
         "[{{\"number\":3,\"title\":\"Add cache\",\"state\":\"open\",\"draft\":false,\"updated_at\":\"2026-12-13T08:30:00Z\",\
          \"base\":{{\"ref\":\"main\",\"sha\":\"{sha}\"}},\"head\":{{\"ref\":\"claude/cache\",\"sha\":\"{sha}\"}}}}]"
     )
+}
+
+/// A page of 45 pull requests that say as much as GitHub lets them.
+fn longest_pulls(url: &str) -> String {
+    let get = |name: &str| -> usize {
+        url.split(['?', '&']).find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).unwrap().parse().unwrap()
+    };
+    let (each, page) = (get("per_page"), get("page"));
+    let side = |name: &str| serde_json::json!({ "ref": name, "sha": "a".repeat(40) });
+    let numbers = (1..=45).skip(each * (page - 1)).take(each);
+    let all = numbers.map(|n| {
+        serde_json::json!({ "number": n, "title": "t", "state": "open", "body": "\u{1f980}".repeat(65_536),
+            "updated_at": "2026-12-13T08:30:00Z", "base": side("main"), "head": side("f") })
+    });
+    serde_json::Value::from(all.collect::<Vec<_>>()).to_string()
 }
 
 fn config(keys: &Keys, base: &str) -> AppConfig {
@@ -230,4 +246,16 @@ fn config_is_validated_and_redacted() {
     assert!(!shown.contains("PRIVATE KEY") && !shown.contains("0123456789abcdef"), "{shown}");
     let bad_key = AppConfig { private_key: rivet_github::app::Secret::new(b"not a key".to_vec()), ..ok };
     assert!(matches!(AppClient::new(bad_key, false), Err(GithubError::Key(_))));
+}
+
+/// Anyone can open pull requests with long descriptions. However many there
+/// are, they can all be listed.
+#[test]
+fn open_pull_requests_are_listed_however_much_they_say() {
+    let keys = Keys::new("long");
+    let (base, _) = mock();
+    let client = AppClient::new(config(&keys, &base), false).unwrap();
+    let token = client.installation_token(42, &RepoKey::parse("github:roma/fixture").unwrap()).unwrap();
+    let open = client.open_pull_requests(&token, &RepoKey::parse("github:roma/big").unwrap()).unwrap();
+    assert_eq!(open.iter().map(|c| c.number).collect::<Vec<_>>(), (1..=45).collect::<Vec<_>>());
 }
