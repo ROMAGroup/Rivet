@@ -63,5 +63,6 @@ merged pull requests waited: review, CI or merging.
 Rivet is source-available, not open source: the
 [PolyForm Perimeter License 1.0.1](LICENSE). You may run, change and share it
 for any purpose, your company's work included, except to provide others with a
-product that competes with Rivet, even a free one. The license text is what
-counts.
+product that competes with Rivet, even a free one. Pass the license and its
+`Required Notice` line on with every copy. The license text is what counts; for
+anything it doesn't allow, contact ROMAGroup.

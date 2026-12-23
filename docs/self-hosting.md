@@ -111,6 +111,11 @@ rivet.example.com {
 
 `https://rivet.example.com/readyz` now answers `ready` from anywhere.
 
+Rivet [counts everyone behind your proxy as one client](design.md#intake-under-attack).
+So from a start until the first delivery with a good signature, a flood of junk
+requests can also turn GitHub's away. **Advanced** (step 7) then shows a `429`:
+redeliver those.
+
 ## 6. Install the App
 On your App's page, **Install App**, pick **Only select repositories** and the
 ones Rivet should analyse. Pull requests that were open before that are picked
@@ -127,7 +132,8 @@ docker exec rivet rivet-cmd reconcile --db /data/rivet.db --data /data/repos --r
 2. Open a pull request. A check named **Rivet: Change Passport** appears on it.
 3. If not, look at `docker logs rivet` and at the queue:
    `docker exec rivet rivet-cmd status --db /data/rivet.db`. What the answers
-   mean: [Running it](fly.md#running-it).
+   mean: [Running it](fly.md#running-it). Its `fly` commands are for Fly.io: here,
+   `docker restart rivet` restarts Rivet, and a full disk is the machine's own.
 
 GitHub does not send a delivery again that failed while Rivet was down.
 Redeliver it under **Advanced**. For open pull requests, `reconcile` (step 6)
@@ -155,6 +161,8 @@ docker volume rm rivet-data
 docker run --rm -v rivet-data:/data -v "$PWD/rivet-config:/backup" rivet \
   tar xzf /backup/<the copy>.tgz -C /data
 ```
+
+Before you update again, run `git -C Rivet switch main`.
 
 ## What it stores, and where it goes
 All of it stays in the volume at `/data`:
@@ -204,8 +212,10 @@ cd Rivet
 fly deploy --ha=false --app "$FLY_APP"
 ```
 
-Always pass `--ha=false`: a second Machine would get a store of its own. In steps
-6 and 7, `fly ssh console --app "$FLY_APP" -C "rivet-cmd …"` takes the place of
+Always pass `--ha=false`: a second Machine would get a store of its own. Your
+Machine runs in Virginia (`iad`) unless you change `primary_region` in `fly.toml`
+before the first deploy. In steps 6 and 7,
+`fly ssh console --app "$FLY_APP" -C "rivet-cmd …"` takes the place of
 `docker exec rivet rivet-cmd …`. To update, `git pull` and the same `fly deploy`;
 Fly.io keeps daily snapshots of the volume.
 
