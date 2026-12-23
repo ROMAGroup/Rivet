@@ -603,6 +603,22 @@ mod tests {
         assert!(!g.lock().is_proven(github, now + PROVEN_FOR));
     }
 
+    /// GitHub is known for a day after a good signature, and each good one
+    /// begins that day anew: docs/self-hosting.md says so.
+    #[test]
+    fn trust_lasts_a_day_from_the_last_good_signature() {
+        let g = Gate::new(small());
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        let (now, github) = (Instant::now(), ip("192.0.2.1"));
+        let id = g.enter(github, None, now).unwrap();
+        g.good_signature(id, now);
+        assert!(g.lock().is_proven(github, now + hours(23)));
+        assert!(!g.lock().is_proven(github, now + hours(24)));
+        g.good_signature(id, now + hours(20));
+        assert!(g.lock().is_proven(github, now + hours(43)));
+        assert!(!g.lock().is_proven(github, now + hours(44)));
+    }
+
     #[test]
     fn bodies_of_one_client_wait_their_turn() {
         let g = Gate::new(small());

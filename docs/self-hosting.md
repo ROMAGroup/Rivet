@@ -130,7 +130,8 @@ docker exec rivet rivet-cmd reconcile --db /data/rivet.db --data /data/repos --r
 ## 7. Check that it works
 1. In your App's settings, **Advanced** lists GitHub's deliveries. Each should
    have a green tick, which is a `202` answer. The first may be red: GitHub sent
-   it before Rivet ran. A `401` means that the webhook secrets differ.
+   it before Rivet ran. A `401` means that the webhook secrets differ, a `415`
+   that the webhook's content type is not `application/json`.
 2. Open a pull request. A check named **Rivet: Change Passport** appears on it.
 3. If not, look at `docker logs rivet` and at the queue:
    `docker exec rivet rivet-cmd status --db /data/rivet.db`. What the answers
