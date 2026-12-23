@@ -46,6 +46,27 @@ fn verify_persist_then_acknowledge() {
     assert_eq!(store.queue_counts().unwrap().pending, 1, "rejected requests store nothing");
 }
 
+/// With the App's other content type each delivery would show a green tick on
+/// GitHub, and Rivet could read none of them.
+#[test]
+fn a_delivery_sent_as_a_form_is_refused_with_the_setting_to_change() {
+    let store = Store::open_in_memory().unwrap();
+    let secret = Secret::new(SECRET.to_vec());
+    let body = b"payload=%7B%22zen%22%3A%22hi%22%7D";
+    let with = |kind: &str, sig: &str| {
+        let mut h = headers("ping", "d-1", sig);
+        h.push(("content-type".into(), kind.into()));
+        handle(&store, &secret, "POST", "/webhooks/github", &h, body)
+    };
+    for kind in ["application/x-www-form-urlencoded", "Application/X-WWW-Form-Urlencoded; charset=utf-8"] {
+        let said = with(kind, &sign(body));
+        assert!(said.status == 415 && said.body.contains("application/json"), "{said:?}");
+        assert_eq!(with(kind, &sign(b"other")).status, 401, "a stranger learns nothing");
+    }
+    assert_eq!(store.queue_counts().unwrap().pending, 0);
+    assert_eq!(with("application/json", &sign(body)).status, 202);
+}
+
 #[test]
 fn http_round_trip() {
     let dir = std::env::temp_dir().join(format!("rivet-serve-{}", std::process::id()));

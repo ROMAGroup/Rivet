@@ -86,6 +86,8 @@ pub fn handle(
                 let name = name.to_ascii_lowercase();
                 headers.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str())
             };
+            let form = lookup("Content-Type")
+                .is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("application/x-www-form-urlencoded"));
             let headers = match WebhookHeaders::parse(lookup) {
                 Ok(h) => h,
                 Err(e) => return answer(400, e.to_string()),
@@ -93,6 +95,12 @@ pub fn handle(
             if verify_signature(secret.expose(), body, &headers.signature).is_err() {
                 // Logged by `Server::bad_signature`, which counts them.
                 return answer(401, "bad signature");
+            }
+            if form {
+                // The App's other content type. Accepted, it would show as
+                // delivered on GitHub, and nothing in it would ever be read.
+                tracing::warn!("a delivery came as a form: set the webhook's content type to application/json");
+                return answer(415, "set the webhook's content type to application/json");
             }
             let ev = NewEvent {
                 provider: Provider::Github,
@@ -759,6 +767,7 @@ fn encode(a: &Answer) -> Vec<u8> {
         408 => "Request Timeout",
         411 => "Length Required",
         413 => "Content Too Large",
+        415 => "Unsupported Media Type",
         417 => "Expectation Failed",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -1160,6 +1169,18 @@ mod tests {
         let head_by = start + Duration::from_secs(5);
         super::read_request(&mut c, held, head_by, start + REQUEST_DEADLINE, |_| Ok(None)).unwrap();
         assert!(c.deadlines.iter().all(|d| *d == head_by));
+    }
+
+    /// GitHub shows the answer beside the delivery. 429 says that it is this
+    /// client's doing and when to try again, 503 that it is the server's.
+    #[test]
+    fn a_refused_connection_is_told_why() {
+        let said = |why| String::from_utf8(encode(&refusal(why))).unwrap();
+        let many = said(Refused::TooMany);
+        assert!(many.starts_with("HTTP/1.1 429 ") && many.contains("Retry-After: 60\r\n"), "{many}");
+        for why in [Refused::Busy, Refused::Closed] {
+            assert!(said(why).starts_with("HTTP/1.1 503 "));
+        }
     }
 
     #[test]
