@@ -10,6 +10,20 @@ use crate::{Result, Store, StoreError};
 use rivet_core::Provider;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+/// The kind of the events that Rivet plans itself, to look for what it was
+/// never told. Any delivery goes before them, whatever came first.
+pub const CATCH_UP: &str = "rivet.catch_up";
+
+/// Which of the waiting events are meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Queue {
+    /// What GitHub sent.
+    Deliveries,
+    /// Rivet's own: [`CATCH_UP`].
+    Own,
+}
 
 /// A verified delivery to store.
 #[derive(Debug, Clone)]
@@ -155,19 +169,24 @@ impl Store {
             pending_ms: since("SELECT MIN(received_at_ms) FROM events WHERE state = 'pending'", &[])?,
             due_ms: since(
                 "SELECT MIN(MAX(received_at_ms, available_at_ms)) FROM events
-                 WHERE state = 'pending' AND available_at_ms <= ?1",
-                &[&now_ms],
+                 WHERE state = 'pending' AND available_at_ms <= ?1 AND kind <> ?2",
+                &[&now_ms, &CATCH_UP], // which give way to all others, for as long as it takes
             )?,
         })
     }
 
     /// Appends a delivery durably. Returns once it is committed.
     pub fn append_event(&self, ev: &NewEvent<'_>) -> Result<Appended> {
+        self.append_event_for(ev, 0)
+    }
+
+    /// As [`Store::append_event`], for one to be worked on from `at_ms` on.
+    pub fn append_event_for(&self, ev: &NewEvent<'_>, at_ms: i64) -> Result<Appended> {
         let sha = hex::encode(Sha256::digest(ev.payload));
         let inserted = self.conn.execute(
-            "INSERT INTO events (provider, delivery_id, kind, received_at_ms, payload, payload_sha256)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (provider, delivery_id) DO NOTHING",
-            params![ev.provider.as_str(), ev.delivery_id, ev.kind, ev.received_at_ms, ev.payload, sha],
+            "INSERT INTO events (provider, delivery_id, kind, received_at_ms, payload, payload_sha256, available_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (provider, delivery_id) DO NOTHING",
+            params![ev.provider.as_str(), ev.delivery_id, ev.kind, ev.received_at_ms, ev.payload, sha, at_ms],
         )?;
         let (seq, stored_sha): (i64, String) = self.conn.query_row(
             "SELECT seq, payload_sha256 FROM events WHERE provider = ?1 AND delivery_id = ?2",
@@ -177,22 +196,34 @@ impl Store {
         Ok(Appended { seq, duplicate: inserted == 0, body_differs: inserted == 0 && stored_sha != sha })
     }
 
+    /// The bodies of all events of a kind that still wait. Looks through the
+    /// queue once, which can be long.
+    pub fn waiting(&self, kind: &str) -> Result<HashSet<Vec<u8>>> {
+        let mut q = self.conn.prepare("SELECT payload FROM events WHERE state = 'pending' AND kind = ?1")?;
+        let all = q.query_map([kind], |r| r.get(0))?;
+        Ok(all.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Leases the oldest ready event for `lease_ms`. An event whose lease
     /// ran out is ready again; one that has used all its attempts that way
     /// goes dead instead of being handed out forever.
     pub fn claim_next(&mut self, now_ms: i64, lease_ms: i64, policy: RetryPolicy) -> Result<Option<ClaimedEvent>> {
-        match self.claim_next_unless(now_ms, lease_ms, policy, |_| None)? {
-            Claim::Event(e) => Ok(Some(*e)),
-            Claim::None | Claim::More => Ok(None),
+        for queue in [Queue::Deliveries, Queue::Own] {
+            if let Claim::Event(e) = self.claim_next_unless(queue, now_ms, lease_ms, policy, |_| None)? {
+                return Ok(Some(*e));
+            }
         }
+        Ok(None)
     }
 
-    /// As [`Store::claim_next`], but passes over events that have to wait.
+    /// As [`Store::claim_next`], but only from one queue, and passes over
+    /// events that have to wait.
     /// `wait_until` sees a ready event's body and says until when, if it
     /// does. The event is then ready again at that time, as if it had not
     /// been looked at: it uses no attempt.
     pub fn claim_next_unless(
         &mut self,
+        queue: Queue,
         now_ms: i64,
         lease_ms: i64,
         policy: RetryPolicy,
@@ -216,10 +247,11 @@ impl Store {
                 .query_row(
                     "SELECT seq, provider, kind, delivery_id, payload, attempts, received_at_ms FROM events
                      WHERE seq = (SELECT seq FROM events
-                                  WHERE (state = 'pending' AND available_at_ms <= ?1)
-                                     OR (state = 'processing' AND lease_until_ms < ?1)
+                                  WHERE ((state = 'pending' AND available_at_ms <= ?1)
+                                      OR (state = 'processing' AND lease_until_ms < ?1))
+                                    AND (kind = ?2) = ?3
                                   ORDER BY seq LIMIT 1)",
-                    [now_ms],
+                    params![now_ms, CATCH_UP, queue == Queue::Own],
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
@@ -386,6 +418,33 @@ mod tests {
         assert_eq!(store.queue_age(100).unwrap(), QueueAge { pending_ms: Some(90), due_ms: Some(80) });
     }
 
+    /// Not even by one that was planned long before it.
+    #[test]
+    fn a_delivery_never_waits_for_what_rivet_planned_itself() {
+        let mut store = Store::open_in_memory().unwrap();
+        let own = |id| NewEvent { kind: CATCH_UP, ..ev(id, b"{}") };
+        for new in [own("own1"), own("own2"), ev("a", b"{}"), ev("b", b"{}")] {
+            store.append_event(&new).unwrap();
+        }
+        let next = |store: &mut Store, queue| match store.claim_next_unless(queue, 10, 50, POLICY, |_| None).unwrap() {
+            Claim::Event(e) => e.delivery_id,
+            _ => "none".into(),
+        };
+        assert_eq!(next(&mut store, Queue::Deliveries), "a");
+        assert_eq!(next(&mut store, Queue::Own), "own1");
+        assert_eq!(store.claim_next(10, 50, POLICY).unwrap().unwrap().delivery_id, "b");
+        assert_eq!(next(&mut store, Queue::Deliveries), "none");
+        // One whose worker vanished stays in its queue.
+        assert_eq!(next(&mut store, Queue::Own), "own2");
+        let again = store.claim_next_unless(Queue::Own, 70, 50, POLICY, |_| None).unwrap();
+        assert!(matches!(again, Claim::Event(e) if (e.delivery_id.as_str(), e.attempts) == ("own1", 2)));
+        // Nor does it look as if deliveries had to wait, however long it does.
+        let store = Store::open_in_memory().unwrap();
+        store.append_event(&own("own")).unwrap();
+        let age = store.queue_age(1_000_000).unwrap();
+        assert!(age.pending_ms.is_some() && age.due_ms.is_none(), "{age:?}");
+    }
+
     #[test]
     fn claims_in_order_and_leases_exclusively() {
         let mut store = Store::open_in_memory().unwrap();
@@ -416,7 +475,7 @@ mod tests {
         let mut asked = 0;
         let got = loop {
             asked += 1;
-            match store.claim_next_unless(10, 50, POLICY, wait(100)).unwrap() {
+            match store.claim_next_unless(Queue::Deliveries, 10, 50, POLICY, wait(100)).unwrap() {
                 Claim::Event(e) => break e.delivery_id,
                 Claim::More => {}
                 Claim::None => panic!("the last one is ready"),
@@ -424,7 +483,7 @@ mod tests {
         };
         assert_eq!((got.as_str(), asked), ("go", 3), "a transaction ends after {PASSED_AT_ONCE}");
         assert!(
-            matches!(store.claim_next_unless(99, 50, POLICY, |_| None).unwrap(), Claim::Event(e) if e.delivery_id == "go")
+            matches!(store.claim_next_unless(Queue::Deliveries, 99, 50, POLICY, |_| None).unwrap(), Claim::Event(e) if e.delivery_id == "go")
         );
         for i in 0..3 {
             let e = store.claim_next(100, 50, POLICY).unwrap().unwrap();
@@ -433,7 +492,7 @@ mod tests {
         // A time that has passed can't make it the next one again and again.
         let mut store = Store::open_in_memory().unwrap();
         store.append_event(&ev("w", b"wait")).unwrap();
-        assert!(matches!(store.claim_next_unless(100, 50, POLICY, wait(0)).unwrap(), Claim::None));
+        assert!(matches!(store.claim_next_unless(Queue::Deliveries, 100, 50, POLICY, wait(0)).unwrap(), Claim::None));
     }
 
     #[test]
@@ -443,7 +502,7 @@ mod tests {
             store.append_event(&ev(&format!("w{i}"), &vec![b' '; PASSED_BYTES])).unwrap();
         }
         let mut seen = 0;
-        let claimed = store.claim_next_unless(1, 50, POLICY, |_| {
+        let claimed = store.claim_next_unless(Queue::Deliveries, 1, 50, POLICY, |_| {
             seen += 1;
             Some(9)
         });

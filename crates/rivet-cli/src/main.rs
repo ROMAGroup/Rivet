@@ -238,6 +238,10 @@ fn main() -> Result<()> {
             if a.flag("once") {
                 println!("processed {} event(s)", worker::drain(&mut store, &forge, &cfg)?);
             } else {
+                match worker::plan_catch_up(&store, &cfg) {
+                    Ok(repositories) => tracing::info!(repositories, "looks for missed changes soon"),
+                    Err(e) => tracing::warn!(error = %e, "could not plan to look for missed changes"),
+                }
                 worker::work(&mut store, &forge, &cfg, poll)?;
             }
         }

@@ -102,8 +102,8 @@ rivet serve  --db /var/lib/rivet/rivet.db --addr 127.0.0.1:8080
 rivet worker --db /var/lib/rivet/rivet.db --data /var/lib/rivet/data
 ```
 
-After the first start, and after any downtime, pick up pull requests whose
-deliveries were missed:
+A minute after each start the worker picks up pull requests whose deliveries
+were missed. To do it at once for one repository:
 
 ```sh
 rivet reconcile --db /var/lib/rivet/rivet.db --data /var/lib/rivet/data --repo github:OWNER/NAME
@@ -134,7 +134,7 @@ is set up.
 | DigitalOcean Basic droplet, 1 GB | $6 | You run the OS, updates and a TLS proxy (for example Caddy, which needs a domain). Backups +20%. |
 | DigitalOcean Basic droplet, 512 MB | $4 | Tight for indexing big repos. |
 | Hetzner Cloud CX23 (EU only) | €5.99 | 2 vCPU, 4 GB. EU data centres; Hetzner's page showed it unavailable on 2026-12-13. US plans start at €17.99. |
-| A studio PC + Cloudflare Tunnel | $0 hosting | PC must stay on; deliveries missed while it's off need `rivet reconcile`. Quick tunnels change URL on restart and are for testing only; a named tunnel needs a Cloudflare account and a domain (pricing not checked). |
+| A studio PC + Cloudflare Tunnel | $0 hosting | PC must stay on; deliveries missed while it's off are only partly made up for when it starts. Quick tunnels change URL on restart and are for testing only; a named tunnel needs a Cloudflare account and a domain (pricing not checked). |
 
 All of these spend money or change accounts, so none is done without the
 studio lead's OK.

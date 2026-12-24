@@ -17,7 +17,9 @@ mod verify;
 mod work;
 
 pub use changes::ApplyOutcome;
-pub use events::{Appended, Claim, ClaimedEvent, FailOutcome, Lease, NewEvent, QueueAge, QueueCounts, RetryPolicy};
+pub use events::{
+    Appended, CATCH_UP, Claim, ClaimedEvent, FailOutcome, Lease, NewEvent, Queue, QueueAge, QueueCounts, RetryPolicy,
+};
 pub use identity::{NameChange, SeenRepository};
 pub use pushes::StoredPush;
 pub use verify::{Verified, verify};
