@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiResult, DomainEvent};
 use rivet_core::passport::{ChangePassport, ChangedSymbol, PassportStats};
 use rivet_core::repo::RepoKey;
+use rivet_github::NamedRepository;
 use rivet_github::app::{AppClient, CheckRun, GithubError, Outage, Whose};
 use rivet_github::webhook::Source;
 use rivet_index::disk::{DiskLimits, Mirrors};
@@ -23,7 +24,9 @@ use rivet_passport::{
     ci_not_passed, compute, counts_are_minimum, explain_failures, gave_up, render_markdown,
 };
 use rivet_store::Store;
-use rivet_store::{ApplyOutcome, Claim, ClaimedEvent, FailOutcome, Lease, RetryPolicy, StoreError};
+use rivet_store::{
+    ApplyOutcome, Claim, ClaimedEvent, FailOutcome, Lease, NameChange, RetryPolicy, SeenRepository, StoreError,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -568,12 +571,13 @@ pub fn drain(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result
     Ok(n)
 }
 
-fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<String> {
+fn process(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<String> {
     let events = match rivet_github::normalize(&ev.kind, &ev.payload) {
         Ok(e) => e,
         // A malformed payload will not improve on retry: record and move on.
         Err(e) => return Ok(format!("rejected: {e}")),
     };
+    let gone = recognize(store, cfg, ev)?;
     let limits = cfg.limits();
     let mut outcomes = Vec::new();
     for de in events {
@@ -603,7 +607,8 @@ fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEve
                 store.record_flow(&mark, ev.seq)?;
                 format!("#{} {}", mark.number, mark.step.as_str())
             }
-            DomainEvent::InstallationChanged(change) => {
+            DomainEvent::InstallationChanged(mut change) => {
+                change.removed.retain(|repo| !gone.contains(repo));
                 store.apply_installation(&change, ev.seq)?;
                 format!(
                     "installation {}: +{} -{} repositories",
@@ -617,6 +622,37 @@ fn process(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEve
         outcomes.push(outcome);
     }
     Ok(outcomes.join("; "))
+}
+
+/// Sees to it that the names in an event stand for the repositories it is
+/// about, before anything stored under them is read or changed. Returns
+/// those that the App has left and whose name has another repository by now:
+/// that one has nothing to do with it.
+fn recognize(store: &mut Store, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<Vec<RepoKey>> {
+    let (installation_id, named) = rivet_github::named_repositories(&ev.payload);
+    let mut gone = Vec::new();
+    for NamedRepository { repo, id, left } in named {
+        let seen = SeenRepository { repo, provider_id: id, installation_id };
+        match store.name_change(&seen)? {
+            // Unless it was only renamed.
+            NameChange::Moves { taken, ref from } if left && (taken || from.is_none()) => {
+                gone.push(seen.repo);
+                continue;
+            }
+            NameChange::Moves { taken, from } => {
+                // The code first: stopped in between, this runs again. Under
+                // the old name too, for whoever takes that next.
+                for name in [Some(&seen.repo), from.as_ref()].into_iter().flatten() {
+                    anyhow::ensure!(cfg.mirrors().forget(name), "could not remove the old mirror of {name}");
+                }
+                let from = from.map(|f| f.to_string());
+                tracing::info!(repo = %seen.repo, from, taken, "the name stands for another repository now");
+            }
+            NameChange::Nothing | NameChange::New => {}
+        }
+        store.recognize(&seen, ev.seq)?;
+    }
+    Ok(gone)
 }
 
 /// Records a push. When the branch is the base of an open change request,

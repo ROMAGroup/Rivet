@@ -1,0 +1,179 @@
+//! Which repository a name stands for.
+//!
+//! Everything here is stored by a repository's name, and a name can change
+//! hands: an account is renamed or deleted, and someone else takes its name
+//! and makes a repository of the same name. They must not see what is known
+//! of the old one. So the provider's own id of each repository is kept with
+//! the name it is stored under. When an event names a repository by another
+//! id than before, what is stored under the name is set aside, under a name
+//! no repository can have. What is known of the id moves to the name it has
+//! now, wherever it was: a renamed repository keeps its history, and so does
+//! one that gets its old name back. Nothing is deleted.
+
+use crate::{Result, Store, int};
+use rivet_core::RepoKey;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+/// Every table that keeps something by the name of a repository. A test
+/// compares it with the schema.
+const TABLES: [&str; 8] =
+    ["repositories", "change_requests", "passports", "pushes", "ci_runs", "ci_checks", "flow_marks", "work_results"];
+
+/// A repository as an event names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenRepository {
+    /// Its name now.
+    pub repo: RepoKey,
+    /// The provider's id, which stays when the name changes.
+    pub provider_id: u64,
+    /// The installation that sent the event.
+    pub installation_id: Option<u64>,
+}
+
+/// What an event's name for a repository changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameChange {
+    /// Nothing: the name stands for this repository already.
+    Nothing,
+    /// The name was new, or what it has is this repository's.
+    New,
+    /// The name stands for this repository from now on.
+    Moves {
+        /// Another one has it now.
+        taken: bool,
+        /// The name this repository had until now.
+        from: Option<RepoKey>,
+    },
+}
+
+fn rename(conn: &Connection, from: &str, to: &str) -> Result<()> {
+    for table in TABLES {
+        conn.execute(&format!("UPDATE {table} SET repo = ?2 WHERE repo = ?1"), [from, to])?;
+    }
+    Ok(())
+}
+
+/// The id that has this name, and where this id is kept.
+fn kept(conn: &Connection, name: &str, id: i64) -> Result<(Option<i64>, Option<String>)> {
+    let holder = conn.query_row("SELECT provider_id FROM repository_ids WHERE repo = ?1", [name], |r| r.get(0));
+    let place = conn.query_row("SELECT repo FROM repository_ids WHERE provider_id = ?1", [id], |r| r.get(0));
+    Ok((holder.optional()?, place.optional()?))
+}
+
+impl Store {
+    /// What [`Store::recognize`] will change for this repository.
+    pub fn name_change(&self, seen: &SeenRepository) -> Result<NameChange> {
+        let (name, id) = (seen.repo.to_string(), int(seen.provider_id)?);
+        let (holder, place) = kept(&self.conn, &name, id)?;
+        if holder == Some(id) {
+            return Ok(NameChange::Nothing);
+        }
+        if holder.is_none() && place.is_none() {
+            // Stored before ids were. The same installation is the same
+            // owner. Another may be the same owner's too, who then starts
+            // afresh once: better than to show a stranger what isn't theirs.
+            let sql = "SELECT installation_id FROM repositories WHERE repo = ?1";
+            let known: Option<i64> = self.conn.query_row(sql, [&name], |r| r.get(0)).optional()?;
+            let now = seen.installation_id.map(int).transpose()?;
+            if known.is_none() || now.is_none() || known == now {
+                return Ok(NameChange::New);
+            }
+        }
+        // One that was set aside had no name.
+        let from = place.and_then(|p| RepoKey::parse(&p).ok());
+        Ok(NameChange::Moves { taken: holder.is_some(), from })
+    }
+
+    /// Makes the name stand for this repository from now on: sets aside what
+    /// is stored of another, and moves here what is known of this one.
+    pub fn recognize(&mut self, seen: &SeenRepository, seq: i64) -> Result<()> {
+        let change = self.name_change(seen)?;
+        if change == NameChange::Nothing {
+            return Ok(()); // nearly always, and nothing to write
+        }
+        let (name, id) = (seen.repo.to_string(), int(seen.provider_id)?);
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (holder, place) = kept(&tx, &name, id)?;
+        if change != NameChange::New {
+            // `#` is in no repository's name.
+            let aside = holder.map_or_else(|| format!("{name}#before-{seq}"), |other| format!("{name}#{other}"));
+            rename(&tx, &name, &aside)?;
+            tx.execute("UPDATE repository_ids SET repo = ?2 WHERE repo = ?1", [&name, &aside])?;
+        }
+        if let Some(place) = place {
+            rename(&tx, &place, &name)?;
+        }
+        tx.execute(
+            "INSERT INTO repository_ids (provider_id, repo) VALUES (?1, ?2)
+             ON CONFLICT (provider_id) DO UPDATE SET repo = excluded.repo",
+            params![id, name],
+        )?;
+        Ok(tx.commit()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_table_with_a_repository_is_known() {
+        let s = Store::open_in_memory().unwrap();
+        let sql = "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c
+                   WHERE m.type = 'table' AND c.name = 'repo' AND m.name <> 'repository_ids' ORDER BY 1";
+        let mut q = s.conn.prepare(sql).unwrap();
+        let found: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(|n| n.unwrap()).collect();
+        let mut listed = TABLES.to_vec();
+        listed.sort_unstable();
+        assert_eq!(found, listed);
+    }
+
+    /// Whatever is renamed, moved or taken over, and in whatever order it is
+    /// heard: under a name is all that is known of the one that has it, and
+    /// nothing else.
+    #[test]
+    fn a_name_has_all_of_its_repository_and_nothing_of_another() {
+        use rivet_core::{ChangeRequestState, ChangeRequestStatus};
+        let mut s = Store::open_in_memory().unwrap();
+        let mut random = 7_u64;
+        let mut below = |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % n
+        };
+        let mut sent: [Vec<String>; 4] = Default::default();
+        for seq in 1..=800 {
+            let (id, name) = (below(4), below(3));
+            let repo = RepoKey::parse(&format!("github:o{name}/r")).unwrap();
+            let seen = SeenRepository { repo: repo.clone(), provider_id: id + 100, installation_id: Some(below(2)) };
+            s.recognize(&seen, seq).unwrap();
+            assert_eq!(s.name_change(&seen).unwrap(), NameChange::Nothing);
+            let mine = &mut sent[usize::try_from(id).unwrap()];
+            let state = ChangeRequestState {
+                repo: repo.clone(),
+                number: mine.len() as u64 + 1,
+                title: format!("{id}: {seq}"),
+                status: ChangeRequestStatus::Open,
+                draft: false,
+                base_ref: "main".into(),
+                base_sha: "b".repeat(40),
+                head_ref: "f".into(),
+                head_sha: "a".repeat(40),
+                updated_at_ms: seq,
+            };
+            s.apply_change_request(&state, seen.installation_id, seq).unwrap();
+            mine.push(state.title);
+            let there = s.open_change_requests(&repo).unwrap();
+            assert_eq!(there.into_iter().map(|c| c.title).collect::<Vec<_>>(), *mine, "{seq}");
+        }
+        let all: i64 = s.conn.query_row("SELECT COUNT(*) FROM change_requests", [], |r| r.get(0)).unwrap();
+        assert_eq!(all, 800, "nothing is lost");
+    }
+
+    #[test]
+    fn a_name_set_aside_is_no_repositorys() {
+        assert!(RepoKey::parse("github:roma/a#5").is_err());
+        assert!(RepoKey::parse("github:roma/a#before-5").is_err());
+    }
+}

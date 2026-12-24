@@ -7,5 +7,5 @@ pub mod normalize;
 pub mod webhook;
 
 pub use app::{AppClient, AppConfig, CheckRun, GithubError, InstallationToken};
-pub use normalize::normalize;
+pub use normalize::{NamedRepository, named_repositories, normalize};
 pub use webhook::{WebhookError, WebhookHeaders, verify_signature};
