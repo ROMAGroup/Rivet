@@ -166,20 +166,52 @@ share, and make way (`intake`):
   request 30 in all.
 - One client may have 64 connections open, and 8 bodies read at once. A
   client is an IPv4 address or an IPv6 /64.
-- At 256 connections, or when bodies fill their 64 MiB, the oldest connection
-  of whoever has most is closed, one open for less than a quarter of a second
-  only when there is no other: until its first delivery is read, a burst from
-  GitHub is that of a client with most. Behind a proxy nobody knows whose a
-  connection is until its head is read, so until then it is closed only after
-  2 seconds, or a quarter of one when a request with its head needs the place.
-  16 more places are only for requests without a body, so `/healthz` is
-  answered however full the server is.
+- One customer can have an IPv6 /48, which is 65,536 clients. So until a
+  signature is good, all of it together has no more connections and memory than
+  one client, and is one when somebody must make way. Then it can't fill the
+  seats, just as one address can't.
+- Behind a proxy nobody knows whose a connection is until its head is read. So
+  connections wait for that in a hall of 256. When it is full, one that has its
+  answer makes way for the next, else the oldest, first among those not known to
+  be GitHub's. GitHub sends its head at once, and is through before 256 others
+  have come. On Fly's smallest processor, which
+  runs 5 ms in every 80 once it has used up its reserve, connections can come
+  faster than they are read. So while the oldest was not read yet, no new one is
+  accepted; they wait with the system. Requests without a body stay in the hall,
+  so `/healthz` is answered however many deliveries there are.
+- Only a delivery whose head is read gets one of 256 seats. Connections that
+  say nothing can take none, and one client gets 64 at most, so no flood from
+  one address fills them, whatever it mixes. Tests keep that true for random
+  mixes and for a real server.
+- The bodies of one client hold 32 MiB at most: its largest one goes on, and
+  others wait for it once they have 7 MiB. So one address can't take the memory
+  that GitHub's largest payloads (25 MiB) need. A body that needs memory closes
+  one after another until it has it, since others may be quicker to take what
+  the first gives back.
+- When the seats are full, or bodies fill their 64 MiB, the oldest delivery of
+  whoever has most is closed, one younger than a quarter of a second only when
+  there is no older one. When all are that new and come from a crowd with one
+  or two each, simply the oldest goes: until its first signature is checked, a
+  burst from GitHub is that of a client with most. One that is being answered
+  is never closed, and one that has its answer goes before all others.
+- What this does not stop: a flood from so many addresses that it fills the 256
+  seats again within the time one delivery takes, before GitHub's address is
+  known. That takes some 130 addresses with one or two connections each. Below
+  that, whoever has most makes way, and GitHub's single deliveries stay. The
+  rule for crowds has its price there: from 130 to 150 addresses, a single
+  delivery is lost that the rule before it (whoever has most, always) kept.
+- Nor three addresses or more that fill the 64 MiB for bodies: each has a share
+  of its own, so then GitHub's largest payloads (25 MiB) can find no room, and
+  more often than without the shares.
+- Nor so many connections at once, on a processor with hardly any time left,
+  that the system's own queue of new ones is full: then nobody gets in.
 - After 20 bad signatures (one is forgotten every 3 seconds) a client's bodies
   are read one at a time, and the bad ones answered `429`. It is not shut
   out: anyone can have GitHub send webhooks here with a wrong secret, from the
   addresses the real ones use.
 - A client that sent a good signature has none of these limits for a day, and
-  makes way last.
+  makes way last: its place in the hall, its seats and its memory go only when
+  no other client has any to give.
 - Ten rejections, and ten connections closed to make room, are logged one by
   one each minute, the rest as a count.
 
