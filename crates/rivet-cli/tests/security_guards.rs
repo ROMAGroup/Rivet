@@ -258,3 +258,104 @@ fn files_over_a_mebibyte_are_not_analysed_by_default() {
     let stats = rivet_cli::local::index(t.path(), "HEAD", None).unwrap().stats;
     assert_eq!((stats.files, stats.analysed, stats.skipped), (2, 1, 1));
 }
+
+/// Changing the webhook secret: GitHub and Rivet can't switch at the same
+/// moment, so for a while both are good. Not by default, and not for ever.
+#[test]
+fn both_webhook_secrets_are_good_while_they_are_being_changed() {
+    let old = b"0123456789abcdef-old";
+    let signed = |secret: &[u8], id: &str| {
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
+        mac.update(b"{}");
+        let signature = hex::encode(mac.finalize().into_bytes());
+        format!(
+            "POST /webhooks/github HTTP/1.1\r\nHost: x\r\nX-GitHub-Event: ping\r\nX-GitHub-Delivery: {id}\r\n\
+             X-Hub-Signature-256: sha256={signature}\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+    };
+    let serve = |tag: &str, previous: Option<&str>| {
+        let dir = Dir::new(tag);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rivet"));
+        cmd.args(["serve", "--addr", "127.0.0.1:0", "--threads", "1", "--db"]).arg(dir.0.join("r.db"));
+        cmd.env("RIVET_GITHUB_WEBHOOK_SECRET", std::str::from_utf8(SECRET).unwrap());
+        cmd.env_remove("RIVET_GITHUB_WEBHOOK_SECRET_FILE").env_remove("RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS");
+        previous.map(|p| cmd.env("RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS", p));
+        (dir, cmd.stderr(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap())
+    };
+    for previous in [Some("0123456789abcdef-old"), None, Some("")] {
+        let (_dir, mut child) = serve(&format!("rotate{}", previous.map_or(9, str::len)), previous);
+        let mut log = std::io::BufReader::new(child.stderr.take().unwrap());
+        let mut said = String::new();
+        let addr = loop {
+            let mut line = String::new();
+            assert!(std::io::BufRead::read_line(&mut log, &mut line).unwrap() > 0, "it ended: {said}");
+            said += &line;
+            if let Some(rest) = line.split("bound=").nth(1) {
+                break rest.split_whitespace().next().unwrap().to_string();
+            }
+        };
+        let ask = |request: String| {
+            let mut c = std::net::TcpStream::connect(&addr).unwrap();
+            c.write_all(request.as_bytes()).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out.split(' ').nth(1).unwrap_or_default().to_string()
+        };
+        let got = [ask(signed(SECRET, "new")), ask(signed(old, "old")), ask(signed(b"0123456789abcdef-odd", "odd"))];
+        child.kill().unwrap();
+        child.wait().unwrap();
+        log.read_to_string(&mut said).unwrap();
+        let rotating = previous.is_some_and(|p| !p.is_empty());
+        assert_eq!(got, ["202", if rotating { "202" } else { "401" }, "401"], "{previous:?}");
+        assert_eq!(said.contains("signed with the previous webhook secret"), rotating, "{said}");
+        assert!(!said.contains("0123456789abcdef"), "a secret in the log: {said}");
+    }
+    let (_dir, mut child) = serve("rotate-short", Some("short"));
+    let ended = (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        child.try_wait().unwrap().is_some()
+    });
+    let _ = child.kill();
+    assert!(ended, "it runs with a secret that is too short");
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS must be at least"), "{said}");
+}
+
+/// Git and what it starts run with what they need, and see neither Rivet's
+/// secrets nor settings that would change what they do.
+#[test]
+#[cfg(unix)]
+fn git_sees_none_of_rivets_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Dir::new("gitenv");
+    let repo = rivet_index::git::testrepo::TestRepo::new("gitenv-repo");
+    repo.commit(&[("a.rs", "fn a() {}\n")], "a");
+    // In front of the real one, a Git that writes down what it is given.
+    let real = Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout;
+    let (real, seen) = (String::from_utf8(real).unwrap(), dir.0.join("seen"));
+    let stub = dir.0.join("git");
+    std::fs::write(&stub, format!("#!/bin/sh\nenv >> '{}'\nexec '{}' \"$@\"\n", seen.display(), real.trim())).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.0.display(), std::env::var("PATH").unwrap());
+    let out = Command::new(env!("CARGO_BIN_EXE_rivet"))
+        .args(["index", "--repo-dir"])
+        .arg(repo.path())
+        .env("PATH", &path)
+        .env("HTTPS_PROXY", "http://proxy.studio.example:1")
+        .env("RIVET_GITHUB_WEBHOOK_SECRET", "canary-webhook")
+        .env("RIVET_GITHUB_PRIVATE_KEY_B64", "canary-key")
+        .env("SOME_OTHER_TOKEN", "canary-other")
+        .env("GIT_SSH_COMMAND", "canary-command")
+        .env("GIT_EXTERNAL_DIFF", "canary-diff")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = std::fs::read_to_string(&seen).unwrap();
+    assert!(!seen.contains("canary") && !seen.contains("RIVET_"), "{seen}");
+    for kept in
+        ["HTTPS_PROXY=http://proxy.studio.example:1", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", &format!("PATH={path}")]
+    {
+        assert!(seen.contains(kept), "{kept}: {seen}");
+    }
+}

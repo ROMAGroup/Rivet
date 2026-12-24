@@ -106,7 +106,7 @@ pub struct WorkerConfig {
     /// How long the Git host may send next to nothing.
     pub stalled: Duration,
     /// An event that takes longer than this makes its repository rest for
-    /// as long as it took.
+    /// as long as it took, and with it all that were slow lately.
     pub long: Duration,
     /// Retry schedule.
     pub retry: RetryPolicy,
@@ -343,9 +343,8 @@ pub fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<
     let took = started.elapsed();
     let done = finish(store, forge, cfg, &ev, &whose, result);
     cfg.shift.set_event(None);
-    if let (true, Some(repo)) = (took >= cfg.long, whose.first()) {
-        let now = (cfg.clock)();
-        lock(&cfg.shift.holds).rest(repo.clone(), now + ms(took), now);
+    if took >= cfg.long && !whose.is_empty() {
+        lock(&cfg.shift.holds).took_long(&whose, took, (cfg.clock)());
         tracing::info!(seq = ev.seq, seconds = took.as_secs(), "took long: others go first for as long");
     }
     match done {

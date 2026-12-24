@@ -32,7 +32,8 @@ check "shell scripts are checked out with LF endings on every OS" \
 check "start script has no carriage returns" '! grep -q $'"'"'\r'"'"' "$start"'
 boot() {
     rm -f /run/rivet/github-app.pem
-    PATH="$work/bin:$PATH" RIVET_DATA="$work/data" \
+    PATH="$work/bin:$PATH" RIVET_DATA="$work/data" RIVET_GITHUB_CLIENT_ID=Iv1.x \
+        RIVET_GITHUB_WEBHOOK_SECRET=canary-1 RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS=canary-2 \
         RIVET_GITHUB_PRIVATE_KEY_B64="$(base64 -w0 "$work/key.pem")" \
         bash "$start" > "$work/log" 2>&1 &
     pid=$!
@@ -56,6 +57,11 @@ owners=$(for c in $children; do stat -c %U "/proc/$c"; done | sort -u)
 check "services run as rivet" '[ "$owners" = rivet ]'
 leaks=$(for c in $children; do tr '\0' '\n' < "/proc/$c/environ"; done | grep -c PRIVATE_KEY_B64)
 check "services don't see the base64 key" '[ "$leaks" = 0 ]'
+has() { tr '\0' '\n' < "/proc/$1/environ" | grep -c "$2"; }
+server=$(pgrep -o -P "$pid" -x sleep); worker=$(pgrep -n -P "$pid" -x sleep)
+check "the server gets both webhook secrets" '[ "$(has "$server" canary)" = 2 ]'
+check "the worker gets neither, but the other settings" '[ "$(has "$worker" canary)" = 0 ] && [ "$(has "$worker" RIVET_GITHUB_CLIENT_ID)" = 1 ]'
+check "admin commands get the settings without them" 'grep -q RIVET_GITHUB_CLIENT_ID /run/rivet-admin/env && ! grep -q canary /run/rivet-admin/env'
 kill -KILL "$(pgrep -n -P "$pid" -x sleep)"   # the worker, started last
 sleep 1
 check "script stops when the worker dies" '! kill -0 "$pid" 2>/dev/null'

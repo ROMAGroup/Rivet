@@ -114,7 +114,11 @@ fn tokens_check_runs_and_reconciliation() {
     let keys = Keys::new("flow");
     let (base, log) = mock();
     let cfg = config(&keys, &base);
-    assert_eq!(cfg.webhook_secret.expose(), b"0123456789abcdef-secret", "trailing newline is trimmed");
+    assert_eq!(
+        cfg.webhook_secret.as_ref().unwrap().expose(),
+        b"0123456789abcdef-secret",
+        "trailing newline is trimmed"
+    );
     let client = AppClient::new(cfg, false).unwrap();
     let repo = RepoKey::parse("github:roma/fixture").unwrap();
 
@@ -198,6 +202,14 @@ fn config_is_validated_and_redacted() {
     })
     .unwrap_err();
     assert!(short.to_string().contains("at least 16"));
+    // Only the webhook server needs it, so nobody else has to be given it.
+    let without = |k: &str| match k {
+        env::APP_ID => Some("123".to_string()),
+        env::PRIVATE_KEY_FILE => Some(key.clone()),
+        _ => None,
+    };
+    assert!(AppConfig::from_lookup(without).unwrap().webhook_secret.is_none());
+    assert!(rivet_github::app::webhook_secret_from_lookup(without).is_err());
     let plain_http = AppConfig::from_lookup(|k| match k {
         env::APP_ID => Some("123".into()),
         env::PRIVATE_KEY_FILE => Some(key.clone()),

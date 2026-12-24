@@ -3,7 +3,9 @@
 //! GitHub can fail for one repository and work for all others. Its events
 //! then wait together: one is tried when the wait is over, and each failure
 //! makes the next wait longer. A repository whose event took long rests too,
-//! so that no single one takes more than half of the worker's time.
+//! so that no single one takes more than half of the worker's time. Those that
+//! were slow within the last hour share one such rest: else three of them
+//! would fill each other's, and nobody else had a turn.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -12,6 +14,8 @@ use std::time::Duration;
 pub(crate) const FIRST_WAIT: Duration = Duration::from_secs(5);
 /// Longest wait.
 pub(crate) const MOST_WAIT: Duration = Duration::from_secs(15 * 60);
+/// How long a repository counts as slow after an event that took long.
+const SLOW_FOR: Duration = Duration::from_secs(3600);
 /// Waits remembered. More are only possible with as many repositories.
 const REMEMBERED: usize = 4096;
 
@@ -34,18 +38,40 @@ struct Hold {
 /// See the module. Lost when the worker ends, which costs one more failure
 /// for each repository; an event's own time to wait is in the database.
 #[derive(Debug, Default)]
-pub(crate) struct Holds(HashMap<Who, Hold>);
+pub(crate) struct Holds {
+    waits: HashMap<Who, Hold>,
+    /// Slow repositories, and until when they count as that.
+    slow: HashMap<Who, i64>,
+    /// Until when all slow ones rest together.
+    slow_until_ms: i64,
+}
 
 impl Holds {
     /// Until when an event of these has to wait, if it does.
     pub(crate) fn until(&self, whose: &[Who], now_ms: i64) -> Option<i64> {
-        whose.iter().filter_map(|w| self.0.get(w)).map(|h| h.until_ms).filter(|until| *until > now_ms).max()
+        let own = whose.iter().filter_map(|w| self.waits.get(w)).map(|h| h.until_ms);
+        // Not their installation: its quick ones have to wait least of all.
+        let shared = whose.iter().any(|w| self.slow.contains_key(w)).then_some(self.slow_until_ms);
+        own.chain(shared).filter(|until| *until > now_ms).max()
+    }
+
+    /// Notes that an event of these took so long, until now.
+    pub(crate) fn took_long(&mut self, whose: &[Who], took: Duration, now_ms: i64) {
+        let Some(who @ Who::Repo(_)) = whose.first() else { return };
+        let until_ms = now_ms + ms(took);
+        self.rest(who.clone(), until_ms, now_ms);
+        self.slow.retain(|_, until| *until > now_ms);
+        // An hour has no room for more unless they were hardly slow.
+        if self.slow.len() < REMEMBERED {
+            self.slow.insert(who.clone(), now_ms + ms(SLOW_FOR));
+        }
+        self.slow_until_ms = self.slow_until_ms.max(until_ms);
     }
 
     /// Notes a failure at `from_ms`, and returns how long to wait after it:
     /// longer each time, up to `most`.
     pub(crate) fn failed(&mut self, who: Who, from_ms: i64, most: Duration) -> i64 {
-        let failures = self.0.get(&who).map_or(0, |h| h.failures);
+        let failures = self.waits.get(&who).map_or(0, |h| h.failures);
         let until_ms = from_ms + ms(doubled(FIRST_WAIT, failures, most));
         self.set(who, Hold { until_ms, failures: failures.saturating_add(1) }, from_ms);
         until_ms
@@ -53,20 +79,20 @@ impl Holds {
 
     /// Leaves it alone until then, or for longer if it already is.
     pub(crate) fn rest(&mut self, who: Who, until_ms: i64, now_ms: i64) {
-        let old = self.0.get(&who).copied().unwrap_or(Hold { until_ms, failures: 0 });
+        let old = self.waits.get(&who).copied().unwrap_or(Hold { until_ms, failures: 0 });
         self.set(who, Hold { until_ms: old.until_ms.max(until_ms), ..old }, now_ms);
     }
 
     /// GitHub answered for these.
     pub(crate) fn went_well(&mut self, whose: &[Who]) {
-        self.0.retain(|who, _| !whose.contains(who));
+        self.waits.retain(|who, _| !whose.contains(who));
     }
 
     fn set(&mut self, who: Who, hold: Hold, now_ms: i64) {
-        if self.0.len() >= REMEMBERED {
-            self.0.retain(|_, h| h.until_ms > now_ms);
+        if self.waits.len() >= REMEMBERED {
+            self.waits.retain(|_, h| h.until_ms > now_ms);
         }
-        self.0.insert(who, hold);
+        self.waits.insert(who, hold);
     }
 }
 
@@ -116,12 +142,46 @@ mod tests {
         assert_eq!(h.failed(repo("a"), 0, MOST_WAIT), 10_000);
     }
 
+    /// However many are slow, the others get every second turn.
+    #[test]
+    fn slow_ones_rest_together() {
+        let took = Duration::from_secs(60);
+        let mut h = Holds::default();
+        let of = |name: &str, id| [repo(name), Who::Installation(id)];
+        // Each is new, and gets one turn.
+        for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+            let now = 60_000 * i as i64;
+            assert_eq!(h.until(&of(name, i as u64), now), None);
+            h.took_long(&of(name, i as u64), took, now + 60_000);
+        }
+        // `a` has rested as long as it took, but it is not alone.
+        assert_eq!(h.until(&of("a", 0), 180_000), Some(240_000));
+        assert_eq!(h.until(&of("d", 3), 180_000), None, "nobody else waits");
+        assert_eq!(h.until(&of("a", 0), 240_000), None);
+        // Nor do the quick ones of an installation that has slow ones.
+        h.took_long(&of("a", 0), took, 300_000);
+        h.took_long(&of("a2", 0), took, 360_000);
+        assert_eq!(h.until(&of("a", 0), 360_000), Some(420_000));
+        assert_eq!(h.until(&of("quick", 0), 360_000), None);
+        // For an hour.
+        h.took_long(&of("z", 9), took, 360_000 + 3_600_000);
+        assert_eq!(h.until(&of("a2", 0), 360_000 + 3_600_000), None);
+        assert_eq!(h.slow.len(), 1);
+        // Going well does not make it fast.
+        h.went_well(&of("z", 9));
+        assert!(h.until(&of("z", 9), 360_000 + 3_600_000).is_some());
+    }
+
     #[test]
     fn what_is_remembered_has_a_limit() {
         let mut h = Holds::default();
         for i in 0..3 * REMEMBERED as i64 {
             h.failed(repo(&i.to_string()), i * 10_000, MOST_WAIT);
         }
-        assert!(h.0.len() <= REMEMBERED);
+        assert!(h.waits.len() <= REMEMBERED);
+        for i in 0..2 * REMEMBERED {
+            h.took_long(&[repo(&i.to_string())], Duration::ZERO, 1);
+        }
+        assert!(h.slow.len() <= REMEMBERED);
     }
 }

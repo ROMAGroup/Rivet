@@ -65,6 +65,7 @@ install it, and ROMA's host would do their work at ROMA's cost.
 | `RIVET_GITHUB_PRIVATE_KEY_FILE` | Path to the App's `.pem` key |
 | `RIVET_GITHUB_WEBHOOK_SECRET_FILE` | Path to a file holding the webhook secret |
 | `RIVET_GITHUB_WEBHOOK_SECRET` | The secret itself, if the host only offers env vars |
+| `RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS` | The secret before that, only while it is being changed (below) |
 | `RIVET_GITHUB_API_BASE` | API URL, default `https://api.github.com` (GitHub Enterprise only) |
 | `RIVET_GITHUB_GIT_BASE` | Git URL, default `https://github.com` |
 | `RIVET_BEHIND_FLY` | `true` only behind Fly's proxy: clients are then told apart by `Fly-Client-IP` |
@@ -72,7 +73,21 @@ install it, and ROMA's host would do their work at ROMA's cost.
 | `RIVET_STOP_SECONDS` | How long the worker has to finish its event when told to stop, default 20. The host has to wait longer than this before it kills Rivet (`kill_timeout` in `fly.toml`) |
 | `RIVET_LOG` | `error`, `warn`, `info` (default), `debug`, `trace` |
 
-The secret must be at least 16 bytes; Rivet refuses to start otherwise.
+Each secret must be at least 16 bytes; Rivet refuses to start otherwise. Only
+`rivet serve` needs them: don't give them to the worker.
+
+### Changing the webhook secret **(studio lead)**
+GitHub does not send a delivery again that was refused, so both secrets are
+good for a while:
+1. Set `RIVET_GITHUB_WEBHOOK_SECRET` to the new one and
+   `RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS` to the old one, and restart Rivet.
+2. Enter the new one in RivetGA's settings.
+3. While GitHub still uses the old one, the log says `signed with the previous
+   webhook secret`. Once a later delivery comes in without that line, unset
+   `RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS` and restart again.
+
+If the old secret leaked, skip the overlap: change both sides at once and
+redeliver what was refused from RivetGA's Advanced tab.
 
 ## Running
 The host needs `git`. Build with `cargo build --release`, then run two
@@ -92,7 +107,8 @@ rivet reconcile --db /var/lib/rivet/rivet.db --data /var/lib/rivet/data --repo g
 
 `GET /healthz` answers `200` when the database is reachable, and `GET /readyz`
 when Rivet does its work: see [fly.md](fly.md#running-it). `rivet status`
-prints queue counts, ages and free space; `rivet requeue-dead` retries events that ran out of
+prints queue counts, ages and free space; `rivet verify-db` checks a database
+that was restored; `rivet requeue-dead` retries events that ran out of
 attempts. Run only one worker per data directory.
 
 To try the analysis without the App: `rivet passport --repo-dir <clone>

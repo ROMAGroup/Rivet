@@ -6,7 +6,7 @@ use crate::intake::{Gate, IntakeLimits, Refused, Tally};
 use crate::ready::{Readiness, ReadyLimits};
 use rivet_core::repo::Provider;
 use rivet_github::app::Secret;
-use rivet_github::webhook::{MAX_PAYLOAD_BYTES, WebhookHeaders, signature_is_well_formed, verify_signature};
+use rivet_github::webhook::{MAX_PAYLOAD_BYTES, SignedWith, WebhookHeaders, WebhookSecrets, signature_is_well_formed};
 use rivet_store::NewEvent;
 use rivet_store::Store;
 use std::io::{Read, Write};
@@ -73,6 +73,18 @@ pub fn handle(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Answer {
+    handle_with(store, &secret.clone().into(), method, path, headers, body)
+}
+
+/// As [`handle`], while the secret is being changed.
+pub fn handle_with(
+    store: &Store,
+    secrets: &WebhookSecrets,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Answer {
     match (method, path) {
         ("GET", "/healthz") => match store.schema_version() {
             Ok(_) => answer(200, "ok"),
@@ -92,9 +104,14 @@ pub fn handle(
                 Ok(h) => h,
                 Err(e) => return answer(400, e.to_string()),
             };
-            if verify_signature(secret.expose(), body, &headers.signature).is_err() {
+            match secrets.verify(body, &headers.signature) {
+                Ok(SignedWith::Current) => {}
+                // Only GitHub can cause this line.
+                Ok(SignedWith::Previous) => {
+                    tracing::warn!(delivery = %headers.delivery_id, "signed with the previous webhook secret");
+                }
                 // Logged by `Server::bad_signature`, which counts them.
-                return answer(401, "bad signature");
+                Err(_) => return answer(401, "bad signature"),
             }
             if form {
                 // The App's other content type. Accepted, it would show as
@@ -158,12 +175,13 @@ pub fn run_with(
     cfg: &ServeConfig,
     limits: IntakeLimits,
     addr: &str,
-    secret: Secret,
+    secrets: impl Into<WebhookSecrets>,
     stop: Arc<AtomicBool>,
     on_ready: impl FnOnce(std::net::SocketAddr),
 ) -> anyhow::Result<()> {
     // Every connection is opened before anything starts, so a failure here
     // is returned instead of leaving threads running.
+    let secrets = secrets.into();
     let stores = (0..cfg.threads.max(1)).map(|_| Store::open(&cfg.db)).collect::<Result<Vec<_>, _>>()?;
     let health_store = Store::open(&cfg.db)?;
     let ready_store = Store::open(&cfg.db)?;
@@ -186,13 +204,13 @@ pub fn run_with(
         // The last store answers everything that is not a delivery, so the
         // health check never waits behind one.
         for (store, queue) in stores.into_iter().map(|s| (s, &delivered)).chain([(health_store, &asked)]) {
-            let secret = &secret;
+            let secrets = &secrets;
             s.spawn(move || {
                 loop {
                     let job = queue.lock().unwrap_or_else(|p| p.into_inner()).recv();
                     let Ok(job) = job else { break };
                     let r = &job.request;
-                    let a = handle(&store, secret, &r.method, &r.path, &r.headers, &r.body);
+                    let a = handle_with(&store, secrets, &r.method, &r.path, &r.headers, &r.body);
                     let _ = job.reply.send(a);
                 }
             });

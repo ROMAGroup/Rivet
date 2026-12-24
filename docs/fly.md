@@ -62,12 +62,14 @@ Machine as environment variables. Nothing secret goes in `fly.toml`.
 | Secret | Value |
 |--------|-------|
 | `RIVET_GITHUB_WEBHOOK_SECRET` | The webhook secret also entered in RivetGA (32+ random characters) |
+| `RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS` | Only while the webhook secret is [changed](rivetga-setup.md#changing-the-webhook-secret-studio-lead) |
 | `RIVET_GITHUB_CLIENT_ID` | RivetGA's Client ID |
 | `RIVET_GITHUB_PRIVATE_KEY_B64` | RivetGA's `.pem` file, base64-encoded |
 
 The start script decodes the key into `/run/rivet/github-app.pem` (mode
 600, outside the volume, gone when the Machine stops) and removes the
-variable before starting Rivet.
+variable before starting Rivet. The worker, which reads what strangers wrote,
+gets no webhook secret, and the Git it starts none of Rivet's settings.
 
 ## Steps (studio lead)
 Commands are for PowerShell on Windows.
@@ -194,12 +196,46 @@ a dropped or edited migration.
 
 ### Rolling back by hand
 1. Turn the kill switch off.
-2. `fly releases --image` lists past images; `fly deploy --ha=false --image <image>`
-   puts one back. After a schema change, an older image refuses the newer
-   database; restore the volume from the snapshot the failed run names instead
-   (`fly volumes create rivet_data --snapshot-id <id> --region iad`, and
-   move the Machine to it), or fix forward.
-3. Turn the kill switch on when `main` is good again.
+2. `fly releases --image` lists past images. Without a schema change,
+   `fly deploy --ha=false --image <image>` puts one back, and you are done.
+3. After a schema change an older image refuses the newer database, so it needs
+   the snapshot that the failed run names, as below. Or fix forward: that loses
+   nothing.
+4. Turn the kill switch on when `main` is good again.
+
+**Back to the snapshot.** Fly deletes it after 5 days, so don't wait. Fly
+documents no way to give a Machine another volume, so the restored one needs a
+new Machine. The old image must be the first to start on it: the newer one would
+change the schema again within seconds, and a clone starts whatever image its
+Machine has.
+```sh
+fly machine list                                   # the Machine's id, and its volume
+fly machine stop <machine>
+fly machine update <machine> --image <old image> --skip-start --yes
+fly volumes create rivet_data --snapshot-id <snapshot> --region iad --size 3
+fly machine status <machine>                       # stopped, and with the old image?
+fly machine clone <machine> --attach-volume <new volume>:/data
+fly ssh console --machine <new machine> -C "rivet-cmd verify-db --db /data/rivet.db"
+```
+- Clone only when `status` shows the old image. If the newer one did start on
+  the restored volume, make another from the snapshot and begin again.
+- `--size` is at least that of the old volume (`fly volumes list`); without it
+  Fly makes 1 GB, which is too small.
+- `verify-db` changes nothing, compares every stored delivery with its checksum
+  and ends with an error if something is wrong. Go on only if it doesn't. The
+  build of #47 and older ones don't have it and say `unknown command`: use
+  `rivet-cmd status --db /data/rivet.db`, and go on when that shows the numbers.
+- `fly machine destroy <machine>` then removes the old one: the pipeline
+  deploys only to a single Machine. Its volume stays, with what arrived after
+  the snapshot. Keep it until nothing is missed; deleting it is for good.
+- What arrived after the snapshot isn't in the restored database. Redeliver it
+  from RivetGA's Advanced tab (possible for 3 days), or run `reconcile` for each
+  repository.
+
+The database side was tried with real builds: a copy taken under load had every
+delivery answered until then, the older build refused the newer schema, ran on
+the copy, took redeliveries, and the newer build could change the schema later.
+The Fly commands follow Fly's documentation and were not run.
 
 ## Running it
 - Logs: `fly logs`. State: `fly status`.

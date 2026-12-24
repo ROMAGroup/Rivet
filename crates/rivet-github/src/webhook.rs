@@ -1,5 +1,6 @@
 //! Webhook delivery checks: headers and the `X-Hub-Signature-256` HMAC.
 
+use crate::app::Secret;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use thiserror::Error;
@@ -104,6 +105,46 @@ pub fn verify_signature(secret: &[u8], body: &[u8], header: &str) -> Result<(), 
     mac.verify_slice(&expected).map_err(|_| WebhookError::BadSignature)
 }
 
+/// The webhook secret, and the one before it while it is being changed:
+/// GitHub and Rivet can't be told the new one at the same moment, and GitHub
+/// does not send a delivery again that was refused in between.
+#[derive(Debug, Clone)]
+pub struct WebhookSecrets {
+    /// The one GitHub is to use.
+    pub current: Secret,
+    /// The one it may still use.
+    pub previous: Option<Secret>,
+}
+
+impl From<Secret> for WebhookSecrets {
+    fn from(current: Secret) -> Self {
+        WebhookSecrets { current, previous: None }
+    }
+}
+
+/// Which secret a delivery was signed with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedWith {
+    /// The current one.
+    Current,
+    /// The previous one.
+    Previous,
+}
+
+impl WebhookSecrets {
+    /// Checks `X-Hub-Signature-256` against `body`. Both secrets are always
+    /// tried, so the time taken does not tell which of them it was.
+    pub fn verify(&self, body: &[u8], header: &str) -> Result<SignedWith, WebhookError> {
+        let current = verify_signature(self.current.expose(), body, header);
+        let previous = self.previous.as_ref().map(|s| verify_signature(s.expose(), body, header));
+        match (current, previous) {
+            (Ok(()), _) => Ok(SignedWith::Current),
+            (_, Some(Ok(()))) => Ok(SignedWith::Previous),
+            (Err(e), _) => Err(e),
+        }
+    }
+}
+
 /// Computes the header value for `body`. Used by tests and local tools.
 pub fn sign(secret: &[u8], body: &[u8]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts keys of any length");
@@ -125,6 +166,25 @@ mod tests {
         for odd in ["", "{", "[]", "{}", r#"{"repository":null}"#, r#"{"repository":3}"#] {
             assert_eq!(of(odd), Source::default(), "{odd}");
         }
+    }
+
+    #[test]
+    fn the_previous_secret_is_good_only_while_it_is_set() {
+        let secret = |s: &str| Secret::new(s.as_bytes().to_vec());
+        let both = WebhookSecrets { current: secret("the-new-secret-1"), previous: Some(secret("the-old-secret-1")) };
+        let new = sign(b"the-new-secret-1", b"body");
+        let old = sign(b"the-old-secret-1", b"body");
+        assert_eq!(both.verify(b"body", &new), Ok(SignedWith::Current));
+        assert_eq!(both.verify(b"body", &old), Ok(SignedWith::Previous));
+        for bad in [sign(b"another-secret-1", b"body"), sign(b"the-old-secret-1", b"other"), String::new()] {
+            assert!(both.verify(b"body", &bad).is_err(), "{bad}");
+        }
+        let one = WebhookSecrets::from(secret("the-new-secret-1"));
+        assert_eq!(one.verify(b"body", &old), Err(WebhookError::BadSignature));
+        assert!(!format!("{both:?}").contains("secret-1"));
+        // An empty one would let in anyone who knows the scheme.
+        let empty = WebhookSecrets { previous: Some(Secret::new(vec![])), ..both };
+        assert!(empty.verify(b"body", &sign(b"", b"body")).is_err());
     }
 
     #[test]

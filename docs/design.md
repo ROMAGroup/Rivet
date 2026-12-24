@@ -60,7 +60,7 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
 | `rivet-store` | SQLite (WAL): event log and work queue, repositories, change requests, analysis cache, passports |
 | `rivet-index` | Git reading via the `git` CLI, language detection, manifests, per-file extraction, diff, Change Graph |
 | `rivet-passport` | Computes and renders the Change Passport |
-| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `make-room`, `index`, `passport`, `flow`, `mcp` |
+| `rivet-cli` | The `rivet` binary: `serve`, `worker`, `reconcile`, `status`, `requeue-dead`, `verify-db`, `make-room`, `index`, `passport`, `flow`, `mcp` |
 
 ### Event flow
 1. `rivet serve` checks size (25 MB, GitHub's limit), headers and the
@@ -140,8 +140,9 @@ What a pull request costs is up to its author, so:
   and the passport say `took-too-long`, and a new push is tried again. A base
   branch is not indexed ahead when it takes too long once: that only saves time.
 - After an event that took over 30 seconds, its repository rests for as long as
-  it took. So one repository gets at most half of the worker's time while
-  others wait.
+  it took, and so do all that were slow within the last hour. So together they
+  get at most half of the worker's time while others wait. Each new slow one has
+  one turn first, so an owner with many of them can still take more.
 
 ### Health and readiness
 `/healthz` says that the database can be read. Fly stops sending requests when

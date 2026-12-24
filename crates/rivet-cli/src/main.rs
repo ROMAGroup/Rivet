@@ -3,7 +3,8 @@
 use anyhow::{Context, Result, bail};
 use rivet_cli::{flow, intake, local, mcp, ready, serve, worker};
 use rivet_core::repo::RepoKey;
-use rivet_github::app::{AppClient, AppConfig, webhook_secret_from_lookup};
+use rivet_github::app::{AppClient, AppConfig, previous_webhook_secret_from_lookup, webhook_secret_from_lookup};
+use rivet_github::webhook::WebhookSecrets;
 use rivet_index::disk::DiskLimits;
 use rivet_store::Store;
 use std::collections::HashMap;
@@ -23,6 +24,7 @@ USAGE:
   rivet make-room --data DIR
   rivet status    --db FILE
   rivet requeue-dead --db FILE
+  rivet verify-db --db FILE
   rivet index     --repo-dir DIR [--rev HEAD] [--db FILE]
   rivet passport  --repo-dir DIR --base REV [--head HEAD] [--db FILE] [--markdown]
   rivet flow      --db FILE --repo github:OWNER/NAME [--markdown]
@@ -177,6 +179,7 @@ fn main() -> Result<()> {
         "make-room",
         "status",
         "requeue-dead",
+        "verify-db",
         "index",
         "passport",
         "flow",
@@ -194,7 +197,14 @@ fn main() -> Result<()> {
         "serve" => {
             let a = Args::parse(rest, &[])?;
             let cfg = serve::ServeConfig { db: a.path("db")?, threads: a.num("threads", 8)? };
-            let secret = webhook_secret_from_lookup(|k| std::env::var(k).ok())?;
+            let get = |k: &str| std::env::var(k).ok();
+            let secrets = WebhookSecrets {
+                current: webhook_secret_from_lookup(get)?,
+                previous: previous_webhook_secret_from_lookup(get)?,
+            };
+            if secrets.previous.is_some() {
+                tracing::warn!("the previous webhook secret is accepted too; unset it once GitHub uses the new one");
+            }
             let stop = Arc::new(AtomicBool::new(false));
             let told = stop.clone();
             on_stop_signal(move || told.store(true, Ordering::Relaxed))?;
@@ -205,7 +215,7 @@ fn main() -> Result<()> {
                     ..Default::default()
                 },
                 a.opt("addr").unwrap_or("127.0.0.1:8080"),
-                secret,
+                secrets,
                 stop,
                 |_| {},
             )?;
@@ -253,6 +263,15 @@ fn main() -> Result<()> {
             let a = Args::parse(rest, &[])?;
             let store = Store::open(&a.path("db")?)?;
             println!("requeued {} event(s)", store.requeue_dead()?);
+        }
+        // For a copy that was restored. Nothing is printed of what is in it.
+        "verify-db" => {
+            let a = Args::parse(rest, &[])?;
+            let found = rivet_store::verify(&a.path("db")?)?;
+            println!("{}", serde_json::to_string_pretty(&found)?);
+            if !found.problems.is_empty() {
+                bail!("the database is damaged");
+            }
         }
         "index" => {
             let a = Args::parse(rest, &[])?;

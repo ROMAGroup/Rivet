@@ -555,6 +555,24 @@ fn a_change_is_not_blamed_for_an_outage() {
     assert_eq!(s.forge.times("a"), 0, "no answer yet");
 }
 
+/// Nor is a second timeout the last word if GitHub went away in between.
+#[test]
+fn a_change_that_was_slow_once_is_not_blamed_for_an_outage() {
+    let mut s = Setup::new("blame-later", |_| Ok(()));
+    s.forge.remote = format!("https://127.0.0.1:{}/a.git", silent_host());
+    s.cfg.work = Duration::from_secs(1);
+    s.straight_there("a");
+    s.by_hand();
+    s.deliver("d1", "a", NOW.get());
+    assert!(s.step());
+    assert_eq!(s.event("d1").attempts, 1);
+    s.forge.away.set(Some(Outage { seconds: None, whose: Whose::Unclear }));
+    passes(HOUR);
+    s.step();
+    assert_eq!((s.event("d1").state.as_str(), s.event("d1").attempts), ("pending", 1));
+    assert_eq!(s.forge.times("a"), 0, "no answer yet");
+}
+
 /// A server that takes the request and then says nothing is given up on
 /// long before the time for the whole change is over, and that is an
 /// outage: it says nothing about the change.
@@ -648,7 +666,7 @@ impl Worker {
         cmd.args([command, "--db"]).arg(self.db()).arg("--data").arg(self.dir.join("repos")).args(extra);
         cmd.env("RIVET_GITHUB_CLIENT_ID", "Iv1.test")
             .env("RIVET_GITHUB_PRIVATE_KEY_FILE", self.dir.join("key.pem"))
-            .env("RIVET_GITHUB_WEBHOOK_SECRET", "0123456789abcdef")
+            .env_remove("RIVET_GITHUB_WEBHOOK_SECRET") // the worker has no use for it
             .env_remove("RIVET_GITHUB_WEBHOOK_SECRET_FILE")
             .env("RIVET_GITHUB_API_BASE", &self.api)
             .env("RIVET_GITHUB_GIT_BASE", format!("https://127.0.0.1:{}", self.git))
@@ -867,4 +885,84 @@ fn the_worker_shows_that_it_is_alive_while_it_waits_but_not_while_it_works() {
     });
     work(&mut s.store, &s.forge, &s.cfg, Duration::from_millis(10)).unwrap();
     watcher.join().unwrap();
+}
+
+/// Whatever the first event is that arrives after the App was installed anew.
+#[test]
+fn every_kind_of_event_says_which_installation_it_is() {
+    let s = Setup::new("anew", |_| Ok(()));
+    let (sha, zero) = (&s.head, "0".repeat(40));
+    let events = [
+        ("push", serde_json::json!({ "ref": "refs/heads/main", "before": zero, "after": sha })),
+        (
+            "check_run",
+            serde_json::json!({ "action": "completed", "check_run": { "id": 5, "name": "test", "head_sha": sha,
+            "status": "completed", "conclusion": "success", "started_at": "2026-12-13T10:00:00Z",
+            "completed_at": "2026-12-13T10:01:00Z", "app": { "id": 1, "slug": "ci" }, "check_suite": { "id": 2 } } }),
+        ),
+        (
+            "status",
+            serde_json::json!({ "id": 9, "sha": sha, "context": "ci", "state": "success",
+            "created_at": "2026-12-13T10:00:00Z", "updated_at": "2026-12-13T10:00:00Z" }),
+        ),
+    ];
+    let mut s = s;
+    for (i, (kind, mut body)) in events.into_iter().enumerate() {
+        let id = 50 + i as u64;
+        body["installation"] = serde_json::json!({ "id": id });
+        body["repository"] = serde_json::json!({ "full_name": "roma/a", "default_branch": "main" });
+        let payload = serde_json::to_vec(&body).unwrap();
+        let ev = NewEvent {
+            provider: Provider::Github,
+            delivery_id: kind,
+            kind,
+            payload: &payload,
+            received_at_ms: now_ms(),
+        };
+        s.store.append_event(&ev).unwrap();
+        assert!(s.step() && s.is_done(kind));
+        let said: String = s
+            .store
+            .connection()
+            .query_row("SELECT outcome FROM events WHERE delivery_id = ?1", [kind], |r| r.get(0))
+            .unwrap();
+        assert_eq!(s.store.installation_for(&repo("a")).unwrap(), Some(id), "{kind}: {said}");
+    }
+}
+
+/// Three slow repositories must not fill each other's rests. With the real
+/// time, which passes while they are worked on.
+#[test]
+fn however_many_are_slow_others_get_every_second_turn() {
+    let mut s = Setup::new("several", |r| {
+        if r.name.starts_with("slow") {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        Ok(())
+    });
+    s.cfg.long = Duration::from_millis(400);
+    let slow = ["slow-a", "slow-b", "slow-c"];
+    let ids = || (0..3).flat_map(move |n| slow.map(|repo| (repo, format!("{repo}{n}"), n + 1)));
+    for (repo, id, number) in ids() {
+        deliver_for(&s.store, 1, number, &id, repo, &s.head, now_ms());
+    }
+    // One of the same installation, as in ROMA's, and one of another.
+    deliver_for(&s.store, 1, 1, "fine", "fine", &s.head, now_ms());
+    deliver_for(&s.store, 2, 1, "other", "other", &s.head, now_ms());
+    let done = |s: &Setup| ids().filter(|(_, id, _)| s.is_done(id)).count();
+    let work_until = |s: &mut Setup, id: &str| {
+        let started = Instant::now();
+        while !s.is_done(id) {
+            assert!(started.elapsed() < Duration::from_secs(60), "{id} never had its turn");
+            if !s.step() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    work_until(&mut s, "fine");
+    work_until(&mut s, "other");
+    assert!(done(&s) <= 3, "{} slow ones went first", done(&s));
+    for (_, id, _) in ids() {
+        work_until(&mut s, &id); // and nobody is forgotten
+    }
 }
