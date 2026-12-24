@@ -89,6 +89,10 @@ good for a while:
 If the old secret leaked, skip the overlap: change both sides at once and
 redeliver what was refused from RivetGA's Advanced tab.
 
+A build from before `RIVET_GITHUB_WEBHOOK_SECRET_PREVIOUS` existed (up to #54)
+refuses the old secret. So finish the change, or undo it on both sides, before
+you go back to one.
+
 ## Running
 The host needs `git`. Build with `cargo build --release`, then run two
 processes against the same database:

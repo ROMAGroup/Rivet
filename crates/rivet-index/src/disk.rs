@@ -94,6 +94,8 @@ pub struct Mirrors {
     git: Limits,
 }
 
+const NO_ROOM: &str = "to make room";
+
 /// Holds the mirrors: see [`Mirrors::lock`].
 #[derive(Debug)]
 pub struct Lock(Option<std::fs::File>);
@@ -177,6 +179,17 @@ impl Mirrors {
         self.root.join(repo.provider.as_str()).join(&repo.owner).join(&repo.name)
     }
 
+    /// Removes a repository's mirror, if it has one: its name now stands for
+    /// another. Whether it is gone.
+    pub fn forget(&self, repo: &RepoKey) -> bool {
+        let dir = self.dir(repo);
+        !dir.exists()
+            || self.remove(
+                &Used { bytes: size(&dir), packs: 0, last_used: SystemTime::now(), dir },
+                "its name now stands for another repository",
+            )
+    }
+
     /// Opens a repository's mirror, creating it when missing, and marks it
     /// as used now.
     pub fn open(&self, repo: &RepoKey) -> Result<GitRepo> {
@@ -251,7 +264,7 @@ impl Mirrors {
         while total > l.mirrors_bytes || room(self.free()?) < l.fetch_bytes {
             let Some(oldest) = others.pop() else { break };
             total -= oldest.bytes;
-            self.remove(&oldest);
+            self.remove(&oldest, NO_ROOM);
         }
         let least = LEAST_ROOM.min(l.fetch_bytes);
         if room(self.free()?) < least {
@@ -282,7 +295,7 @@ impl Mirrors {
         let mut removed = 0;
         while short() {
             let Some(oldest) = mirrors.pop() else { break };
-            removed += usize::from(self.remove(&oldest));
+            removed += usize::from(self.remove(&oldest, NO_ROOM));
         }
         removed
     }
@@ -293,13 +306,13 @@ impl Mirrors {
 
     fn start_over(&self, mirror: Option<Used>) {
         if let Some(m) = mirror {
-            self.remove(&m);
+            self.remove(&m, NO_ROOM);
         }
     }
 
     /// Moves a mirror out of the way, then deletes it: should Rivet stop in
     /// between, half a repository is never taken for a mirror.
-    fn remove(&self, m: &Used) -> bool {
+    fn remove(&self, m: &Used, why: &str) -> bool {
         static N: AtomicU64 = AtomicU64::new(0);
         let name = format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
         let trash = self.trash().join(name);
@@ -312,7 +325,7 @@ impl Mirrors {
         };
         let mirror = m.dir.strip_prefix(&self.root).unwrap_or(&m.dir).display();
         match gone {
-            Ok(()) => tracing::info!(%mirror, mib = m.bytes / MIB, packs = m.packs, "removed a mirror to make room"),
+            Ok(()) => tracing::info!(%mirror, mib = m.bytes / MIB, packs = m.packs, "removed a mirror: {why}"),
             Err(ref e) => tracing::warn!(%mirror, error = %e, "could not remove a mirror"),
         }
         gone.is_ok()

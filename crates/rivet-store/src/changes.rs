@@ -63,6 +63,13 @@ impl ChangeRequestStateRow {
     }
 }
 
+/// Reads a stored passport. It names the repository as it was called when
+/// the passport was made, which may be another name than it has now.
+fn read_passport(data: &str, repo: &RepoKey) -> Result<ChangePassport> {
+    let p: ChangePassport = serde_json::from_str(data).map_err(|e| StoreError::Corrupt(format!("passport: {e}")))?;
+    Ok(ChangePassport { repo: repo.clone(), ..p })
+}
+
 const SELECT_CR: &str =
     "SELECT repo, number, title, status, draft, base_ref, base_sha, head_ref, head_sha, updated_at_ms
                          FROM change_requests";
@@ -232,7 +239,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        data.map(|d| serde_json::from_str(&d).map_err(|e| StoreError::Corrupt(format!("passport: {e}")))).transpose()
+        data.map(|d| read_passport(&d, repo)).transpose()
     }
 
     /// The latest passport of each change request in a repository, newest
@@ -259,7 +266,7 @@ impl Store {
         let rows = stmt.query_map(params![repo.to_string(), limit], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for data in rows {
-            out.push(keep(serde_json::from_str(&data?).map_err(|e| StoreError::Corrupt(format!("passport: {e}")))?));
+            out.push(keep(read_passport(&data?, repo)?));
         }
         Ok(out)
     }
@@ -275,7 +282,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        data.map(|d| serde_json::from_str(&d).map_err(|e| StoreError::Corrupt(format!("passport: {e}")))).transpose()
+        data.map(|d| read_passport(&d, repo)).transpose()
     }
 }
 

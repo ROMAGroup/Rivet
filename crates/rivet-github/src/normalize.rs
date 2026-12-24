@@ -387,6 +387,49 @@ pub fn normalize(event: &str, body: &[u8]) -> Result<Vec<DomainEvent>, Normalize
     }
 }
 
+/// A repository an event names, with GitHub's own id for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedRepository {
+    /// Its name when the event was sent.
+    pub repo: RepoKey,
+    /// GitHub's id: the same for as long as the repository exists.
+    pub id: u64,
+    /// The event says that the App has left it.
+    pub left: bool,
+}
+
+/// Every repository an event names, and the installation that sent it.
+/// Those without an id, which GitHub always gives, are left out, and so is
+/// everything in an event that [`normalize`] rejects.
+pub fn named_repositories(body: &[u8]) -> (Option<u64>, Vec<NamedRepository>) {
+    #[derive(Deserialize)]
+    struct Named {
+        id: Option<u64>,
+        full_name: String,
+    }
+    #[derive(Deserialize)]
+    struct Event {
+        #[serde(default)]
+        action: String,
+        installation: Option<Installation>,
+        repository: Option<Named>,
+        #[serde(default)]
+        repositories: Vec<Named>,
+        #[serde(default)]
+        repositories_added: Vec<Named>,
+        #[serde(default)]
+        repositories_removed: Vec<Named>,
+    }
+    let Ok(e) = serde_json::from_slice::<Event>(body) else { return (None, vec![]) };
+    let ends = e.repository.is_none() && matches!(e.action.as_str(), "deleted" | "suspend");
+    let lists = [(e.repositories, ends), (e.repositories_added, false), (e.repositories_removed, true)];
+    let one = e.repository.into_iter().map(|r| (r, false));
+    let all = one.chain(lists.into_iter().flat_map(|(list, left)| list.into_iter().map(move |r| (r, left))));
+    let named = all
+        .filter_map(|(r, left)| Some(NamedRepository { repo: repo_key("event", &r.full_name).ok()?, id: r.id?, left }));
+    (e.installation.map(|i| i.id), named.collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

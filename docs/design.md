@@ -73,7 +73,8 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    Only the holder of a lease can finish the event. After six claims it is
    parked as dead, however each one ended, except those that were put back
    ("What does not use an attempt" below).
-4. The payload is normalized. Malformed or unsupported events complete with
+4. The names in the payload are checked against GitHub's ids ("Whose a name
+   is" below), then it is normalized. Malformed or unsupported events complete with
    a recorded outcome; they are not retried forever.
 5. A change-request state is applied only if its `(updated_at, delivery seq)`
    is not older than the stored one. Older states are ignored as stale.
@@ -187,6 +188,31 @@ Behind Fly every connection comes from its proxy, so with
 else clients could write that header themselves, so it is not read. Behind
 another proxy all clients count as one: a good signature then lifts the limits
 for everyone, and only slow connections make way.
+
+### Whose a name is
+Everything is stored by a repository's name, and a name can change hands: an
+account is renamed or deleted, someone else takes its name and makes a
+repository of the same name. So GitHub's id of each repository is kept with the
+name it is stored under (`repository_ids`). When an event names a repository
+that is kept under another name, or by a name that another one has:
+
+- every row of the one that had the name is set aside under `<name>#<its id>`,
+  which no repository can be called. Nothing is deleted;
+- what is known of the repository moves to its name of now. So one that its
+  owner renames or moves keeps its history, and one that gets its old name back
+  finds what was set aside. A new one starts with nothing. Only the id counts:
+  without it nothing moves;
+- the mirrors under both names are removed, and fetched again when needed.
+
+An event that says the App has left a repository changes nothing for another
+that has its name since. A late event with an old name moves things back until
+the next one comes.
+
+Rows from before the ids were kept belong to the installation that sent them.
+One that differs starts afresh, even if it is the same owner's who installed the
+App anew just then: better than to show a stranger what isn't theirs. If a name
+changed hands before the ids were kept, and an event of the new owner's
+installation has come since, the old rows can't be told apart.
 
 ### Change Graph
 - Files come from `git ls-tree` of one commit; content from one batched
