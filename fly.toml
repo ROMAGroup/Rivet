@@ -35,7 +35,7 @@ kill_timeout = "30s"
   auto_start_machines = false
   min_machines_running = 1
 
-  # Well over the 256 connections `rivet serve` keeps open. It decides who
+  # Well over the 512 connections `rivet serve` keeps open. It decides who
   # makes way when it is full; with a lower hard limit (25 was once Fly's
   # default) the proxy would hold back whoever comes last, GitHub included.
   # Only one Machine runs, so these start no other and cost nothing.

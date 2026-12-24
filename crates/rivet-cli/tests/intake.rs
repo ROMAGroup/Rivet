@@ -284,8 +284,8 @@ fn a_head_that_never_ends_is_cut_off() {
 #[test]
 fn a_burst_gets_in_when_every_place_is_taken_by_another_address() {
     let s = Server::start("burst", 2, behind_fly());
-    let slow =
-        |i: usize| s.connect(head(&format!("s{i}"), &format!("2001:db8:0:{i:x}::1"), &forged(), 9000).as_bytes());
+    // Each a customer of its own: one gets 64 places at most.
+    let slow = |i: usize| s.connect(head(&format!("s{i}"), &format!("2001:db8:{i:x}::1"), &forged(), 9000).as_bytes());
     let mut held: Vec<TcpStream> = (0..270).map(slow).collect();
     let lost = std::thread::scope(|t| {
         let flood = t.spawn(|| (270..400).map(slow).collect::<Vec<_>>());
@@ -303,6 +303,34 @@ fn a_burst_gets_in_when_every_place_is_taken_by_another_address() {
     });
     assert_eq!((lost, s.stored()), (0, 20));
     assert!(s.healthy());
+}
+
+/// GitHub is known from the moment its first signature is checked, however
+/// long the volume takes to store what was signed. Or the rest of its burst,
+/// still on its way, would be what makes way meanwhile.
+#[test]
+fn a_burst_is_not_closed_while_its_first_delivery_is_stored() {
+    let settled = Duration::from_millis(600); // more than twice what it takes
+    let s = Server::start("storing", 1, IntakeLimits { open: 30, ..behind_fly() });
+    let blocker = rusqlite::Connection::open(s.dir.join("r.db")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let body = vec![b'x'; 2000];
+    let part = |i: usize, n: usize| {
+        s.connect(&[head(&format!("d{i}"), GITHUB, &sign(&body), body.len()).as_bytes(), &body[..n]].concat())
+    };
+    let first = part(0, 2000);
+    let mut rest: Vec<TcpStream> = (1..8).map(|i| part(i, 1000)).collect();
+    std::thread::sleep(settled);
+    let slow = |i: usize| s.connect(head(&format!("s{i}"), &format!("198.51.100.{i}"), &forged(), 9000).as_bytes());
+    let held: Vec<TcpStream> = (0..40).map(slow).collect();
+    std::thread::sleep(settled);
+    for c in &mut rest {
+        let _ = c.write_all(&body[1000..]); // it may be closed
+    }
+    blocker.execute_batch("COMMIT").unwrap();
+    let lost = rest.into_iter().chain([first]).map(answer).filter(|(status, _)| *status != 202).count();
+    assert_eq!((lost, s.stored()), (0, 8));
+    drop(held);
 }
 
 /// A deploy: whoever is still sending when the time to stop is over is cut
@@ -326,4 +354,129 @@ fn a_stop_does_not_wait_for_those_who_never_finish() {
     let ended = s.thread.take().unwrap().join().unwrap();
     assert!(ended.is_ok() && started.elapsed() < Duration::from_secs(20), "{ended:?} {:?}", started.elapsed());
     drop((half_a_head, half_a_body));
+}
+
+/// One address holds as many connections as it can without a word, and opens
+/// others with a perfect head as fast as it can. So does one customer with an
+/// IPv6 /48, from another network each time. GitHub's address is not known yet,
+/// and its delivery takes a moment.
+#[test]
+fn no_flood_from_one_address_costs_a_delivery() {
+    // Few enough seats that a flood this fast can fill them in time.
+    let s = Server::start("one", 2, IntakeLimits { open: 160, ..behind_fly() });
+    let on = AtomicBool::new(true);
+    let keeps = |bytes: &dyn Fn(u16) -> String, most: usize, pause: Duration| {
+        let mut held = std::collections::VecDeque::new();
+        for i in (0..=u16::MAX).cycle().take_while(|_| on.load(Ordering::Relaxed)) {
+            held.push_back(s.connect(bytes(i).as_bytes()));
+            if held.len() > most {
+                held.pop_front();
+            }
+            std::thread::sleep(pause);
+        }
+    };
+    let perfect = |from: &str| head("s", from, &forged(), 9000);
+    let mut statuses = vec![];
+    std::thread::scope(|t| {
+        t.spawn(|| keeps(&|_| "GET /x".into(), 600, Duration::from_millis(1)));
+        t.spawn(|| keeps(&|_| perfect("203.0.113.7"), 60, Duration::from_millis(2)));
+        t.spawn(|| keeps(&|i| perfect(&format!("2001:db8:7:{i:x}::1")), 400, Duration::from_millis(1)));
+        t.spawn(|| keeps(&|_| "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n".into(), 60, Duration::from_millis(5)));
+        let body = vec![b'x'; 2000];
+        for i in 0..10 {
+            std::thread::sleep(Duration::from_millis(300));
+            // Never the same address, or its signature would vouch for it.
+            let from = format!("192.0.2.{i}");
+            let mut c =
+                s.connect(&[head(&format!("d{i}"), &from, &sign(&body), 2000).as_bytes(), &body[..1000]].concat());
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = c.write_all(&body[1000..]); // it may be closed
+            statuses.push(answer(c).0);
+        }
+        on.store(false, Ordering::Relaxed); // before anything may fail, or it never ends
+    });
+    assert_eq!((statuses, s.stored()), (vec![202; 10], 10));
+}
+
+/// The hall has one place, and thirty deliveries come at once, each with its
+/// head. None is closed for the next before somebody looked at it. (The first
+/// may be let in before its head is sent. That is not so in each of three
+/// rounds.)
+#[test]
+fn a_head_that_waits_to_be_read_is_not_closed_for_the_next() {
+    let s = Server::start("unread", 2, IntakeLimits { hall: 1, ..behind_fly() });
+    let body = br#"{"zen":"hi"}"#;
+    let lost: Vec<usize> = (0..3)
+        .map(|round| {
+            let send = |i| {
+                let head = head(&format!("d{round}-{i}"), GITHUB, &sign(body), body.len());
+                s.connect(&[head.as_bytes(), body].concat())
+            };
+            let all: Vec<TcpStream> = (0..30).map(send).collect();
+            all.into_iter().map(answer).filter(|a| a.0 != 202).count()
+        })
+        .collect();
+    assert!(lost.contains(&0), "{lost:?}");
+}
+
+/// Those that send nothing, or half a head, are known for slow as soon as that
+/// is read. Nobody waits until their time is over.
+#[test]
+fn a_hall_full_of_slow_ones_holds_nobody_up() {
+    for half in ["", "POST /webhooks/github HTTP/1.1\r\nHost: "] {
+        let s = Server::start("patient", 2, IntakeLimits { head: Duration::from_secs(60), ..behind_fly() });
+        let _held: Vec<TcpStream> = (0..300).map(|_| s.connect(half.as_bytes())).collect();
+        let at = Instant::now();
+        assert_eq!(s.deliver("d", GITHUB), 202, "{half:?}");
+        assert!(at.elapsed() < Duration::from_secs(8), "{half:?}: {:?}", at.elapsed());
+    }
+}
+
+/// One address fills all the memory it can get, and keeps it. GitHub, not
+/// known yet, sends two of the largest payloads there are at once.
+#[test]
+fn no_memory_one_address_holds_costs_a_large_delivery() {
+    let s = Server::start("large", 2, behind_fly());
+    let full = 25 * 1024 * 1024;
+    let body = vec![b'x'; full];
+    let mut held: Vec<TcpStream> = Vec::new();
+    std::thread::scope(|t| {
+        for i in 0..8 {
+            let mut c = s.connect(head(&format!("s{i}"), "203.0.113.7", &forged(), full).as_bytes());
+            held.push(c.try_clone().unwrap());
+            t.spawn(move || {
+                let _ = c.set_write_timeout(Some(Duration::from_secs(1)));
+                let _ = c.write_all(&vec![b'x'; full - 1]); // never its end
+            });
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        let sent: Vec<_> = (0..2)
+            .map(|i| {
+                let (s, body) = (&s, &body);
+                t.spawn(move || {
+                    let mut c = s.connect(head(&format!("d{i}"), GITHUB, &sign(body), full).as_bytes());
+                    let _ = c.write_all(body);
+                    answer(c).0
+                })
+            })
+            .collect();
+        assert_eq!(sent.into_iter().map(|d| d.join().unwrap()).collect::<Vec<_>>(), [202, 202]);
+    });
+    assert_eq!(s.stored(), 2);
+}
+
+/// A body that waits for a larger one of its client is not slow itself.
+#[test]
+fn waiting_for_another_body_takes_none_of_its_own_time() {
+    let limits = IntakeLimits { held_per_client: 64 * 1024, body_grace: Duration::from_millis(500), ..behind_fly() };
+    let s = Server::start("waits", 2, limits);
+    let (large, small) = (vec![b'x'; 256 * 1024], vec![b'y'; 130 * 1024]);
+    let mut first = s.connect(head("large", GITHUB, &sign(&large), large.len()).as_bytes());
+    first.write_all(&large[..200 * 1024]).unwrap();
+    std::thread::sleep(Duration::from_millis(200)); // it is the larger one
+    let mut second = s.connect(head("small", GITHUB, &sign(&small), small.len()).as_bytes());
+    second.write_all(&small).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    first.write_all(&large[200 * 1024..]).unwrap();
+    assert_eq!((answer(first).0, answer(second).0), (202, 202));
 }

@@ -27,9 +27,12 @@ pub struct ServeConfig {
     pub threads: usize,
 }
 
-/// Connections open at once. Over this, one that has not finished sending
+/// Deliveries coming in at once. Over this, one that has not finished sending
 /// makes way for the next.
 pub const MAX_CONNECTIONS: usize = 256;
+/// Connections beside those: their heads are on the way, or they ask for
+/// something without a body.
+pub const MAX_IN_HALL: usize = 256;
 /// The request line and headers. GitHub's are well under 4 KiB.
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// Bodies held in memory at once, across all connections, counted as the
@@ -73,17 +76,20 @@ pub fn handle(
     headers: &[(String, String)],
     body: &[u8],
 ) -> Answer {
-    handle_with(store, &secret.clone().into(), method, path, headers, body)
+    handle_with(store, &secret.clone().into(), method, path, headers, body, || {})
 }
 
-/// As [`handle`], while the secret is being changed.
-pub fn handle_with(
+/// As [`handle`], while the secret is being changed. Says when a signature is
+/// good, before the delivery is stored: that can take a while, and who sent it
+/// is known now.
+fn handle_with(
     store: &Store,
     secrets: &WebhookSecrets,
     method: &str,
     path: &str,
     headers: &[(String, String)],
     body: &[u8],
+    is_signed: impl FnOnce(),
 ) -> Answer {
     match (method, path) {
         ("GET", "/healthz") => match store.schema_version() {
@@ -113,6 +119,7 @@ pub fn handle_with(
                 // Logged by `Server::bad_signature`, which counts them.
                 Err(_) => return answer(401, "bad signature"),
             }
+            is_signed();
             if form {
                 // The App's other content type. Accepted, it would show as
                 // delivered on GitHub, and nothing in it would ever be read.
@@ -204,13 +211,14 @@ pub fn run_with(
         // The last store answers everything that is not a delivery, so the
         // health check never waits behind one.
         for (store, queue) in stores.into_iter().map(|s| (s, &delivered)).chain([(health_store, &asked)]) {
-            let secrets = &secrets;
+            let (secrets, gate) = (&secrets, &server.gate);
             s.spawn(move || {
                 loop {
                     let job = queue.lock().unwrap_or_else(|p| p.into_inner()).recv();
                     let Ok(job) = job else { break };
                     let r = &job.request;
-                    let a = handle_with(&store, secrets, &r.method, &r.path, &r.headers, &r.body);
+                    let is_signed = || job.conn.into_iter().for_each(|id| gate.good_signature(id, Instant::now()));
+                    let a = handle_with(&store, secrets, &r.method, &r.path, &r.headers, &r.body, is_signed);
                     let _ = job.reply.send(a);
                 }
             });
@@ -226,6 +234,12 @@ pub fn run_with(
         let jobs = Jobs { deliveries, others, readiness };
         while !stop.load(Ordering::Relaxed) {
             server.log_unlogged();
+            // They wait with the system meanwhile, and after 128 the senders
+            // try again.
+            if server.gate.is_behind() {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
             match listener.accept() {
                 Ok((sock, peer)) => {
                     let sock = Arc::new(sock);
@@ -302,6 +316,10 @@ struct Server {
 
 impl Server {
     fn serve_connection(&self, id: u64, sock: &TcpStream, peer: IpAddr, jobs: &Jobs) {
+        let _ = sock.set_nonblocking(true);
+        if sock.peek(&mut [0]).is_err() {
+            self.gate.is_slow(id);
+        }
         let _ = sock.set_nonblocking(false);
         let _ = sock.set_write_timeout(Some(WRITE_TIMEOUT));
         let l = self.gate.limits();
@@ -313,13 +331,7 @@ impl Server {
             Ok(None) | Err(Fail::Gone) => return,
             // Closed for another in the last moment: too late to be answered.
             Ok(Some(_)) if !self.gate.has_sent_all(id) => return,
-            Ok(Some((request, held))) if is_delivery(&request) => {
-                let a = dispatch(&jobs.deliveries, request, held);
-                if matches!(a.status, 200 | 202) {
-                    self.gate.good_signature(id, Instant::now()); // or it would not be stored
-                }
-                a
-            }
+            Ok(Some((request, held))) if is_delivery(&request) => dispatch(&jobs.deliveries, request, held),
             Ok(Some((request, held))) if request.method == "GET" && request.path == "/readyz" => {
                 dispatch(&jobs.readiness, request, held)
             }
@@ -419,6 +431,8 @@ fn is_delivery(r: &Request) -> bool {
 
 struct Job {
     request: Request,
+    /// The connection it came over, by its number at the gate.
+    conn: Option<u64>,
     reply: mpsc::Sender<Answer>,
 }
 
@@ -590,7 +604,11 @@ impl<W: Wire> Reader<'_, W> {
         let end = out.len() + n;
         while out.len() < end {
             let step = (end - out.len()).min(CHARGE_STEP);
+            let asked = Instant::now();
             held.grow(step)?;
+            if let Some(p) = &mut self.pace {
+                p.start += asked.elapsed(); // waiting for others is not slow
+            }
             self.exact(step, out)?;
         }
         Ok(())
@@ -634,6 +652,9 @@ fn read_request<'b, W: Wire>(
         }
         if r.buf.len() > MAX_HEAD_BYTES {
             return Err(bad(431, "headers too large"));
+        }
+        if let (Some((gate, id)), false) = (held.gate, r.buf.is_empty()) {
+            gate.is_slow(id);
         }
         match r.fill() {
             Ok(true) => {}
@@ -751,7 +772,7 @@ fn read_request<'b, W: Wire>(
 /// until then, so bodies waiting for a database thread count too.
 fn dispatch(jobs: &mpsc::Sender<Job>, request: Request, held: Held<'_>) -> Answer {
     let (reply, answered) = mpsc::channel();
-    let a = match jobs.send(Job { request, reply }) {
+    let a = match jobs.send(Job { request, conn: held.gate.map(|(_, id)| id), reply }) {
         Ok(()) => answered.recv().unwrap_or_else(|_| answer(503, "not stored")),
         Err(_) => answer(503, "not stored"),
     };
