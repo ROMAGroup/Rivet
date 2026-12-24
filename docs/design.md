@@ -172,8 +172,9 @@ share, and make way (`intake`):
   seats, just as one address can't.
 - Behind a proxy nobody knows whose a connection is until its head is read. So
   connections wait for that in a hall of 256. When it is full, one that has its
-  answer makes way for the next, else the oldest. GitHub sends its head at once,
-  and is through before 256 others have come. On Fly's smallest processor, which
+  answer makes way for the next, else the oldest, first among those not known to
+  be GitHub's. GitHub sends its head at once, and is through before 256 others
+  have come. On Fly's smallest processor, which
   runs 5 ms in every 80 once it has used up its reserve, connections can come
   faster than they are read. So while the oldest was not read yet, no new one is
   accepted; they wait with the system. Requests without a body stay in the hall,
@@ -202,12 +203,15 @@ share, and make way (`intake`):
 - Nor three addresses or more that fill the 64 MiB for bodies: each has a share
   of its own, so then GitHub's largest payloads (25 MiB) can find no room, and
   more often than without the shares.
+- Nor so many connections at once, on a processor with hardly any time left,
+  that the system's own queue of new ones is full: then nobody gets in.
 - After 20 bad signatures (one is forgotten every 3 seconds) a client's bodies
   are read one at a time, and the bad ones answered `429`. It is not shut
   out: anyone can have GitHub send webhooks here with a wrong secret, from the
   addresses the real ones use.
 - A client that sent a good signature has none of these limits for a day, and
-  makes way last.
+  makes way last: its place in the hall, its seats and its memory go only when
+  no other client has any to give.
 - Ten rejections, and ten connections closed to make room, are logged one by
   one each minute, the rest as a count.
 

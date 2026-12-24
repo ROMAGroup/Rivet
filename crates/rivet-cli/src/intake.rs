@@ -216,7 +216,7 @@ impl Gate {
             self.room_for_client(&mut s, client, None, now)?;
         }
         if s.in_hall().count() >= self.limits.hall {
-            let first = s.leaves_hall().ok_or(Refused::Busy)?;
+            let first = s.leaves_hall(now).ok_or(Refused::Busy)?;
             self.close(&mut s, first, now);
         }
         s.next += 1;
@@ -233,7 +233,7 @@ impl Gate {
     /// nobody is let in until it is read.
     pub(crate) fn is_behind(&self) -> bool {
         let s = self.lock();
-        let next = || s.leaves_hall().and_then(|id| s.conns.get(&id));
+        let next = || s.leaves_hall(Instant::now()).and_then(|id| s.conns.get(&id));
         s.in_hall().count() >= self.limits.hall && next().is_some_and(|c| c.stage == Stage::Head && !c.is_slow)
     }
 
@@ -334,7 +334,7 @@ impl Gate {
         let mut waiting_for = None;
         loop {
             let now = Instant::now();
-            let client = s.conns.get(&id).ok_or(Refused::Closed)?.client;
+            s.conns.get(&id).ok_or(Refused::Closed)?;
             if s.has_its_share(id, n, now, &self.limits) {
                 let left = share_by.saturating_duration_since(now);
                 if left.is_zero() {
@@ -353,16 +353,7 @@ impl Gate {
             waiting_for = waiting_for.filter(|closed| s.closing.contains_key(closed));
             // What others are about to give back may be enough.
             if waiting_for.is_none() && s.closing.values().sum::<usize>() < n {
-                let owner = s.owner(client, now);
-                let mine = s.held_by(owner, now) + n;
-                let slow = |c: &Conn| now.saturating_duration_since(c.since) >= GRACE;
-                let victim = s.takes_most(now, |c| c.client != client && c.held > 0, |c| c.held).filter(|v| {
-                    owner.proven || s.conns.get(v).is_some_and(|c| s.held_by(s.owner(c.client, now), now) > mine)
-                });
-                // Or a slow one of its own, but never for an even slower one.
-                let own = s.conns.iter().filter(|(o, c)| c.client == client && **o < id && c.held > 0 && slow(c));
-                let own = own.filter(|(_, c)| c.stage != Stage::Answering).map(|(id, _)| *id).min();
-                match victim.or(own) {
+                match s.gives_memory(id, n, now) {
                     Some(victim) => {
                         self.close(&mut s, victim, now);
                         waiting_for = Some(victim);
@@ -526,13 +517,15 @@ impl State {
     }
 
     /// Who leaves the hall for the next: the oldest of those that have their
-    /// answer, else the oldest of all.
-    fn leaves_hall(&self) -> Option<u64> {
+    /// answer, else the oldest one of a stranger, else of all.
+    fn leaves_hall(&self, now: Instant) -> Option<u64> {
         let answered = self.in_hall().filter(|(_, c)| c.stage == Stage::Answered).map(|(id, _)| *id).min();
-        answered.or_else(|| self.in_hall().map(|(id, _)| *id).min())
+        let next = || self.in_hall().map(|(id, c)| (self.is_proven(c.client, now), *id)).min().map(|(_, id)| id);
+        answered.or_else(next)
     }
 
-    /// The seat to clear for a newcomer.
+    /// The seat to clear for a newcomer. Those of trusted clients come last,
+    /// after every stranger's: nor do they count when strangers are compared.
     fn makes_way(&self, now: Instant) -> Option<u64> {
         // Nobody waits for one that has its answer.
         let done = self.conns.iter().filter(|(_, c)| c.seated && c.stage == Stage::Answered).map(|(id, _)| *id).min();
@@ -542,14 +535,16 @@ impl State {
         // than the one that was there before them, at least one of them is no
         // such burst, and that one may be a delivery that takes a moment.
         let mut has: HashMap<Owner, usize> = HashMap::new();
-        self.conns.values().filter(|c| c.seated).for_each(|c| *has.entry(self.owner(c.client, now)).or_default() += 1);
+        let owners = self.conns.values().filter(|c| c.seated).map(|c| self.owner(c.client, now));
+        owners.filter(|o| !o.proven).for_each(|o| *has.entry(o).or_default() += 1);
         let mut most: Vec<usize> = has.values().copied().collect();
         most.sort_unstable();
         let second = most.iter().rev().nth(1).copied().unwrap_or(0);
         let old = |c: &Conn| now.saturating_duration_since(c.since) >= SETTLED;
         let settled = |c: &Conn| old(c) && 2 * has[&self.owner(c.client, now)] >= second;
-        let long_here = self.takes_most(now, settled, |_| 1);
-        done.or(long_here).or_else(|| self.of_the_crowd(now)).or_else(|| self.takes_most(now, |_| true, |_| 1))
+        let long_here = || self.takes_most(now, false, settled, |_| 1);
+        let any = |proven| self.takes_most(now, proven, |_| true, |_| 1);
+        done.or_else(long_here).or_else(|| self.of_the_crowd(now)).or_else(|| any(false)).or_else(|| any(true))
     }
 
     /// When all are new and the seats are taken by a crowd of addresses with
@@ -574,27 +569,57 @@ impl State {
     }
 
     /// The connection to close for another: the oldest of the owner whose
-    /// connections (those that `among` picks) add up to most by `weight`.
-    /// Clients that proved nothing come first. One that Rivet is answering
-    /// never makes way, and one of a trusted client not at once.
-    fn takes_most(&self, now: Instant, among: impl Fn(&Conn) -> bool, weight: impl Fn(&Conn) -> usize) -> Option<u64> {
-        let may_go = |proven: bool| {
-            let mut sums: HashMap<Owner, (usize, u64)> = HashMap::new();
-            for (id, c) in &self.conns {
-                let waited = now.saturating_duration_since(c.since) >= GRACE;
-                if !c.seated || c.stage == Stage::Answering || !among(c) {
-                    continue;
-                }
-                let owner = self.owner(c.client, now);
-                if owner.proven != proven || proven && !waited {
-                    continue;
-                }
-                let sum = sums.entry(owner).or_insert((0, *id));
-                *sum = (sum.0 + weight(c), sum.1.min(*id));
+    /// connections (those that `among` picks) add up to most by `weight`,
+    /// among strangers or, if `proven`, among trusted clients. One that Rivet is
+    /// answering never makes way, and one of a trusted client not at once.
+    fn takes_most(
+        &self,
+        now: Instant,
+        proven: bool,
+        among: impl Fn(&Conn) -> bool,
+        weight: impl Fn(&Conn) -> usize,
+    ) -> Option<u64> {
+        let mut sums: HashMap<Owner, (usize, u64)> = HashMap::new();
+        for (id, c) in &self.conns {
+            let waited = now.saturating_duration_since(c.since) >= GRACE;
+            if !c.seated || c.stage == Stage::Answering || proven && !waited {
+                continue;
             }
-            sums.into_values().max_by_key(|(sum, id)| (*sum, std::cmp::Reverse(*id))).map(|(_, id)| id)
+            let owner = self.owner(c.client, now);
+            if owner.proven != proven || !among(c) {
+                continue;
+            }
+            let sum = sums.entry(owner).or_insert((0, *id));
+            *sum = (sum.0 + weight(c), sum.1.min(*id));
+        }
+        sums.into_values().max_by_key(|(sum, id)| (*sum, std::cmp::Reverse(*id))).map(|(_, id)| id)
+    }
+
+    /// Whom to take memory from for `n` bytes more of connection `id`. First
+    /// the stranger that holds most, for a stranger only if that is more than
+    /// its own client would hold. Then a trusted client, for a stranger only
+    /// when no other stranger holds any, one of its own included. Else an older
+    /// one of its own that is slow.
+    fn gives_memory(&self, id: u64, n: usize, now: Instant) -> Option<u64> {
+        let client = self.conns.get(&id)?.client;
+        let owner = self.owner(client, now);
+        let mine = self.held_by(owner, now) + n;
+        let most = |proven| {
+            let victim = self.takes_most(now, proven, |c| c.client != client && c.held > 0, |c| c.held);
+            let holds = |c: &Conn| self.held_by(self.owner(c.client, now), now);
+            victim.filter(|v| owner.proven || self.conns.get(v).is_some_and(|c| holds(c) > mine))
         };
-        may_go(false).or_else(|| may_go(true))
+        // Never for an even slower one of its own.
+        let own = || {
+            let slow = |c: &Conn| c.stage != Stage::Answering && now.saturating_duration_since(c.since) >= GRACE;
+            let own = self.conns.iter().filter(|(o, c)| c.client == client && **o < id && c.held > 0 && slow(c));
+            own.map(|(id, _)| *id).min()
+        };
+        let trusted = || {
+            let strangers = self.conns.iter().any(|(o, c)| *o != id && c.held > 0 && !self.is_proven(c.client, now));
+            most(true).filter(|_| owner.proven || !strangers)
+        };
+        most(false).or_else(trusted).or_else(own)
     }
 }
 
@@ -1313,6 +1338,90 @@ mod tests {
             g.hold(next, 10, take(10)).unwrap();
         });
         assert_eq!(open(&g), [github, next]);
+    }
+
+    /// However slow they are and however many they have, trusted clients lose no
+    /// seat while a stranger has one.
+    #[test]
+    fn a_seat_of_a_trusted_client_goes_after_every_strangers() {
+        let start = Instant::now();
+        let github = ["192.0.2.1", "192.0.2.2", "2001:db8:1::1"];
+        // Strangers with one seat each, with a few, and one with many; long
+        // here, and just come.
+        for (each, after) in
+            [(1, GRACE), (3, GRACE), (12, GRACE), (1, SETTLED), (1, Duration::ZERO), (12, Duration::ZERO)]
+        {
+            let g = Gate::new(IntakeLimits { open: 30, open_per_client: 100, ..IntakeLimits::default() });
+            let slow: Vec<u64> = (0..18).map(|i| comes(&g, github[i % 3], start)).collect();
+            slow[..3].iter().for_each(|id| g.good_signature(*id, start));
+            let come = |from: usize, now| -> Vec<u64> {
+                (from..from + 12).map(|i| comes(&g, &format!("10.0.{}.{}", from / 12, i / each), now)).collect()
+            };
+            let now = start + GRACE;
+            let first = come(0, now);
+            for round in 1..4 {
+                come(round * 12, now + after * u32::try_from(round).unwrap());
+                let left = open(&g);
+                assert!(slow.iter().all(|id| left.contains(id)), "{each} each, {after:?}, round {round}");
+            }
+            assert!(!first.iter().any(|id| open(&g).contains(id)), "the first strangers made way");
+        }
+    }
+
+    /// Nor do they leave the hall before a stranger does.
+    #[test]
+    fn a_trusted_client_leaves_the_hall_last() {
+        let g = Gate::new(IntakeLimits { hall: 6, open_per_client: 100, ..small() });
+        let now = Instant::now();
+        let enter = |who: &str| g.enter(ip(who), None, now).unwrap();
+        let github: Vec<u64> = (0..3).map(|_| enter("192.0.2.1")).collect();
+        g.good_signature(github[0], now);
+        let last: Vec<u64> = (0..20).map(|i| enter(&format!("198.51.100.{i}"))).collect();
+        assert_eq!(open(&g), [&github[..], &last[17..]].concat());
+        // Only one that has its answer goes before a stranger, and when all
+        // are trusted the oldest does.
+        g.is_answered(github[1]);
+        enter("198.51.100.99");
+        assert!(!open(&g).contains(&github[1]));
+        let more: Vec<u64> = (0..5).map(|_| enter("192.0.2.1")).collect();
+        assert_eq!(open(&g), [&[github[2]], &more[..]].concat());
+    }
+
+    /// A stranger takes memory from a trusted client only when no other
+    /// stranger holds any, and not when a slow one of its own can give it.
+    #[test]
+    fn memory_of_a_trusted_client_goes_after_every_strangers() {
+        let g = Gate::new(small());
+        let start = Instant::now();
+        let now = start + GRACE;
+        let hold = |who: &str, held: usize, since: Instant| {
+            let id = comes(&g, who, since);
+            g.lock().conns.get_mut(&id).unwrap().held = held;
+            id
+        };
+        let gives = |id: u64, n: usize| g.lock().gives_memory(id, n, now);
+        let slow = hold("192.0.2.1", 50, start);
+        g.good_signature(slow, start);
+        let asks = hold("198.51.100.1", 0, now);
+        assert_eq!(gives(asks, 60), None, "it would hold more");
+        assert_eq!(gives(asks, 10), Some(slow), "nobody else holds any");
+        let other = hold("198.51.100.2", 5, now);
+        assert_eq!(gives(asks, 10), None, "it would hold more than the other stranger");
+        assert_eq!(gives(asks, 4), Some(other));
+        g.leave(other);
+        let answering = hold("198.51.100.2", 5, now);
+        g.has_sent_all(answering);
+        assert_eq!(gives(asks, 4), None, "that one is about to give its own back");
+        g.leave(answering);
+        let own = hold("198.51.100.1", 5, start);
+        let asks = hold("198.51.100.1", 0, now);
+        assert_eq!(gives(asks, 4), Some(own), "its own slow one first");
+        // One trusted client may take from another, after all strangers.
+        let github = hold("192.0.2.3", 0, now);
+        g.good_signature(github, now);
+        assert_eq!(gives(github, 60), Some(own));
+        g.leave(own);
+        assert_eq!(gives(github, 60), Some(slow));
     }
 
     /// One that waits for others of its client finds out at once that it is
