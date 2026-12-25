@@ -152,6 +152,34 @@ the last one held, with the usual delay, instead of waiting for the lease.
 whoever waits for them (`mirrors.lock`) holds the place of the next in line
 (`mirrors.next`), so neither can go twice in a row.
 
+### Suspended, and back
+GitHub says once that an installation is suspended or uninstalled, or that a
+repository was taken from it. Then Rivet leaves those repositories alone
+(`repositories.active`). It also says only once that a suspension is over, or
+that a repository was selected again, and that can be lost. So Rivet asks:
+- when any event about such a repository comes from that installation, before it
+  is worked on. The event is only the reason to ask, since it may be from
+  before the suspension: GitHub's answer is what counts;
+- at every start, a minute later, with the search for missed pull requests and
+  after the lists of those it can read. For up to 100 repositories: first one of
+  each installation, those paused last first, then another one of each.
+
+The question is a new access token for that repository, which Rivet needs
+anyway if the answer is yes; a token from before the suspension is not used for
+it. A `403` or `404` is for the whole installation, a `422` for this repository,
+and all stays as it was. That answer holds for everything that had arrived
+before it was asked for, so thousands of waiting events, or repositories, are
+one question; the next event that arrives is a reason to ask again. An outage or
+a limit is waited out as usual, and any other error changes nothing. The
+question has 10 seconds, like the list that may follow it, so a delivery can
+wait for both.
+
+A yes takes the place in the event order of the event that led to it: a
+suspension that arrives later still counts. What is uninstalled stays gone: the
+App installed anew is another installation, with a number of its own. Until its
+next event or the next start, a repository that is back is not looked at, and
+`rivet reconcile` refuses it.
+
 ### Time for one change
 What a pull request costs is up to its author, so:
 - All Git processes and the analysis for one event have 5 minutes together,

@@ -211,10 +211,50 @@ impl Store {
             .optional()?)
     }
 
+    /// The installation that could read `repo` until it was suspended or
+    /// uninstalled, or the repository was taken from it. Which of these, and
+    /// whether it is still so, only the provider knows.
+    pub fn paused_installation(&self, repo: &RepoKey) -> Result<Option<u64>> {
+        let sql = "SELECT installation_id FROM repositories WHERE repo = ?1 AND active = 0";
+        Ok(self.conn.query_row(sql, [repo.to_string()], |r| uint(r.get(0)?)).optional()?)
+    }
+
+    /// The repositories that [`Store::paused_installation`] is about, with
+    /// their installations: first one of each, those paused last first, then
+    /// another one of each. `most` at most.
+    pub fn paused_repositories(&self, most: u32) -> Result<Vec<(RepoKey, u64)>> {
+        // `#`: set aside, and without a name.
+        let sql = "SELECT repo, installation_id FROM repositories WHERE active = 0 AND repo NOT LIKE '%#%'
+                   ORDER BY ROW_NUMBER() OVER (PARTITION BY installation_id ORDER BY updated_seq DESC, repo),
+                       updated_seq DESC, repo
+                   LIMIT ?1";
+        let mut q = self.conn.prepare(sql)?;
+        let rows = q.query_map([most], |r| Ok((r.get::<_, String>(0)?, uint(r.get(1)?)?)))?;
+        rows.map(|row| {
+            let (name, id) = row?;
+            Ok((RepoKey::parse(&name).map_err(|e| StoreError::Corrupt(e.to_string()))?, id))
+        })
+        .collect()
+    }
+
+    /// Notes that the provider said, when asked, that this installation can
+    /// read `repo` again. `seq`: the event that was the reason to ask. What
+    /// arrived after that one still counts, and nothing from before.
+    pub fn resume_repository(&self, repo: &RepoKey, installation_id: u64, seq: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE repositories SET active = 1, updated_seq = MAX(updated_seq, ?3)
+             WHERE repo = ?1 AND installation_id = ?2 AND active = 0",
+            params![repo.to_string(), int(installation_id)?, seq],
+        )?;
+        Ok(())
+    }
+
     /// The repositories the App can read, those with the latest changes
     /// first; `most` at most.
     pub fn repositories(&self, most: u32) -> Result<Vec<RepoKey>> {
-        let sql = "SELECT repo FROM repositories r WHERE active = 1
+        // `#`: set aside, and without a name. One of those must not keep all
+        // others from being found.
+        let sql = "SELECT repo FROM repositories r WHERE active = 1 AND repo NOT LIKE '%#%'
                    ORDER BY (SELECT MAX(updated_at_ms) FROM change_requests c WHERE c.repo = r.repo) DESC NULLS LAST, repo
                    LIMIT ?1";
         let mut q = self.conn.prepare(sql)?;
@@ -417,6 +457,51 @@ mod tests {
         assert_eq!(store.installation_for(&repo()).unwrap(), None, "its own late event revives nothing");
         store.note_repository(&repo(), 12, 10).unwrap();
         assert_eq!(store.installation_for(&repo()).unwrap(), Some(12));
+    }
+
+    #[test]
+    fn a_repository_resumes_only_for_the_installation_that_was_asked_about() {
+        let store = Store::open_in_memory().unwrap();
+        let change =
+            |id, removed| InstallationChange { installation_id: id, added: vec![], removed, uninstalled: false };
+        let paused = |s: &Store| (s.installation_for(&repo()).unwrap(), s.paused_installation(&repo()).unwrap());
+        assert_eq!(paused(&store), (None, None));
+        store.apply_installation(&change(4, vec![repo()]), 10).unwrap();
+        assert_eq!(paused(&store), (None, Some(4)));
+        store.resume_repository(&repo(), 9, 11).unwrap();
+        assert_eq!(paused(&store), (None, Some(4)), "another one's answer");
+        // Asked because of an old event: what came before the last that is
+        // known stays too old.
+        store.resume_repository(&repo(), 4, 5).unwrap();
+        assert_eq!(paused(&store), (Some(4), None));
+        store.apply_installation(&change(4, vec![repo()]), 7).unwrap();
+        assert_eq!(paused(&store), (Some(4), None));
+        // Because of a new one: so does what came before that.
+        store.apply_installation(&change(4, vec![repo()]), 12).unwrap();
+        store.resume_repository(&repo(), 4, 20).unwrap();
+        store.apply_installation(&change(4, vec![repo()]), 15).unwrap();
+        assert_eq!(paused(&store), (Some(4), None));
+        store.apply_installation(&change(4, vec![repo()]), 21).unwrap();
+        assert_eq!(paused(&store), (None, Some(4)));
+    }
+
+    #[test]
+    fn paused_repositories_come_one_of_each_installation_first() {
+        let store = Store::open_in_memory().unwrap();
+        let key = |name: &str| RepoKey::parse(&format!("github:o/{name}")).unwrap();
+        for (seq, id, names) in [(1, 4, ["a", "b"]), (2, 5, ["c", "d"])] {
+            let removed = names.map(key).to_vec();
+            let gone = InstallationChange { installation_id: id, added: vec![], removed, uninstalled: true };
+            store.apply_installation(&gone, seq).unwrap();
+        }
+        store.note_repository(&key("read"), 6, 3).unwrap();
+        // One whose name another repository has by now.
+        store.conn.execute("INSERT INTO repositories VALUES ('github:o/a#7', 7, 0, 4)", []).unwrap();
+        store.conn.execute("INSERT INTO repositories VALUES ('github:o/read#8', 8, 1, 5)", []).unwrap();
+        assert_eq!(store.repositories(9).unwrap(), [key("read")]);
+        let all = [("c", 5), ("a", 4), ("d", 5), ("b", 4)].map(|(name, id)| (key(name), id));
+        assert_eq!(store.paused_repositories(9).unwrap(), all);
+        assert_eq!(store.paused_repositories(2).unwrap(), all[..2]);
     }
 
     #[test]
