@@ -1,6 +1,6 @@
 //! Change requests, repositories and passports.
 
-use crate::{AT_ONCE, Result, Store, StoreError, int, uint};
+use crate::{AT_ONCE, CATCH_UP, Result, Store, StoreError, int, uint};
 use rivet_core::event::InstallationChange;
 use rivet_core::passport::ChangePassport;
 use rivet_core::{ChangeRequestState, ChangeRequestStatus, RepoKey};
@@ -248,21 +248,31 @@ impl Store {
         Ok(())
     }
 
-    /// The repositories the App can read: first one of each installation, those
-    /// with the latest changes first, then another one of each. So no owner
-    /// takes the first places from the others.
+    /// The repositories the App can read: first one of each installation, with
+    /// its latest changes, then another one of each. Of those the installations
+    /// first that were looked at longest ago ([`crate::look_id`]), or never. So no
+    /// owner takes the first places from the others, at one start or at each.
     pub fn repositories(&self) -> Result<Vec<RepoKey>> {
         // `#`: set aside, and without a name. One of those must not keep all
         // others from being found.
         let sql = "WITH named AS (
                        SELECT repo, installation_id AS whose,
                            (SELECT MAX(updated_at_ms) FROM change_requests c WHERE c.repo = r.repo) AS changed
-                       FROM repositories r WHERE active = 1 AND repo NOT LIKE '%#%')
-                   SELECT repo FROM named
+                       FROM repositories r WHERE active = 1 AND repo NOT LIKE '%#%'),
+                   looks AS (
+                       SELECT substr(delivery_id, 10, instr(delivery_id, '@') - 10) AS repo, MAX(received_at_ms) AS at
+                       FROM events
+                       WHERE provider = 'github' AND delivery_id > 'catch-up:' AND delivery_id < 'catch-up;'
+                           AND kind = ?1
+                       GROUP BY 1),
+                   looked AS (
+                       SELECT named.*, MAX(looks.at) OVER (PARTITION BY whose) AS at
+                       FROM named LEFT JOIN looks USING (repo))
+                   SELECT repo FROM looked
                    ORDER BY ROW_NUMBER() OVER (PARTITION BY whose ORDER BY changed DESC NULLS LAST, repo),
-                       changed DESC NULLS LAST, repo";
+                       at NULLS FIRST, changed DESC NULLS LAST, repo";
         let mut q = self.conn.prepare(sql)?;
-        let names = q.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let names = q.query_map([CATCH_UP], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         names.iter().map(|n| RepoKey::parse(n).map_err(|e| StoreError::Corrupt(e.to_string()))).collect()
     }
 
@@ -394,6 +404,49 @@ mod tests {
         store.apply_change_request(&change, Some(6), 6).unwrap();
         let all = ["old", "x", "quiet", "new", "quiet2", "none"].map(key);
         assert_eq!(store.repositories().unwrap(), all);
+    }
+
+    /// With more installations than places the same ones would have them at
+    /// every start.
+    #[test]
+    fn who_was_looked_at_longest_ago_comes_first() {
+        let store = Store::open_in_memory().unwrap();
+        let key = |name: &str| RepoKey::new(Provider::Github, "o", name).unwrap();
+        for (name, id) in [("a", 1), ("a2", 1), ("b", 2), ("c", 3)] {
+            store.note_repository(&key(name), id, 1).unwrap();
+        }
+        let looked = |name: &str, at: i64| {
+            let (delivery_id, provider) = (crate::look_id(&key(name), at), Provider::Github);
+            let ev = crate::NewEvent {
+                provider,
+                delivery_id: &delivery_id,
+                kind: CATCH_UP,
+                payload: b"{}",
+                received_at_ms: at,
+            };
+            store.append_event(&ev).unwrap();
+        };
+        assert_eq!(store.repositories().unwrap(), ["a", "b", "c", "a2"].map(key));
+        looked("a", 5);
+        assert_eq!(store.repositories().unwrap(), ["b", "c", "a", "a2"].map(key));
+        // By its last one, whichever of its repositories that was.
+        looked("b", 6);
+        looked("c", 7);
+        looked("a2", 8);
+        assert_eq!(store.repositories().unwrap(), ["b", "c", "a", "a2"].map(key));
+        looked("b", 9);
+        assert_eq!(store.repositories().unwrap(), ["c", "a", "b", "a2"].map(key));
+        // One found by a look is none itself.
+        let found = format!("catch-up:{}#1@2", key("c"));
+        let ev = crate::NewEvent {
+            provider: Provider::Github,
+            delivery_id: &found,
+            kind: CATCH_UP,
+            payload: b"{}",
+            received_at_ms: 99,
+        };
+        store.append_event(&ev).unwrap();
+        assert_eq!(store.repositories().unwrap(), ["c", "a", "b", "a2"].map(key));
     }
 
     #[test]

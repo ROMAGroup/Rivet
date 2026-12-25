@@ -103,9 +103,9 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    sends `pull_request` `synchronize`, which re-analyses it.
 10. GitHub does not send a delivery again that found nobody. So a minute after
    the worker starts, it lists the open pull requests of up to 200
-   repositories: first one of each installation, those with the latest changes
-   first, then another one of each. When there are more, a quarter of the
-   places goes to others at each start. It works on each that is new, changed
+   repositories: first one of each installation, with its latest changes, then
+   another one of each. Installations that were looked at longest ago go first.
+   When there are more, a quarter of the places goes to others at each start. It works on each that is new, changed
    or without a passport (`rivet.catch_up` events, which wait and retry like
    any other). A delivery always goes before them, so it waits for one of them
    at most, and only when it comes while that is being worked on. A list takes
@@ -125,8 +125,8 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    holds up nobody else. All paused installations (below) count as one here. A
    pull request that is stored as open and is not on the list may be closed,
    or the list was cut short: GitHub is asked about each, at one start up to
-   300 of a repository and 1,000 of an installation (`rivet.catch_up_ask`),
-   and what it says is stored. Each start begins with another repository, and
+   300 of a repository, 1,000 of an installation and 5,000 in all
+   (`rivet.catch_up_ask`), and what it says is stored. Each start begins with another repository, and
    elsewhere in a longer row. Without an answer it stays as it was until the
    next start. `rivet reconcile` lists all of them, and does the same at once,
    for one repository. Neither finds a missed CI result: the next event about

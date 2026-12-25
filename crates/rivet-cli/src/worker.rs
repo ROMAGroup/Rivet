@@ -26,7 +26,7 @@ use rivet_passport::{
 use rivet_store::Store;
 use rivet_store::{
     ApplyOutcome, CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER, Claim, ClaimedEvent, FailOutcome, Lease, NameChange,
-    NewEvent, OwnWaiting, Queue, RetryPolicy, SeenRepository, StoreError,
+    NewEvent, OwnWaiting, Queue, RetryPolicy, SeenRepository, StoreError, look_id,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -209,7 +209,7 @@ pub struct Shift {
     /// Heads of change requests that took too long once.
     slow: Mutex<HashSet<String>>,
     /// How many change requests of each installation this start has asked
-    /// about, of [`ASKED_IN_A_START`].
+    /// about, of [`ASKED_OF_AN_INSTALLATION`] and [`ASKED_IN_A_START`].
     asked: Mutex<HashMap<u64, usize>>,
     /// When GitHub was asked last about what it said a repository or an
     /// installation has no access to.
@@ -1262,7 +1262,9 @@ const LONG_AGO: Duration = Duration::from_secs(60 * 60);
 /// another repository, and elsewhere in each: else the same ones are left out
 /// every time.
 const ASKED_OF_ONE: usize = 300;
-const ASKED_IN_A_START: usize = 1000;
+const ASKED_OF_AN_INSTALLATION: usize = 1000;
+/// And of all together: they are asked one at a time, with rests.
+const ASKED_IN_A_START: usize = 5000;
 
 /// Whether Rivet planned an event itself, to look for what it missed.
 fn is_own(kind: &str) -> bool {
@@ -1316,7 +1318,7 @@ pub fn plan_catch_up(store: &Store, cfg: &WorkerConfig) -> Result<usize> {
         let payload = serde_json::to_vec(&look)?;
         // A worker that starts over and over plans it once.
         if !waiting.contains(&payload) {
-            let delivery_id = format!("catch-up:{repo}@{now}");
+            let delivery_id = look_id(&repo, now);
             let ev = NewEvent {
                 provider: Provider::Github,
                 delivery_id: &delivery_id,
@@ -1436,19 +1438,25 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
     }
     let mut gone = not_listed(store, &repo, &now)?;
     let mut all_asked = lock(&cfg.shift.asked);
-    let asked = all_asked.entry(installation).or_default();
-    let room = ASKED_IN_A_START.saturating_sub(*asked).min(ASKED_OF_ONE);
+    let room = room_to_ask(&all_asked, installation);
     if gone.len() > room {
         begin_elsewhere(&mut gone, ev.received_at_ms);
         gone.truncate(room);
     }
-    *asked += gone.len();
+    *all_asked.entry(installation).or_default() += gone.len();
     drop(all_asked);
     for number in &gone {
         plan(CATCH_UP_ASK, &format!("{number}?"), Some(*number), None)?;
     }
     let asks = if gone.is_empty() { String::new() } else { format!(", {} to ask about", gone.len()) };
     Ok(format!("{} open, {missed} missed{asks}", now.len()))
+}
+
+/// How many of its next repository may still be asked about for `installation`.
+fn room_to_ask(asked: &HashMap<u64, usize>, installation: u64) -> usize {
+    let of_all = ASKED_IN_A_START.saturating_sub(asked.values().sum());
+    let own = asked.get(&installation).copied().unwrap_or(0);
+    ASKED_OF_AN_INSTALLATION.saturating_sub(own).min(ASKED_OF_ONE).min(of_all)
 }
 
 /// In place of a delivery's number, for what GitHub says of one that is not
@@ -1530,6 +1538,20 @@ mod tests {
         (0..=last).for_each(|id| shift.has_no_access(Who::Installation(id), 5));
         assert!(lock(&shift.no_access).len() <= NO_ACCESS_REMEMBERED);
         assert!(shift.had_no_access(&[Who::Installation(last)], 5));
+    }
+
+    #[test]
+    fn a_start_asks_about_so_many_of_each_and_of_all() {
+        let mut asked = HashMap::new();
+        assert_eq!(room_to_ask(&asked, 1), 300);
+        asked.insert(1, 900);
+        assert_eq!((room_to_ask(&asked, 1), room_to_ask(&asked, 2)), (100, 300));
+        asked.extend((2..=4).map(|id| (id, 1000)));
+        assert_eq!((room_to_ask(&asked, 4), room_to_ask(&asked, 5)), (0, 300));
+        asked.insert(5, 900);
+        assert_eq!((room_to_ask(&asked, 1), room_to_ask(&asked, 6)), (100, 200));
+        asked.insert(6, 200);
+        assert_eq!((room_to_ask(&asked, 1), room_to_ask(&asked, 7)), (0, 0));
     }
 
     /// The first ones at every start, and each of the others at one of them.

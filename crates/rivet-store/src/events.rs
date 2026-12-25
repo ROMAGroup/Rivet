@@ -7,7 +7,7 @@
 //! for an operator to look at; nothing is dropped silently.
 
 use crate::{Result, Store, StoreError};
-use rivet_core::Provider;
+use rivet_core::{Provider, RepoKey};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -15,6 +15,12 @@ use std::collections::HashSet;
 /// The kind of the events that Rivet plans itself, to look for what it was
 /// never told. Any delivery goes before them, whatever came first.
 pub const CATCH_UP: &str = "rivet.catch_up";
+
+/// The id of the one that looks through a repository, planned `at_ms`. It
+/// stays when the event is over, and says when that was.
+pub fn look_id(repo: &RepoKey, at_ms: i64) -> String {
+    format!("catch-up:{repo}@{at_ms}")
+}
 
 /// As [`CATCH_UP`], to ask what became of one. A name of its own, as an older
 /// Rivet (after a rollback) would list the whole repository for each.
