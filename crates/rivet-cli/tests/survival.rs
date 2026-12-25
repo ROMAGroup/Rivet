@@ -40,6 +40,8 @@ struct TestForge {
     away: Cell<Option<Outage>>,
     /// The open pull requests, or the status that asking for them gets.
     open: RefCell<Result<Vec<ChangeRequestState>, u16>>,
+    /// What GitHub says when asked about one of them. It knows no other.
+    became: RefCell<Vec<ChangeRequestState>>,
     /// How long that takes.
     open_takes: Cell<Duration>,
     /// The repository it fails for, whatever `open` says.
@@ -97,6 +99,15 @@ impl Forge for TestForge {
             })
             .map(|all| all.iter().filter(|c| c.repo == *repo).cloned().collect())
     }
+    fn change(&self, installation: u64, repo: &RepoKey, number: u64, most: Duration) -> Result<ChangeRequestState> {
+        self.note("(one)");
+        assert!(installation == 1 && most <= Duration::from_secs(10), "a push may wait for it");
+        if let Some(Outage { seconds, .. }) = self.away.get() {
+            return Err(status(503, seconds));
+        }
+        let all = self.became.borrow();
+        all.iter().find(|c| c.repo == *repo && c.number == number).cloned().ok_or_else(|| status(404, None))
+    }
     fn outage(&self) -> Option<Outage> {
         self.note("(itself)");
         self.away.get()
@@ -127,6 +138,7 @@ impl Setup {
             publish: RefCell::new(Box::new(publish)),
             away: Cell::new(None),
             open: RefCell::new(Ok(Vec::new())),
+            became: RefCell::default(),
             open_takes: Cell::default(),
             open_fails: Cell::default(),
         };
@@ -660,14 +672,15 @@ fn mute_tls_host(dir: &Path) -> (Running, u16) {
     (child, port)
 }
 
-/// The real `rivet worker`, whose GitHub hands out tokens and lists one
-/// open pull request, and whose Git host never answers.
+/// The real `rivet worker`, whose GitHub hands out tokens, lists one open
+/// pull request, says that number 2 was merged and knows no other, and whose
+/// Git host never answers.
 #[cfg(unix)]
 struct Worker {
     dir: PathBuf,
     api: String,
     git: u16,
-    /// Head and base of the pull request.
+    /// Head and base of the pull requests.
     head: Arc<Mutex<String>>,
 }
 
@@ -683,14 +696,21 @@ impl Worker {
         let h = head.clone();
         std::thread::spawn(move || {
             for req in api.incoming_requests() {
-                let answer = if req.url().contains("/pulls?") {
-                    let side = |name: &str| serde_json::json!({ "ref": name, "sha": *h.lock().unwrap() });
-                    serde_json::json!([{ "number": 1, "title": "t", "state": "open",
-                        "updated_at": "2026-12-13T10:00:00Z", "base": side("main"), "head": side("f") }])
+                let side = |name: &str| serde_json::json!({ "ref": name, "sha": *h.lock().unwrap() });
+                let (code, answer) = if req.url().contains("/pulls?") {
+                    let one = serde_json::json!([{ "number": 1, "title": "t", "state": "open",
+                        "updated_at": "2026-12-13T10:00:00Z", "base": side("main"), "head": side("f") }]);
+                    (200, one)
+                } else if req.url().ends_with("/repos/roma/a/pulls/2") {
+                    let two = serde_json::json!({ "number": 2, "title": "t", "state": "closed", "merged": true,
+                        "updated_at": "2026-12-13T10:00:00Z", "base": side("main"), "head": side("f") });
+                    (200, two)
+                } else if req.url().contains("/pulls/") {
+                    (404, serde_json::json!({ "message": "Not Found" }))
                 } else {
-                    serde_json::json!({ "token": "ghs_x", "expires_at": "2999-01-01T00:00:00Z" })
+                    (201, serde_json::json!({ "token": "ghs_x", "expires_at": "2999-01-01T00:00:00Z" }))
                 };
-                let _ = req.respond(tiny_http::Response::from_string(answer.to_string()).with_status_code(201));
+                let _ = req.respond(tiny_http::Response::from_string(answer.to_string()).with_status_code(code));
             }
         });
         Worker { dir, api: base, git: silent_host(), head }
@@ -899,6 +919,34 @@ fn reconcile_gets_its_turn_beside_a_busy_worker() {
     assert!(store.passport(&repo("a"), 1, &head).unwrap().is_some());
 }
 
+/// Nor does a list say why something is not on it. The answer about one can
+/// be missing without the others going unasked.
+#[test]
+#[cfg(unix)]
+fn reconcile_asks_what_became_of_what_is_not_listed() {
+    let w = Worker::new("closed");
+    let store = Store::open(&w.db()).unwrap();
+    store.note_repository(&repo("a"), 1, 1).unwrap();
+    let remote = TestRepo::new("closed-src");
+    let head = remote.commit(&[("a.rs", "fn a() {}\n")], "a");
+    let mirrors = WorkerConfig::new(w.dir.join("repos")).mirrors();
+    mirrors.fetch(&repo("a"), &remote.path().display().to_string(), &[&head], None).unwrap();
+    *w.head.lock().unwrap() = head.clone();
+    // Number 2 was merged within the second of the last that Rivet heard.
+    let at = 1_797_156_000_000; // 2026-12-13T10:00:00Z
+    for number in [2, 3] {
+        store.apply_change_request(&open_change("a", number, &head, at), Some(1), 5).unwrap();
+    }
+    let mut cmd = w.run("reconcile", &["--no-publish", "--repo", "github:roma/a"]);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let status = |n| store.change_request(&repo("a"), n).unwrap().unwrap().status;
+    assert_eq!((status(1), status(2)), (ChangeRequestStatus::Open, ChangeRequestStatus::Merged));
+    assert_eq!(status(3), ChangeRequestStatus::Open, "nobody said that it is closed");
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(said.contains("1 open, 2 updated") && said.contains("#3 left as it was"), "{said}");
+}
+
 /// How long ago a file was changed.
 fn age(file: &Path) -> Duration {
     std::fs::metadata(file).unwrap().modified().unwrap().elapsed().unwrap_or_default()
@@ -1089,6 +1137,44 @@ fn a_start_finds_what_was_missed_before_it() {
     assert_eq!(plan_catch_up(&s.store, &s.cfg).unwrap(), 1);
     s.until(MINUTE * 2, |_| false);
     assert_eq!((s.forge.times("(open)"), s.forge.times("a")), (2, published + 2));
+}
+
+/// A pull request that was closed meanwhile is on no list, but nor is one
+/// that a list had no time for. So GitHub is asked about each.
+#[test]
+fn a_start_finds_what_was_closed_before_it() {
+    let mut s = Setup::new("closed", |_| Ok(()));
+    s.by_hand();
+    for id in ["d1", "d2", "d3", "d4", "d5"] {
+        s.arrives(id, "a"); // its number
+        s.until(HOUR, |s| s.is_done(id));
+    }
+    let known = |s: &Setup, n: u64| s.store.change_request(&repo("a"), n).unwrap().unwrap();
+    let pushed = s.remote.commit(&[("a.rs", "fn a() {}\nfn b() {}\n")], "b");
+    let later =
+        |s: &Setup, n: u64| ChangeRequestState { updated_at_ms: known(s, n).updated_at_ms + 1000, ..known(s, n) };
+    *s.forge.open.borrow_mut() = Ok(vec![known(&s, 3)]);
+    *s.forge.became.borrow_mut() = vec![
+        ChangeRequestState { status: ChangeRequestStatus::Merged, ..later(&s, 1) },
+        // Within the second of the last that Rivet heard.
+        ChangeRequestState { status: ChangeRequestStatus::Closed, ..known(&s, 2) },
+        ChangeRequestState { head_sha: pushed.clone(), ..later(&s, 4) },
+    ];
+    let published = s.forge.times("a");
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    // GitHub goes away between the list and the questions.
+    s.until(MINUTE * 2, |s| s.forge.times("(open)") > 0);
+    s.forge.away.set(Some(Outage { seconds: None, whose: Whose::Everyone }));
+    s.until(MINUTE * 10, |_| false);
+    assert_eq!(s.store.open_change_requests(&repo("a")).unwrap().len(), 5, "no answer is no yes");
+    s.forge.away.set(None);
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    let open: Vec<u64> = s.store.open_change_requests(&repo("a")).unwrap().iter().map(|c| c.number).collect();
+    assert_eq!(open, [3, 4, 5], "nobody said that number 5 is closed");
+    assert_eq!((known(&s, 1).status, known(&s, 2).status), (ChangeRequestStatus::Merged, ChangeRequestStatus::Closed));
+    assert!(s.store.passport(&repo("a"), 4, &pushed).unwrap().is_some());
+    assert_eq!(s.forge.times("a"), published + 1, "only for number 4 there is something new");
+    assert_eq!((s.forge.times("(open)"), s.store.queue_counts().unwrap().dead), (1, 0));
 }
 
 /// What a webhook said since is newer than the list, also when it comes

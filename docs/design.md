@@ -112,9 +112,11 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    worker's time, and rest together, for longer each time, while GitHub fails at
    them; after an hour a list that still fails is given up. Between two pull
    requests found this way are 8 seconds, since GitHub takes 500 new results an
-   hour. `rivet reconcile` lists all of them, and does the same at once, for one
-   repository. Neither finds a missed CI result, or that a pull request was
-   closed: the next event about it does.
+   hour. A pull request that is stored as open and is not on the list may be
+   closed, or the list was cut short: GitHub is asked about each, and what it
+   says is stored. Without an answer it stays as it was. `rivet reconcile` lists
+   all of them, and does the same at once, for one repository. Neither finds a
+   missed CI result: the next event about it does.
 
 ### What does not use an attempt
 - **GitHub is away.** A network error, a 5xx, or a 403 or 429 that is a rate

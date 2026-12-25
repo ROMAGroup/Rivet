@@ -51,6 +51,11 @@ pub trait Forge {
     fn open_changes(&self, _installation: u64, _repo: &RepoKey, _most: Duration) -> Result<Vec<ChangeRequestState>> {
         Ok(Vec::new())
     }
+    /// One change request as it is now, open or not, asked for at most that
+    /// long.
+    fn change(&self, _installation: u64, repo: &RepoKey, number: u64, _most: Duration) -> Result<ChangeRequestState> {
+        anyhow::bail!("nobody to ask about {repo}#{number}")
+    }
     /// What is wrong with the forge as a whole, asked in a way that has to
     /// do with no repository. `None` when it answers.
     fn outage(&self) -> Option<Outage> {
@@ -96,6 +101,10 @@ impl Forge for GithubForge {
 
     fn open_changes(&self, installation: u64, repo: &RepoKey, most: Duration) -> Result<Vec<ChangeRequestState>> {
         Ok(self.client.latest_pull_requests(installation, repo, most)?)
+    }
+
+    fn change(&self, installation: u64, repo: &RepoKey, number: u64, most: Duration) -> Result<ChangeRequestState> {
+        Ok(self.client.pull_request(installation, repo, number, most)?)
     }
 
     fn outage(&self) -> Option<Outage> {
@@ -1101,6 +1110,9 @@ const BETWEEN_FOUND: Duration = Duration::from_secs(8);
 struct CatchUp {
     repository: Named,
     installation: Numbered,
+    /// To ask what became of this one: it was open, and is not on the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unlisted: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     change: Option<ChangeRequestState>,
 }
@@ -1128,7 +1140,8 @@ pub fn plan_catch_up(store: &Store, cfg: &WorkerConfig) -> Result<usize> {
     for repo in store.repositories(CATCH_UP_MOST)? {
         let Some(id) = store.installation_for(&repo)? else { continue };
         let full_name = repo.full_name();
-        let look = CatchUp { repository: Named { full_name }, installation: Numbered { id }, change: None };
+        let look =
+            CatchUp { repository: Named { full_name }, installation: Numbered { id }, unlisted: None, change: None };
         let payload = serde_json::to_vec(&look)?;
         // A worker that starts over and over plans it once.
         if !waiting.contains(&payload) {
@@ -1147,7 +1160,8 @@ pub fn plan_catch_up(store: &Store, cfg: &WorkerConfig) -> Result<usize> {
     Ok(planned)
 }
 
-/// Whether a [`CATCH_UP`] event asks what is open, instead of naming one.
+/// Whether a [`CATCH_UP`] event only asks GitHub something: what is open, or
+/// what became of one.
 fn is_look_through(payload: &[u8]) -> bool {
     serde_json::from_slice::<CatchUp>(payload).is_ok_and(|c| c.change.is_none())
 }
@@ -1155,7 +1169,7 @@ fn is_look_through(payload: &[u8]) -> bool {
 /// Every change request found gets an event of its own: with that, each has
 /// its own time, attempts and place in the queue.
 fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<String> {
-    let CatchUp { repository, change, .. } = serde_json::from_slice(&ev.payload)?;
+    let CatchUp { repository, unlisted, change, .. } = serde_json::from_slice(&ev.payload)?;
     if let Some(state) = change {
         // Sequence 0: a webhook with the same timestamp wins the tie.
         store.apply_change_request(&state, None, 0)?;
@@ -1169,14 +1183,34 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
     let Some(installation) = store.installation_for(&repo)? else {
         return Ok("nothing to catch up with: the App has left".into());
     };
-    let open = match forge.open_changes(installation, &repo, CATCH_UP_LIST) {
+    let now = match unlisted {
+        None => forge.open_changes(installation, &repo, CATCH_UP_LIST),
+        Some(number) => forge.change(installation, &repo, number, CATCH_UP_LIST).map(|state| vec![state]),
+    };
+    let now = match now {
         // The App may have left without a word, too.
         Err(e) if outage_of(&e).is_none() => return Ok(format!("could not catch up: {e:#}")),
-        open => open?,
+        now => now?,
     };
     cfg.shift.answered.store(true, Ordering::Relaxed);
+    let plan = |what: &str, unlisted, change| {
+        let repository = Named { full_name: repository.full_name.clone() };
+        let next = CatchUp { repository, installation: Numbered { id: installation }, unlisted, change };
+        store.append_event(&NewEvent {
+            provider: Provider::Github,
+            delivery_id: &format!("catch-up:{repo}#{what}@{}", ev.seq),
+            kind: CATCH_UP,
+            payload: &serde_json::to_vec(&next)?,
+            received_at_ms: ev.received_at_ms,
+        })?;
+        anyhow::Ok(())
+    };
     let mut missed = 0;
-    for state in &open {
+    for state in &now {
+        if state.status != ChangeRequestStatus::Open {
+            store.apply_change_request(state, None, CLOSED)?;
+            return Ok(format!("#{} is {}", state.number, state.status.as_str()));
+        }
         let known = store.change_request(&repo, state.number)?;
         let same = known.is_some_and(|k| {
             let open = k.status == ChangeRequestStatus::Open; // or it was opened again since
@@ -1186,23 +1220,35 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
         if same && store.passport(&repo, state.number, &state.head_sha)?.is_some() {
             continue;
         }
-        let repository = Named { full_name: repository.full_name.clone() };
-        let found = CatchUp { repository, installation: Numbered { id: installation }, change: Some(state.clone()) };
-        let ev = NewEvent {
-            provider: Provider::Github,
-            delivery_id: &format!("catch-up:{repo}#{}@{}", state.number, ev.seq),
-            kind: CATCH_UP,
-            payload: &serde_json::to_vec(&found)?,
-            received_at_ms: ev.received_at_ms,
-        };
-        store.append_event(&ev)?;
+        plan(&state.number.to_string(), None, Some(state.clone()))?;
         missed += 1;
     }
-    Ok(format!("{} open, {missed} missed", open.len()))
+    if unlisted.is_some() {
+        return Ok(format!("still open, {missed} missed"));
+    }
+    let gone = not_listed(store, &repo, &now)?;
+    for number in &gone {
+        plan(&format!("{number}?"), Some(*number), None)?;
+    }
+    let asks = if gone.is_empty() { String::new() } else { format!(", {} to ask about", gone.len()) };
+    Ok(format!("{} open, {missed} missed{asks}", now.len()))
+}
+
+/// In place of a delivery's number, for what GitHub says of one that is not
+/// open any more: the last there is about it, also within the same second.
+const CLOSED: i64 = i64::MAX;
+
+/// The change requests stored as open that a list of the open ones lacks.
+/// They may be closed, or the list was cut short: only GitHub knows.
+fn not_listed(store: &Store, repo: &RepoKey, listed: &[ChangeRequestState]) -> Result<Vec<u64>> {
+    let listed: HashSet<u64> = listed.iter().map(|c| c.number).collect();
+    let open = store.open_change_requests(repo)?;
+    Ok(open.into_iter().map(|c| c.number).filter(|n| !listed.contains(n)).collect())
 }
 
 /// Re-reads every open pull request from GitHub and applies any that are
-/// newer than what is stored, then analyses heads without a passport.
+/// newer than what is stored, then analyses heads without a passport. Asks
+/// about each that is stored as open and that GitHub does not list.
 /// Catches up after missed or failed webhook deliveries.
 pub fn reconcile(
     store: &Store,
@@ -1215,9 +1261,10 @@ pub fn reconcile(
     let token = client.installation_token(installation, repo)?;
     let open = client.open_pull_requests(&token, repo)?;
     let (mut applied, mut analysed) = (0, 0);
-    for state in &open {
+    let mut catch_up = |state: &ChangeRequestState| -> Result<()> {
         // Sequence 0: a webhook with the same timestamp wins the tie.
-        if store.apply_change_request(state, Some(installation), 0)? == ApplyOutcome::Applied {
+        let seq = if state.status == ChangeRequestStatus::Open { 0 } else { CLOSED };
+        if store.apply_change_request(state, Some(installation), seq)? == ApplyOutcome::Applied {
             applied += 1;
         }
         let current = store.change_request(repo, state.number)?.unwrap_or_else(|| state.clone());
@@ -1233,8 +1280,19 @@ pub fn reconcile(
             analyse(store, forge, cfg, &current)?;
             analysed += 1;
         }
+        Ok(())
+    };
+    open.iter().try_for_each(&mut catch_up)?;
+    let mut unanswered = String::new();
+    for number in not_listed(store, repo, &open)? {
+        match client.pull_request(installation, repo, number, cfg.work) {
+            Ok(state) => catch_up(&state)?,
+            // The others may be answered.
+            Err(e) if e.outage().is_none() => unanswered += &format!(", #{number} left as it was: {e}"),
+            Err(e) => return Err(e.into()),
+        }
     }
-    Ok(format!("{} open, {applied} updated, {analysed} analysed", open.len()))
+    Ok(format!("{} open, {applied} updated, {analysed} analysed{unanswered}", open.len()))
 }
 
 #[cfg(test)]

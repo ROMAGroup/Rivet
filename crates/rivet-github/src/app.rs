@@ -460,6 +460,24 @@ impl AppClient {
         Ok(out)
     }
 
+    /// One pull request as it is now, open or not, asked for at most that
+    /// long.
+    pub fn pull_request(
+        &self,
+        installation_id: u64,
+        repo: &RepoKey,
+        number: u64,
+        most: Duration,
+    ) -> Result<ChangeRequestState, GithubError> {
+        let end = Instant::now() + most;
+        let token = self.token_within(most.min(LONGEST), installation_id, repo)?;
+        let left = end.saturating_duration_since(Instant::now()).min(LONGEST);
+        let url = format!("{}/repos/{}/{}/pulls/{number}", self.config.api_base, repo.owner, repo.name);
+        let pr: PullRequest = self.send(left, "read pull request", "GET", &url, token.expose(), None)?;
+        pull_request_state("pull_request", repo.clone(), pr)
+            .map_err(|e| GithubError::Decode { what: "pull request".into(), detail: e.to_string() })
+    }
+
     /// Adds one page of the open pull requests, those that changed last
     /// first, and returns how many were on it.
     fn open_page(
