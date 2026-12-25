@@ -959,6 +959,9 @@ fn the_worker_shows_that_it_is_alive_while_it_waits_but_not_while_it_works() {
     let mut s = Setup::new("beat", |_| Ok(()));
     let file = s.dir.join("beat");
     s.cfg.beat = Some(file.clone());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    assert!(file.exists(), "looking through a long queue takes time, too");
+    std::fs::remove_file(&file).unwrap();
     s.cfg.look_around = Duration::from_millis(50);
     assert!(!s.step());
     let long_ago = {
@@ -1402,12 +1405,13 @@ fn catching_up_keeps_to_the_limits_of_github() {
     assert!((8..=16).contains(&results), "{results} in two minutes");
 }
 
-/// The three ways in which one known at its head has still been missed.
+/// The three ways in which one known at its head has still been missed, and
+/// one in which it only looks so.
 #[test]
 fn a_start_finds_what_only_looks_known() {
     let mut s = Setup::new("known", |_| Ok(()));
     s.by_hand();
-    for (id, _) in [("d1", 1), ("d2", 2), ("d3", 3)] {
+    for (id, _) in [("d1", 1), ("d2", 2), ("d3", 3), ("d4", 4)] {
         s.arrives(id, "a");
         s.until(HOUR, |s| s.is_done(id));
     }
@@ -1422,9 +1426,17 @@ fn a_start_finds_what_only_looks_known() {
     // At another head by the same time as the webhook's, which is right.
     let other = s.remote.commit(&[("a.rs", "fn other() {}\n")], "other");
     let tie = ChangeRequestState { head_sha: other.clone(), ..known(&s, 3) };
-    *s.forge.open.borrow_mut() = Ok(vec![reopened, known(&s, 2), tie]);
+    // Closed since, and the list does not know it yet.
+    let behind = known(&s, 4);
+    let updated_at_ms = behind.updated_at_ms + 1000;
+    let closed = ChangeRequestState { status: ChangeRequestStatus::Closed, updated_at_ms, ..behind.clone() };
+    s.store.apply_change_request(&closed, Some(1), 50).unwrap();
+    *s.forge.open.borrow_mut() = Ok(vec![reopened, known(&s, 2), tie, behind]);
     plan_catch_up(&s.store, &s.cfg).unwrap();
     s.until(MINUTE * 3, |_| false);
+    let sql = "SELECT outcome FROM events WHERE kind = 'rivet.catch_up' ORDER BY seq LIMIT 1";
+    let said: String = s.store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!((said.as_str(), known(&s, 4).status), ("4 open, 3 missed", ChangeRequestStatus::Closed));
     assert_eq!(known(&s, 1).status, ChangeRequestStatus::Open);
     assert!(s.store.passport(&repo("a"), 2, &s.head).unwrap().is_some());
     assert_eq!(known(&s, 3).head_sha, s.head);
@@ -1462,4 +1474,85 @@ fn a_missed_push_goes_before_the_rest_of_a_first_run() {
     let sql = "SELECT COUNT(*) FROM events WHERE kind = 'rivet.catch_up_later'";
     let planned: i64 = s.store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
     assert_eq!(planned, 60, "once each");
+}
+
+/// Also one that comes when a list has been due for a while.
+#[test]
+fn a_delivery_goes_before_a_list_that_is_due() {
+    let mut s = Setup::new("due", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    passes(MINUTE * 2);
+    s.says("new", "a");
+    assert_eq!(turn(&mut s.store, &s.forge, &s.cfg).unwrap(), Turn::Worked);
+    assert_eq!((s.is_done("new"), s.forge.times("(open)")), (true, 0));
+    turn(&mut s.store, &s.forge, &s.cfg).unwrap();
+    assert_eq!(s.forge.times("(open)"), 1);
+}
+
+/// The clock can jump, as when the machine was asleep. That is no reason to
+/// leave the other lists for as long again.
+#[test]
+fn the_rest_after_a_list_has_an_end() {
+    let mut s = Setup::new("asleep", |_| Ok(()));
+    s.by_hand();
+    for name in ["a", "b"] {
+        s.store.note_repository(&repo(name), 1, 1).unwrap();
+    }
+    s.forge.open_takes.set(HOUR * 9);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == 1);
+    s.forge.open_takes.set(Duration::ZERO);
+    let took = s.until(HOUR * 9, |s| s.forge.times("(open)") == 2);
+    assert!((MINUTE * 14..MINUTE * 16).contains(&took), "{took:?}");
+}
+
+/// Waits grow while GitHub fails at lists, and start over when it answers.
+#[test]
+fn a_list_that_is_answered_ends_the_long_waits() {
+    let mut s = Setup::new("again", |_| Ok(()));
+    s.by_hand();
+    for i in 0..12 {
+        s.store.note_repository(&repo(&format!("r{i}")), 1, 1).unwrap();
+    }
+    *s.forge.open.borrow_mut() = Err(502);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == 6);
+    let wait = s.until(HOUR, |s| s.forge.times("(open)") == 7);
+    assert!(wait > MINUTE * 2, "{wait:?}");
+    *s.forge.open.borrow_mut() = Ok(vec![]);
+    s.until(HOUR, |s| s.forge.times("(open)") == 8);
+    *s.forge.open.borrow_mut() = Err(502);
+    s.until(HOUR, |s| s.forge.times("(open)") == 9);
+    let wait = s.until(HOUR, |s| s.forge.times("(open)") == 10);
+    assert!(wait < Duration::from_secs(15), "{wait:?}");
+}
+
+/// What was found belongs to its installation, and is as old as the look for
+/// it.
+#[test]
+fn what_was_missed_shares_the_limit_of_its_installation() {
+    let limit = || GithubError::Status {
+        status: 403,
+        what: "create check run".into(),
+        message: "API rate limit exceeded for installation ID 1.".into(),
+        retry_after: Some(900),
+    };
+    let mut s = Setup::new("shared", move |r| if r.name == "elsewhere" { Ok(()) } else { Err(limit().into()) });
+    s.by_hand();
+    for (name, installation) in [("a", 1), ("b", 1), ("elsewhere", 2)] {
+        s.store.note_repository(&repo(name), installation, 1).unwrap();
+    }
+    let all = ["a", "b", "elsewhere"].map(|name| open_change(name, 1, &s.head, NOW.get()));
+    *s.forge.open.borrow_mut() = Ok(all.to_vec());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("a") + s.forge.times("b") > 0);
+    s.arrives("d1", "c");
+    s.until(MINUTE * 10, |_| false);
+    assert_eq!(s.forge.times("a") + s.forge.times("b"), 1, "one was enough to know");
+    assert_eq!((s.forge.times("c"), s.forge.times("elsewhere")), (0, 1));
+    let sql = "SELECT COUNT(DISTINCT received_at_ms) FROM events WHERE kind = 'rivet.catch_up'";
+    let ages: i64 = s.store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(ages, 1);
 }

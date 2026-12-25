@@ -298,6 +298,59 @@ fn a_late_uninstall_sets_nothing_aside() {
     assert_eq!((w.installed(), w.titles()), (Some(5), vec!["Newest".to_string()]));
 }
 
+/// That the App has left a repository can also come late in a list.
+#[test]
+fn a_late_removal_from_a_list_changes_nothing_for_the_next_one() {
+    let mut w = World::new("removed-late");
+    let (old, new) = (By(4, Some(100)), By(4, Some(200)));
+    w.opens(old, 1, "Secret");
+    w.opens(new, 1, "Hello");
+    let gone = |w: &World, by| json!({ "action": "removed", "repositories_added": [], "repositories_removed": [w.repository(by)] });
+    let late = gone(&w, old);
+    w.send("installation_repositories", By(4, None), late);
+    assert_eq!((w.installed(), w.titles()), (Some(4), vec!["Hello".to_string()]));
+    let now = gone(&w, new);
+    w.send("installation_repositories", By(4, None), now);
+    assert_eq!(w.installed(), None, "it can leave itself");
+}
+
+/// Its code must not stay under a name that another one can have next. So
+/// while a mirror can't be removed, the renaming waits with it.
+#[test]
+fn a_renaming_waits_until_the_old_mirror_is_gone() {
+    let mut w = World::new("stays");
+    let it = By(4, Some(100));
+    w.opens(it, 1, "Secret");
+    // Neither can it be moved out of the way, nor deleted in place.
+    let (trash, head) = (w.dir.join("repos/mirrors/.trash"), w.mirror().join("HEAD"));
+    let _ = std::fs::remove_dir_all(&trash);
+    std::fs::write(&trash, "").unwrap();
+    std::fs::remove_file(&head).unwrap();
+    let old = (w.name, w.mirror());
+    w.name = "guild/quest";
+    let push = json!({ "ref": "refs/heads/x", "before": w.base, "after": w.head, "repository": w.repository(it),
+        "installation": { "id": 4 } });
+    let payload = serde_json::to_vec(&push).unwrap();
+    let received_at_ms = now_ms();
+    let ev =
+        NewEvent { provider: Provider::Github, delivery_id: "moved", kind: "push", payload: &payload, received_at_ms };
+    w.store.append_event(&ev).unwrap();
+    step(&mut w.store, &w.forge, &w.cfg).unwrap();
+    let sql = "SELECT state || ': ' || COALESCE(last_error, '') FROM events WHERE delivery_id = 'moved'";
+    let said: String = w.store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
+    assert!(said.starts_with("pending: could not remove the old mirror of github:studio/game"), "{said}");
+    assert_eq!(w.titles(), Vec::<String>::new());
+    w.name = old.0;
+    assert_eq!((w.titles(), old.1.exists()), (vec!["Secret".to_string()], true));
+
+    std::fs::remove_file(&trash).unwrap();
+    w.store.connection().execute("UPDATE events SET available_at_ms = 0", []).unwrap();
+    step(&mut w.store, &w.forge, &w.cfg).unwrap();
+    assert_eq!((w.titles(), old.1.exists()), (vec![], false));
+    w.name = "guild/quest";
+    assert_eq!(w.titles(), ["Secret"]);
+}
+
 /// An installation can bring thousands of repositories in one message. Each
 /// transaction waits for the disk and writes its pages to the log, so one for
 /// each repository shows in how long that gets.

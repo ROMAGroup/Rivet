@@ -202,6 +202,57 @@ mod tests {
         assert_eq!(all, 800, "nothing is lost");
     }
 
+    /// Whatever stops a renaming, at whichever table: a part of what is known
+    /// under one name and a part under the other would be mixed up for good.
+    #[test]
+    fn a_renaming_that_fails_changes_nothing() {
+        let mut s = Store::open_in_memory().unwrap();
+        let named = |name: &str, provider_id| SeenRepository {
+            repo: RepoKey::parse(&format!("github:roma/{name}")).unwrap(),
+            provider_id,
+            installation_id: Some(1),
+        };
+        let columns = |s: &Store, table: &str| -> Vec<String> {
+            let mut q = s.conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let n = q.column_count();
+            let text = |r: &rusqlite::Row<'_>, i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}"));
+            let rows = q.query_map([], |r| (0..n).map(|i| text(r, i)).collect::<rusqlite::Result<Vec<_>>>()).unwrap();
+            rows.map(|r| r.unwrap().join(" ")).collect()
+        };
+        let all = |s: &Store| TABLES.iter().chain(&["repository_ids"]).map(|t| columns(s, t)).collect::<Vec<_>>();
+        for (name, id) in [("a", 1), ("b", 2)] {
+            let seen = named(name, id);
+            s.recognize(&seen, 1).unwrap();
+            // A row in every table, whatever else it holds.
+            s.conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON").unwrap();
+            for table in TABLES {
+                let mut q = s.conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")).unwrap();
+                let names: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(|n| n.unwrap()).collect();
+                let value = |n: &String| if n == "repo" { format!("'{}'", seen.repo) } else { id.to_string() };
+                let values: Vec<String> = names.iter().map(value).collect();
+                let sql = format!("INSERT INTO {table} ({}) VALUES ({})", names.join(","), values.join(","));
+                s.conn.execute(&sql, []).unwrap();
+            }
+        }
+        let before = all(&s);
+        assert!(before.iter().all(|rows| rows.len() == 2), "{before:?}");
+        // The first repository takes the name of the second.
+        for table in TABLES.iter().chain(&["repository_ids"]) {
+            for (name, what) in [("aside", "NEW.repo LIKE '%#%'"), ("here", "NEW.repo = 'github:roma/b'")] {
+                let stop = format!(
+                    "CREATE TEMP TRIGGER stop BEFORE UPDATE ON main.{table} WHEN {what}
+                     BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+                );
+                s.conn.execute_batch(&stop).unwrap();
+                assert!(s.recognize(&named("b", 1), 9).is_err(), "{table} {name}");
+                s.conn.execute_batch("DROP TRIGGER stop").unwrap();
+                assert_eq!(all(&s), before, "{table} {name}");
+            }
+        }
+        s.recognize(&named("b", 1), 9).unwrap();
+        assert!(all(&s).iter().zip(&before).all(|(now, old)| now != old));
+    }
+
     /// Many at once end as one by one, whatever a list says, and however
     /// often a name is in it.
     #[test]

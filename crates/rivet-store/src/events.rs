@@ -457,6 +457,17 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_is_told_by_its_kind() {
+        let mut store = Store::open_in_memory().unwrap();
+        for (id, kind) in [("a", "push"), ("b", CATCH_UP), ("c", CATCH_UP), ("d", CATCH_UP_LATER)] {
+            store.append_event(&NewEvent { kind, ..ev(id, id.as_bytes()) }).unwrap();
+        }
+        assert!(matches!(store.claim_next_unless(Queue::Own, 1, 50, POLICY, |_| None).unwrap(), Claim::Event(_)));
+        assert_eq!(store.waiting(CATCH_UP).unwrap(), HashSet::from([b"c".to_vec()]));
+        assert_eq!(store.waiting(CATCH_UP_LATER).unwrap(), HashSet::from([b"d".to_vec()]));
+    }
+
+    #[test]
     fn claims_in_order_and_leases_exclusively() {
         let mut store = Store::open_in_memory().unwrap();
         for id in ["a", "b"] {

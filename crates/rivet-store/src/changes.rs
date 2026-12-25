@@ -340,6 +340,9 @@ mod tests {
         store.apply_installation(&gone, 3).unwrap();
         assert_eq!(store.repositories(10).unwrap(), [key("new"), key("old"), key("none")]);
         assert_eq!(store.repositories(1).unwrap(), [key("new")]);
+        let change = ChangeRequestState { repo: key("old"), ..state('2', 400, ChangeRequestStatus::Open) };
+        store.apply_change_request(&change, Some(4), 4).unwrap();
+        assert_eq!(store.repositories(10).unwrap(), [key("old"), key("new"), key("none")]);
     }
 
     #[test]
