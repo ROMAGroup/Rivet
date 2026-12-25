@@ -278,6 +278,9 @@ under the new one's name, with its title.
 - Extraction is lexical (tokenizer plus structural matching) for Rust,
   Python, JavaScript and TypeScript: symbols with line ranges, imports,
   `mod` declarations, path references, inline tests.
+  In JavaScript and `.tsx`, JSX is read as tags, text and `{code}`, so a
+  quote in the text hides nothing. An element whose tags don't add up is read
+  as if there were no JSX.
 - Imports resolve to files: Rust module rules (`crate`, `self`, `super`,
   `mod.rs`, inline modules, workspace crates), Python packages, relative
   imports and scripts beside each other, JS relative paths, ESM `.js` to

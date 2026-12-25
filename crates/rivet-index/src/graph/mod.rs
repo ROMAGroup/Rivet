@@ -471,6 +471,24 @@ mod tests {
     }
 
     #[test]
+    fn the_same_bytes_read_as_the_file_ending_says() {
+        let t = TestRepo::new("jsx");
+        let src = "const a = <b>x; const q = '</b>';\nconst c = 1;\n";
+        let paths = ["a.ts", "b.tsx", "c.mts", "d.js"];
+        let head = t.commit(&paths.map(|p| (p, src)), "x");
+        let (repo, cache) = (GitRepo::new(t.path()), MemoryCache::default());
+        for run in ["cold", "from the cache"] {
+            let (g, _) = index_commit(&repo, &head, &cache, &IndexOptions::default()).unwrap();
+            let found = paths.map(|p| {
+                let f = g.files.iter().find(|f| f.path == p).unwrap();
+                f.analysis.as_ref().unwrap().symbols.len()
+            });
+            // Plain TypeScript: a cast. Otherwise `<b>...</b>` is an element.
+            assert_eq!(found, [3, 2, 3, 2], "{run}");
+        }
+    }
+
+    #[test]
     fn cache_makes_second_index_free() {
         let t = TestRepo::new("graph-cache");
         let head = t.commit(FIXTURE, "fixture");

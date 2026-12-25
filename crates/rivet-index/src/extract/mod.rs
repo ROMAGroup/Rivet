@@ -6,6 +6,7 @@
 //! passport carries those notes as unknowns.
 
 mod js;
+mod jsx;
 pub mod lex;
 mod python;
 mod rust;
@@ -14,8 +15,8 @@ use crate::lang::Language;
 use serde::{Deserialize, Serialize};
 
 /// Bump when extraction output changes, so cached results are recomputed.
-/// 3: results are limited in size.
-pub const EXTRACTOR_VERSION: u32 = 3;
+/// 3: results are limited in size. 4: JSX text is not code.
+pub const EXTRACTOR_VERSION: u32 = 4;
 
 /// Tokens read from one file. Code has about one per four bytes, so a file
 /// of the largest size Rivet reads stays well below.
@@ -131,11 +132,19 @@ impl Budget {
     }
 }
 
-/// Analyses one file's content.
+/// Analyses one file's content. JavaScript may hold JSX; for a `.tsx` file
+/// use [`extract_file`].
 pub fn extract(lang: Language, src: &str) -> Extraction {
+    extract_file(lang, lang == Language::JavaScript, src)
+}
+
+/// As [`extract`]; `jsx` says whether JavaScript or TypeScript may hold JSX
+/// ([`crate::lang::may_hold_jsx`]). In plain TypeScript `<T>x` is a cast.
+pub fn extract_file(lang: Language, jsx: bool, src: &str) -> Extraction {
     let syntax = match lang {
         Language::Rust => lex::Syntax::Rust,
         Language::Python => lex::Syntax::Python,
+        Language::JavaScript | Language::TypeScript if jsx => lex::Syntax::Jsx,
         Language::JavaScript | Language::TypeScript => lex::Syntax::Js,
     };
     let toks = lex::lex_up_to(src, syntax, MAX_TOKENS);
