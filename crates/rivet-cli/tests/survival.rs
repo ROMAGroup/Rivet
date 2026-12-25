@@ -106,8 +106,11 @@ impl Forge for TestForge {
         if let Some(Outage { seconds, .. }) = self.away.get() {
             return Err(status(503, seconds));
         }
-        let all = self.became.borrow();
-        all.iter().find(|c| c.repo == *repo && c.number == number).cloned().ok_or_else(|| status(404, None))
+        let is = |c: &&ChangeRequestState| c.repo == *repo && c.number == number;
+        // What is on the list can be asked for, too.
+        let listed = || self.open.borrow().as_ref().ok().and_then(|all| all.iter().find(is).cloned());
+        let became = self.became.borrow().iter().find(is).cloned();
+        became.or_else(listed).ok_or_else(|| status(404, None))
     }
     fn outage(&self) -> Option<Outage> {
         self.note("(itself)");
@@ -1631,4 +1634,182 @@ fn a_start_asks_about_so_many_and_no_more() {
     // An older Rivet would take a question under the old name for a whole list.
     let sql = "SELECT COUNT(*) FROM events WHERE kind = 'rivet.catch_up_ask'";
     assert_eq!(s.store.connection().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 300);
+}
+
+/// The numbers that Rivet planned to ask about, answered or not.
+fn planned(s: &Setup) -> Vec<String> {
+    let sql = "SELECT payload FROM events WHERE kind = 'rivet.catch_up_ask'";
+    let db = s.store.connection();
+    let mut all = db.prepare(sql).unwrap();
+    let all = all.query_map([], |r| r.get::<_, Vec<u8>>(0)).unwrap();
+    all.map(|p| String::from_utf8(p.unwrap()).unwrap()).collect()
+}
+
+/// With more open ones than a start asks about, each has its turn.
+#[test]
+fn a_start_begins_somewhere_else_than_the_last() {
+    let mut s = Setup::new("many-open", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    for n in 1..=310 {
+        s.store.apply_change_request(&open_change("a", n, &s.head, 1), None, 0).unwrap();
+    }
+    let mut seen = std::collections::HashSet::new();
+    for start in 1..=2 {
+        plan_catch_up(&s.store, &s.cfg).unwrap();
+        s.until(HOUR, |s| s.forge.times("(open)") == start);
+        let now = planned(&s);
+        assert_eq!(now.len(), 300);
+        seen.extend(now);
+        s.store.connection().execute("DELETE FROM events", []).unwrap();
+    }
+    assert_eq!(seen.len(), 310);
+}
+
+/// All repositories of an installation share its requests.
+#[test]
+fn all_repositories_share_what_a_start_asks_about() {
+    let mut s = Setup::new("many-open-everywhere", |_| Ok(()));
+    s.by_hand();
+    for name in ["r1", "r2", "r3", "r4", "r5"] {
+        s.store.note_repository(&repo(name), 1, 1).unwrap();
+        for n in 1..=310 {
+            s.store.apply_change_request(&open_change(name, n, &s.head, 1), None, 0).unwrap();
+        }
+    }
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == 5);
+    assert_eq!(planned(&s).len(), 1000);
+}
+
+/// GitHub no longer knows it, or no longer tells the App.
+#[test]
+fn what_github_does_not_know_is_not_stored() {
+    let mut s = Setup::new("unknown", |_| Err(status(404, None)));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    *s.forge.open.borrow_mut() = Ok(vec![open_change("a", 5, &s.head, NOW.get())]);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == 1);
+    *s.forge.open.borrow_mut() = Ok(vec![]);
+    s.until(HOUR * 5, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.store.change_request(&repo("a"), 5).unwrap(), None);
+    assert_eq!(s.store.queue_counts().unwrap().dead, 0);
+}
+
+/// A name can go to another repository while a change request waits.
+#[test]
+fn what_waited_does_not_go_to_the_next_owner_of_the_name() {
+    let mut s = Setup::new("x-taken", |_| Ok(()));
+    s.by_hand();
+    let seen = |id| rivet_store::SeenRepository { repo: repo("a"), provider_id: id, installation_id: Some(1) };
+    s.store.recognize(&seen(1), 1).unwrap();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    let secret = ChangeRequestState { title: "of the old one".into(), ..open_change("a", 5, &s.head, NOW.get()) };
+    *s.forge.open.borrow_mut() = Ok(vec![secret]);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == 1);
+    s.store.recognize(&seen(2), 60).unwrap();
+    *s.forge.open.borrow_mut() = Ok(vec![]); // the new one's
+    s.store.note_repository(&repo("a"), 1, 60).unwrap();
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.store.change_request(&repo("a"), 5).unwrap(), None);
+}
+
+/// GitHub answered, so the repository has no long wait left.
+#[test]
+fn an_answer_about_what_was_found_ends_the_waits() {
+    let mut s = Setup::new("x-waits", |_| Err(status(502, None)));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    let c = open_change("a", 500, &s.head, NOW.get());
+    *s.forge.open.borrow_mut() = Ok(vec![c.clone()]);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("a") >= 6);
+    *s.forge.became.borrow_mut() =
+        vec![ChangeRequestState { status: ChangeRequestStatus::Merged, updated_at_ms: NOW.get(), ..c }];
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    let n = s.forge.times("a");
+    s.arrives("d1", "a");
+    s.until(HOUR, |s| s.forge.times("a") > n);
+    let took = s.until(HOUR, |s| s.forge.times("a") > n + 1);
+    assert!(took < Duration::from_secs(15), "{took:?}");
+}
+
+/// Rivet can be started again while its questions wait.
+#[test]
+fn a_second_start_plans_no_question_twice() {
+    let mut s = Setup::new("x-twice", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    for n in 1..=20 {
+        s.store.apply_change_request(&open_change("a", n, &s.head, 1), None, 0).unwrap();
+    }
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == 1);
+    s.forge.open_takes.set(Duration::ZERO);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    // The second list is due before the questions are through.
+    s.store
+        .connection()
+        .execute("UPDATE events SET available_at_ms = 0 WHERE seq = (SELECT MAX(seq) FROM events)", [])
+        .unwrap();
+    s.store
+        .connection()
+        .execute("UPDATE events SET available_at_ms = ?1 WHERE kind = 'rivet.catch_up_ask'", [NOW.get() + 60_000])
+        .unwrap();
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!((s.forge.times("(open)"), s.forge.times("(one)")), (2, 20));
+}
+
+/// GitHub may be away just when it is asked again: no answer is no yes.
+#[test]
+fn what_was_found_waits_for_an_answer() {
+    let mut s = Setup::new("g-away", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    let found = open_change("a", 5, &s.head, NOW.get());
+    *s.forge.open.borrow_mut() = Ok(vec![found.clone()]);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == 1);
+    s.forge.away.set(Some(Outage { seconds: None, whose: Whose::Everyone }));
+    let merged = ChangeRequestState { status: ChangeRequestStatus::Merged, ..found };
+    *s.forge.became.borrow_mut() = vec![merged];
+    s.until(HOUR, |_| false);
+    assert_eq!(s.store.change_request(&repo("a"), 5).unwrap(), None);
+    s.forge.away.set(None);
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.store.change_request(&repo("a"), 5).unwrap().unwrap().status, ChangeRequestStatus::Merged);
+}
+
+/// The App can leave between the list and the work on what was on it.
+#[test]
+fn what_was_found_is_left_when_the_app_leaves() {
+    let mut s = Setup::new("g-left", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    *s.forge.open.borrow_mut() = Ok(vec![open_change("a", 5, &s.head, NOW.get())]);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == 1);
+    let gone = InstallationChange { installation_id: 1, added: vec![], removed: vec![repo("a")], uninstalled: false };
+    s.store.apply_installation(&gone, i64::MAX).unwrap();
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.store.change_request(&repo("a"), 5).unwrap(), None);
+    assert_eq!((s.forge.times("(one)"), s.forge.times("a")), (0, 0));
+}
+
+/// Closed within the second of the last that Rivet heard.
+#[test]
+fn what_was_found_is_closed_within_the_second() {
+    let mut s = Setup::new("g-second", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    let t = NOW.get();
+    let known = open_change("a", 5, &s.head, t);
+    s.store.apply_change_request(&known, Some(1), 7).unwrap();
+    *s.forge.open.borrow_mut() = Ok(vec![known.clone()]); // has no passport
+    *s.forge.became.borrow_mut() = vec![ChangeRequestState { status: ChangeRequestStatus::Closed, ..known }];
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.store.change_request(&repo("a"), 5).unwrap().unwrap().status, ChangeRequestStatus::Closed);
 }
