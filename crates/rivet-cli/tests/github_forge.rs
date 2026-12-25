@@ -4,13 +4,14 @@
 use base64::Engine;
 use rivet_cli::worker::{Forge, GithubForge};
 use rivet_core::repo::RepoKey;
-use rivet_github::app::{AppClient, AppConfig, CheckRun, env};
+use rivet_github::app::{AppClient, AppConfig, CheckRun, GithubError, env};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 type Log = Arc<Mutex<Vec<(String, String)>>>; // (method, url)
 
 /// A GitHub API stand-in: tokens are named after the installation, and
-/// every check run gets id 77.
+/// every check run gets id 77. Every pull request is of repository 7.
 fn mock() -> (String, Log) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr().to_ip().unwrap());
@@ -26,6 +27,14 @@ fn mock() -> (String, Log) {
                 Some(rest) => {
                     let id = rest.split('/').next().unwrap_or("");
                     format!("{{\"token\":\"ghs_{id}\",\"expires_at\":\"2999-01-01T00:00:00Z\"}}")
+                }
+                None if url.contains("/pulls") => {
+                    let side =
+                        |name: &str| serde_json::json!({ "ref": name, "sha": "a".repeat(40), "repo": { "id": 7 } });
+                    let one = serde_json::json!({ "number": 5, "title": "t", "state": "open",
+                        "updated_at": "2026-12-13T10:00:00Z", "base": side("main"), "head": side("f") });
+                    let list = url.contains("/pulls?");
+                    if list { serde_json::json!([one]) } else { one }.to_string()
                 }
                 None => "{\"id\":77}".to_string(),
             };
@@ -115,4 +124,23 @@ fn fetches_sign_in_with_the_installation_token() {
     let basic = base64::engine::general_purpose::STANDARD.encode("x-access-token:ghs_42");
     assert_eq!(auth.header, format!("AUTHORIZATION: basic {basic}"));
     assert!(f.fetch_auth(None, &repo).is_err(), "no installation, no token");
+}
+
+/// The id that Rivet keeps reaches the client, for both questions.
+#[test]
+fn an_answer_counts_only_for_the_repository_that_is_meant() {
+    let key = Key::new("meant");
+    let (api, _) = mock();
+    let f = forge(&key, &api, false);
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    let most = Duration::from_secs(20);
+    for id in [None, Some(7)] {
+        assert_eq!(f.open_changes(42, &repo, id, most).unwrap().len(), 1);
+        assert_eq!(f.change(42, &repo, id, 5, most).unwrap().number, 5);
+    }
+    let list = f.open_changes(42, &repo, Some(8), most).unwrap_err();
+    let one = f.change(42, &repo, Some(8), 5, most).unwrap_err();
+    for e in [list, one] {
+        assert!(matches!(e.downcast_ref(), Some(GithubError::Taken(_))), "{e:#}");
+    }
 }

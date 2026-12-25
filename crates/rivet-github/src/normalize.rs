@@ -48,6 +48,14 @@ struct GitRef {
     #[serde(rename = "ref")]
     name: String,
     sha: String,
+    /// `null` when a fork is gone.
+    #[serde(default)]
+    repo: Option<RefRepo>,
+}
+
+#[derive(Deserialize)]
+struct RefRepo {
+    id: u64,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +187,13 @@ fn check_ref(event: &str, field: &'static str, name: &str) -> Result<(), Normali
 
 fn check_oid(event: &str, field: &'static str, oid: &str) -> Result<(), NormalizeError> {
     if is_object_id(oid) { Ok(()) } else { Err(NormalizeError::Invalid { event: event.into(), field }) }
+}
+
+impl PullRequest {
+    /// GitHub's id of the repository that this is a pull request of.
+    pub(crate) fn repository_id(&self) -> Option<u64> {
+        self.base.repo.as_ref().map(|r| r.id)
+    }
 }
 
 /// Validates a pull request object (from a webhook or the REST API) and

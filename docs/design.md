@@ -116,12 +116,13 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    goes last (`rivet.catch_up_later`): a repository's first run can bring a
    thousand of them, and a push missed elsewhere does not wait for those. Before
    one is worked on, GitHub is asked for it again: it may have been closed while
-   it waited. When GitHub doesn't know it, nothing is stored. A pull request that is stored as open and is not on the list may
-   be closed, or the list was cut short: GitHub is asked about each, at one start
-   up to 300 of a repository and 1,000 in all (`rivet.catch_up_ask`), and what it
-   says is stored. Each start begins somewhere else in a longer row. Without an
-   answer it stays as it was. `rivet reconcile` lists all of them, and does the
-   same at once, for one repository. Neither finds a
+   it waited. When GitHub doesn't know it, nothing is stored. A pull request
+   that is stored as open and is not on the list may be closed, or the list was
+   cut short: GitHub is asked about each, at one start up to 300 of a repository
+   and 1,000 in all (`rivet.catch_up_ask`), and what it says is stored. Each
+   start begins with another repository, and elsewhere in a longer row. Without
+   an answer it stays as it was until the next start. `rivet reconcile` lists
+   all of them, and does the same at once, for one repository. Neither finds a
    missed CI result: the next event about it does.
 
 ### What does not use an attempt
@@ -266,10 +267,9 @@ App anew just then: better than to show a stranger what isn't theirs. If a name
 changed hands before the ids were kept, and an event of the new owner's
 installation has come since, the old rows can't be told apart.
 
-One case stays open. The search for missed pull requests asks for a repository
-by its name. If the name changes hands within the minute or so between that and
-the work on what it found, one pull request of the old repository can be kept
-under the new one's name, with its title.
+The search for missed pull requests, and `rivet reconcile`, ask by name. So they
+compare the id in each answer with the one that is kept, and store nothing of
+another repository. Where no id is kept yet there is nothing to compare.
 
 ### Change Graph
 - Files come from `git ls-tree` of one commit; content from one batched
