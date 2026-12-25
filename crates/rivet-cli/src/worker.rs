@@ -6,7 +6,7 @@
 //! that head already saved, and skips. Expensive work happens here, never
 //! on the webhook request path.
 
-use crate::holds::{FIRST_WAIT, Holds, MOST_WAIT, Who, doubled, ms};
+use crate::holds::{FIRST_WAIT, Holds, MOST_WAIT, Share, Shares, Who, doubled, ms};
 use anyhow::{Context, Result};
 use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiConclusion, CiResult, DomainEvent};
 use rivet_core::passport::{ChangePassport, ChangedSymbol, PassportStats};
@@ -26,11 +26,11 @@ use rivet_passport::{
 use rivet_store::Store;
 use rivet_store::{
     ApplyOutcome, CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER, Claim, ClaimedEvent, FailOutcome, Lease, NameChange,
-    NewEvent, Queue, RetryPolicy, SeenRepository, StoreError,
+    NewEvent, OwnWaiting, Queue, RetryPolicy, SeenRepository, StoreError,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -208,12 +208,14 @@ pub struct Shift {
     answered: AtomicBool,
     /// Heads of change requests that took too long once.
     slow: Mutex<HashSet<String>>,
-    /// How many change requests this start has asked about, of
-    /// [`ASKED_IN_A_START`].
-    asked: AtomicUsize,
+    /// How many change requests of each installation this start has asked
+    /// about, of [`ASKED_IN_A_START`].
+    asked: Mutex<HashMap<u64, usize>>,
     /// When GitHub was asked last about what it said a repository or an
     /// installation has no access to.
     no_access: Mutex<HashMap<Who, i64>>,
+    /// What the look for what was missed has cost so far.
+    shares: Mutex<Shares>,
 }
 
 /// Slow heads remembered. Past this all are forgotten, and get another try.
@@ -410,7 +412,7 @@ pub fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<
         return Ok(Turn::Wait(pause));
     }
     let now = (cfg.clock)();
-    let (ev, whose) = match claim(store, cfg, now) {
+    let (ev, whose, share) = match claim(store, cfg, now) {
         Err(e) if e.is_full() => {
             make_database_room(cfg, &e);
             return Ok(Turn::Wait(cfg.full_pause));
@@ -432,6 +434,7 @@ pub fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<
         let found = whose.first() != Some(&Who::Missed);
         let rest = (end - now).clamp(if found { ms(BETWEEN_FOUND) } else { 0 }, ms(MOST_WAIT));
         lock(&cfg.shift.holds).rest(Who::Missed, end + rest, end);
+        lock(&cfg.shift.shares).used(&share, end - now + rest);
     }
     if took >= cfg.long && matches!(whose.first(), Some(Who::Repo(_))) {
         lock(&cfg.shift.holds).took_long(&whose, took, end);
@@ -447,38 +450,55 @@ pub fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<
     }
 }
 
+/// An event, whose it is, and for one of Rivet's own whose time it takes.
+type Claimed = (ClaimedEvent, Vec<Who>, Share);
+
 /// Claims the next event that nothing holds up, with whose it is: first the
 /// repository, when it is about one. One of Rivet's own only when no delivery
 /// is ready.
-fn claim(store: &mut Store, cfg: &WorkerConfig, now: i64) -> rivet_store::Result<Option<(ClaimedEvent, Vec<Who>)>> {
-    let delivery = claim_from(Queue::Deliveries, store, cfg, now)?;
+fn claim(store: &mut Store, cfg: &WorkerConfig, now: i64) -> rivet_store::Result<Option<Claimed>> {
+    let delivery = claim_delivery(store, cfg, now)?;
     if delivery.is_some() || lock(&cfg.shift.holds).until(&[Who::Missed], now).is_some() {
         return Ok(delivery);
     }
-    match claim_from(Queue::Own, store, cfg, now)? {
-        None => claim_from(Queue::Later, store, cfg, now),
+    match claim_own(Queue::Own, store, cfg, now)? {
+        None => claim_own(Queue::Later, store, cfg, now),
         own => Ok(own),
     }
 }
 
-fn claim_from(
-    queue: Queue,
-    store: &mut Store,
-    cfg: &WorkerConfig,
-    now: i64,
-) -> rivet_store::Result<Option<(ClaimedEvent, Vec<Who>)>> {
+/// Of all that is ready, what belongs to those who took the least time so far.
+fn claim_own(queue: Queue, store: &Store, cfg: &WorkerConfig, now: i64) -> rivet_store::Result<Option<Claimed>> {
+    let share = |w: OwnWaiting| (Share { owner: w.installation.filter(|_| !w.paused), repo: w.repo.clone() }, w);
+    let mut ready: Vec<_> = store.own_waiting(queue, now)?.into_iter().map(share).collect();
+    {
+        let shares = lock(&cfg.shift.shares);
+        ready.sort_by_key(|(share, _)| shares.of(share)); // and the oldest first, as they were
+    }
+    for (share, w) in ready {
+        // Whatever becomes of a list, its repository's deliveries go on.
+        let first = if w.asks { Some(Who::Missed) } else { w.repo.map(Who::Repo) };
+        let whose: Vec<Who> = first.into_iter().chain(w.installation.map(Who::Installation)).collect();
+        if lock(&cfg.shift.holds).until(&whose, now).is_none()
+            && let Some(ev) = store.claim(w.seq, now, ms(cfg.lease))?
+        {
+            return Ok(Some((ev, whose, share)));
+        }
+    }
+    Ok(None)
+}
+
+fn claim_delivery(store: &mut Store, cfg: &WorkerConfig, now: i64) -> rivet_store::Result<Option<Claimed>> {
     let mut whose = Vec::new();
     loop {
-        let claim = store.claim_next_unless(queue, now, ms(cfg.lease), cfg.retry, |body| {
+        let claim = store.claim_next_unless(Queue::Deliveries, now, ms(cfg.lease), cfg.retry, |body| {
             let source = Source::of(body);
-            // Whatever becomes of a list, its repository's deliveries go on.
-            let look = queue == Queue::Own && is_look_through(body);
-            let first = if look { Some(Who::Missed) } else { source.repo.map(Who::Repo) };
+            let first = source.repo.map(Who::Repo);
             whose = first.into_iter().chain(source.installation.map(Who::Installation)).collect();
             lock(&cfg.shift.holds).until(&whose, now)
         })?;
         match claim {
-            Claim::Event(ev) => return Ok(Some((*ev, whose))),
+            Claim::Event(ev) => return Ok(Some((*ev, whose, Share::default()))),
             Claim::None => return Ok(None),
             Claim::More if cfg.shift.stop.asked().is_some() => return Ok(None),
             Claim::More => {}
@@ -1223,9 +1243,9 @@ const CATCH_UP_AFTER: Duration = Duration::from_secs(60);
 /// For how long a repository is asked about when GitHub does not answer.
 const CATCH_UP_FOR: Duration = Duration::from_secs(60 * 60);
 /// For how many repositories, so that a start does not keep the worker busy.
-const CATCH_UP_MOST: u32 = 200;
+const CATCH_UP_MOST: usize = 200;
 /// For how many more, that were out of reach when last heard of.
-const PAUSED_MOST: u32 = 100;
+const PAUSED_MOST: usize = 100;
 /// The longest that one list may take: a push can arrive just after it began.
 const CATCH_UP_LIST: Duration = Duration::from_secs(10);
 /// From one missed change request to the next. GitHub takes 500 new results
@@ -1237,7 +1257,7 @@ const BETWEEN_FOUND: Duration = Duration::from_secs(8);
 /// can have a thousand of them, so they go last.
 const LONG_AGO: Duration = Duration::from_secs(60 * 60);
 
-/// How many a start asks about, of one repository and of all: an installation
+/// How many a start asks about, of one repository and of one installation: that
 /// has some 5,000 requests an hour for everything. Each start begins with
 /// another repository, and elsewhere in each: else the same ones are left out
 /// every time.
@@ -1283,12 +1303,12 @@ pub fn plan_catch_up(store: &Store, cfg: &WorkerConfig) -> Result<usize> {
     cfg.beat(); // the queue may be long
     let waiting = store.waiting(CATCH_UP)?;
     let mut repos = Vec::new();
-    for repo in store.repositories(CATCH_UP_MOST)? {
+    for repo in some_of(store.repositories()?, CATCH_UP_MOST, now) {
         repos.extend(store.installation_for(&repo)?.map(|id| (repo, id)));
     }
     begin_elsewhere(&mut repos, now);
     // It may be over, and Rivet was not told (`see_if_back`). Mostly it isn't.
-    repos.extend(store.paused_repositories(PAUSED_MOST)?);
+    repos.extend(some_of(store.paused_repositories()?, PAUSED_MOST, now));
     for (repo, id) in repos {
         let full_name = repo.full_name();
         let look =
@@ -1317,10 +1337,16 @@ fn begin_elsewhere<T>(all: &mut [T], started_at_ms: i64) {
     all.rotate_left(second % all.len().max(1));
 }
 
-/// Whether a [`CATCH_UP`] event only asks GitHub something: what is open, or
-/// what became of one.
-fn is_look_through(payload: &[u8]) -> bool {
-    serde_json::from_slice::<CatchUp>(payload).is_ok_and(|c| c.change.is_none())
+/// `most` of them: the first three quarters, and of the rest others at each
+/// start. Else the same ones are left out every time.
+fn some_of<T>(mut all: Vec<T>, most: usize, started_at_ms: i64) -> Vec<T> {
+    if all.len() > most {
+        let mut rest = all.split_off(most - most / 4);
+        begin_elsewhere(&mut rest, started_at_ms);
+        all.extend(rest);
+        all.truncate(most);
+    }
+    all
 }
 
 /// Every change request found gets an event of its own: with that, each has
@@ -1409,12 +1435,15 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
         return Ok(format!("still open, {missed} missed"));
     }
     let mut gone = not_listed(store, &repo, &now)?;
-    let room = ASKED_IN_A_START.saturating_sub(cfg.shift.asked.load(Ordering::Relaxed)).min(ASKED_OF_ONE);
+    let mut all_asked = lock(&cfg.shift.asked);
+    let asked = all_asked.entry(installation).or_default();
+    let room = ASKED_IN_A_START.saturating_sub(*asked).min(ASKED_OF_ONE);
     if gone.len() > room {
         begin_elsewhere(&mut gone, ev.received_at_ms);
         gone.truncate(room);
     }
-    cfg.shift.asked.fetch_add(gone.len(), Ordering::Relaxed);
+    *asked += gone.len();
+    drop(all_asked);
     for number in &gone {
         plan(CATCH_UP_ASK, &format!("{number}?"), Some(*number), None)?;
     }
@@ -1501,6 +1530,21 @@ mod tests {
         (0..=last).for_each(|id| shift.has_no_access(Who::Installation(id), 5));
         assert!(lock(&shift.no_access).len() <= NO_ACCESS_REMEMBERED);
         assert!(shift.had_no_access(&[Who::Installation(last)], 5));
+    }
+
+    /// The first ones at every start, and each of the others at one of them.
+    #[test]
+    fn a_start_takes_some_of_what_is_too_much() {
+        let of = |n: usize, second: i64| some_of((0..n).collect(), 20, second * 1000);
+        assert_eq!(of(20, 7), (0..20).collect::<Vec<_>>());
+        let mut seen = HashSet::new();
+        for second in 0..80 {
+            let some = of(95, second);
+            assert_eq!((some.len(), &some[..15]), (20, &(0..15).collect::<Vec<_>>()[..]));
+            seen.extend(some);
+        }
+        assert_eq!(seen.len(), 95);
+        assert_eq!(of(21, 3).iter().collect::<HashSet<_>>().len(), 20, "none twice");
     }
 
     #[test]

@@ -99,6 +99,38 @@ impl Holds {
     }
 }
 
+/// Whose time one of Rivet's own events takes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Share {
+    /// The installation. All that are paused are one owner together, without
+    /// one: asking whether they are back must not hold up what was found.
+    pub owner: Option<u64>,
+    pub repo: Option<String>,
+}
+
+/// How long the look for what was missed took for each since the start, the
+/// rests after it included. Who had the least comes next, so that an owner with
+/// a lot to find has as much time as one with little, and no more. The same
+/// among the repositories of one.
+#[derive(Debug, Default)]
+pub(crate) struct Shares {
+    owners: HashMap<Option<u64>, i64>,
+    repos: HashMap<Option<String>, i64>,
+}
+
+impl Shares {
+    /// For its owner and for itself.
+    pub(crate) fn of(&self, share: &Share) -> (i64, i64) {
+        let owner = self.owners.get(&share.owner).copied();
+        (owner.unwrap_or(0), self.repos.get(&share.repo).copied().unwrap_or(0))
+    }
+
+    pub(crate) fn used(&mut self, share: &Share, took_ms: i64) {
+        *self.owners.entry(share.owner).or_default() += took_ms;
+        *self.repos.entry(share.repo.clone()).or_default() += took_ms;
+    }
+}
+
 /// `first`, doubled `times` times, but never over `most`.
 pub(crate) fn doubled(first: Duration, times: u32, most: Duration) -> Duration {
     (first * 2u32.pow(times.min(16))).min(most)
@@ -128,6 +160,26 @@ mod tests {
         h.went_well(&[repo("a")]);
         assert_eq!(h.failed(repo("a"), 0, MOST_WAIT), 5_000);
         assert_eq!(doubled(FIRST_WAIT, u32::MAX, MOST_WAIT), MOST_WAIT);
+    }
+
+    /// By the time it took, not by turns: many quick ones and few slow ones of
+    /// two owners have the same.
+    #[test]
+    fn who_took_the_least_time_comes_next() {
+        let mut shares = Shares::default();
+        let of = |owner, name: &str| Share { owner, repo: Some(name.into()) };
+        let (slow, other, quick) = (of(Some(1), "slow"), of(Some(1), "other"), of(Some(2), "quick"));
+        assert_eq!(shares.of(&slow), (0, 0));
+        shares.used(&slow, 8_000);
+        for _ in 0..7 {
+            assert!(shares.of(&quick) < shares.of(&other));
+            shares.used(&quick, 1_000);
+        }
+        shares.used(&quick, 1_001);
+        assert!(shares.of(&other) < shares.of(&slow) && shares.of(&slow) < shares.of(&quick));
+        // All paused ones are one owner.
+        shares.used(&of(None, "p1"), 500);
+        assert_eq!((shares.of(&of(None, "p2")), shares.of(&of(None, "p1"))), ((500, 0), (500, 500)));
     }
 
     #[test]

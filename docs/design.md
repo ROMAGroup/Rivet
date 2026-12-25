@@ -103,27 +103,34 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    sends `pull_request` `synchronize`, which re-analyses it.
 10. GitHub does not send a delivery again that found nobody. So a minute after
    the worker starts, it lists the open pull requests of up to 200
-   repositories, those with the latest changes first, and works on each that is
-   new, changed or without a passport (`rivet.catch_up` events, which wait and
-   retry like any other). A delivery always goes before them, so it waits for
-   one of them at most, and only when it comes while that is being worked on. A
-   list takes 10 seconds at most: the pull requests that changed last come
-   first, and what doesn't fit is left out. Lists take no more than half of the
-   worker's time, and rest together, for longer each time, while GitHub fails at
-   them; after an hour a list that still fails is given up. Between two pull
-   requests found this way are 8 seconds, since GitHub takes 500 new results an
-   hour. One that Rivet never heard of and that did not change in the hour before
-   goes last (`rivet.catch_up_later`): a repository's first run can bring a
-   thousand of them, and a push missed elsewhere does not wait for those. Before
-   one is worked on, GitHub is asked for it again: it may have been closed while
-   it waited. When GitHub doesn't know it, nothing is stored. A pull request
-   that is stored as open and is not on the list may be closed, or the list was
-   cut short: GitHub is asked about each, at one start up to 300 of a repository
-   and 1,000 in all (`rivet.catch_up_ask`), and what it says is stored. Each
-   start begins with another repository, and elsewhere in a longer row. Without
-   an answer it stays as it was until the next start. `rivet reconcile` lists
-   all of them, and does the same at once, for one repository. Neither finds a
-   missed CI result: the next event about it does.
+   repositories: first one of each installation, those with the latest changes
+   first, then another one of each. When there are more, a quarter of the
+   places goes to others at each start. It works on each that is new, changed
+   or without a passport (`rivet.catch_up` events, which wait and retry like
+   any other). A delivery always goes before them, so it waits for one of them
+   at most, and only when it comes while that is being worked on. A list takes
+   10 seconds at most: the pull requests that changed last come first, and
+   what doesn't fit is left out. Lists take no more than half of the worker's
+   time, and rest together, for longer each time, while GitHub fails at them;
+   after an hour a list that still fails is given up. Between two pull
+   requests found this way are 8 seconds, since GitHub takes 500 new results
+   an hour. One that Rivet never heard of and that did not change in the hour
+   before goes last (`rivet.catch_up_later`): a repository's first run can
+   bring a thousand of them, and a push missed elsewhere does not wait for
+   those. Before one is worked on, GitHub is asked for it again: it may have
+   been closed while it waited. When GitHub doesn't know it, nothing is
+   stored. All of this takes turns by time: next comes the installation it
+   took the least time for since the start, and of that one the repository it
+   took the least time for, the rests included. So whoever has much to find
+   holds up nobody else. All paused installations (below) count as one here. A
+   pull request that is stored as open and is not on the list may be closed,
+   or the list was cut short: GitHub is asked about each, at one start up to
+   300 of a repository and 1,000 of an installation (`rivet.catch_up_ask`),
+   and what it says is stored. Each start begins with another repository, and
+   elsewhere in a longer row. Without an answer it stays as it was until the
+   next start. `rivet reconcile` lists all of them, and does the same at once,
+   for one repository. Neither finds a missed CI result: the next event about
+   it does.
 
 ### What does not use an attempt
 - **GitHub is away.** A network error, a 5xx, or a 403 or 429 that is a rate
@@ -160,9 +167,9 @@ that a repository was selected again, and that can be lost. So Rivet asks:
 - when any event about such a repository comes from that installation, before it
   is worked on. The event is only the reason to ask, since it may be from
   before the suspension: GitHub's answer is what counts;
-- at every start, a minute later, with the search for missed pull requests and
-  after the lists of those it can read. For up to 100 repositories: first one of
-  each installation, those paused last first, then another one of each.
+- at every start, a minute later, with the search for missed pull requests,
+  which it takes turns with. For up to 100 repositories: first one of each
+  installation, those paused last first, then another one of each.
 
 The question is a new access token for that repository, which Rivet needs
 anyway if the answer is yes; a token from before the suspension is not used for

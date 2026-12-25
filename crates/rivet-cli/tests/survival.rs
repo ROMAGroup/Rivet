@@ -6,7 +6,7 @@ use anyhow::Result;
 use rivet_cli::worker::{Forge, Turn, WorkerConfig, plan_catch_up, step, turn, work};
 use rivet_core::event::{ChangeRequestState, ChangeRequestStatus, InstallationChange};
 use rivet_core::repo::{Provider, RepoKey};
-use rivet_github::app::{CheckRun, GithubError, Outage, Whose};
+use rivet_github::app::{Access, CheckRun, GithubError, Outage, Whose};
 use rivet_index::git::testrepo::TestRepo;
 use rivet_index::mirror::FetchAuth;
 use rivet_store::{NewEvent, Store, now_ms};
@@ -72,6 +72,11 @@ impl TestForge {
     }
 }
 
+/// The installation of a repository.
+fn whose(name: &str) -> u64 {
+    if name == "elsewhere" { 2 } else { 1 }
+}
+
 impl Forge for TestForge {
     fn clone_url(&self, _: &RepoKey) -> String {
         self.remote.clone()
@@ -96,7 +101,7 @@ impl Forge for TestForge {
         self.note("(open)");
         assert!(most <= Duration::from_secs(10), "a push may wait for it");
         passes(self.open_takes.get());
-        assert_eq!(installation, if repo.name == "elsewhere" { 2 } else { 1 });
+        assert_eq!(installation, whose(&repo.name));
         if self.open_fails.get() == Some(&repo.name) {
             return Err(status(502, None));
         }
@@ -128,7 +133,7 @@ impl Forge for TestForge {
         most: Duration,
     ) -> Result<ChangeRequestState> {
         self.note("(one)");
-        assert_eq!(installation, if repo.name == "elsewhere" { 2 } else { 1 });
+        assert_eq!(installation, whose(&repo.name));
         assert!(most <= Duration::from_secs(10), "a push may wait for it");
         if let Some(Outage { seconds, .. }) = self.away.get() {
             return Err(status(503, seconds));
@@ -139,6 +144,11 @@ impl Forge for TestForge {
         let became = self.became.borrow().iter().find(is).cloned();
         let state = became.or_else(listed).ok_or_else(|| status(404, None))?;
         self.only_of(repo, id).map(|()| state)
+    }
+    fn access(&self, _: u64, _: &RepoKey, _: Duration) -> Result<Access> {
+        self.note("(access)");
+        passes(self.open_takes.get());
+        Ok(Access::None)
     }
     fn outage(&self) -> Option<Outage> {
         self.note("(itself)");
@@ -1426,6 +1436,109 @@ fn a_list_that_fails_lets_the_others_go_first() {
     s.until(HOUR * 3, |s| s.store.queue_counts().unwrap().pending == 0);
     let counts = s.store.queue_counts().unwrap();
     assert_eq!((counts.pending, counts.dead), (0, 0));
+}
+
+/// Nor does one with a lot to find, neither for its owner's other
+/// repositories nor for another owner's.
+#[test]
+fn one_with_a_lot_to_find_lets_the_others_go_first() {
+    let mut s = Setup::new("much", |_| Ok(()));
+    s.by_hand();
+    // In the order in which they are looked at.
+    for (name, seq) in [("a", 1), ("b", 2), ("elsewhere", 3)] {
+        s.store.note_repository(&repo(name), whose(name), seq).unwrap();
+    }
+    let many = (1..=50).map(|n| ("a", n)).chain([("b", 1), ("elsewhere", 1), ("elsewhere", 2)]);
+    *s.forge.open.borrow_mut() = Ok(many.map(|(name, n)| open_change(name, n, &s.head, NOW.get())).collect());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    let found = |s: &Setup, name, n| s.store.passport(&repo(name), n, &s.head).unwrap().is_some();
+    s.until(MINUTE + Duration::from_secs(1), |s| s.forge.times("(open)") == 3);
+    assert_eq!(s.forge.times("(open)"), 3, "each has its list first");
+    // 8 seconds for each: turns, and not all of `a` before it.
+    let took = s.until(HOUR, |s| found(s, "elsewhere", 1) && found(s, "elsewhere", 2) && found(s, "b", 1));
+    assert!(took < Duration::from_secs(50), "{took:?}");
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert!((1..=50).all(|n| found(&s, "a", n)));
+    // Nor does what is left of an earlier start go before what is new.
+    let more = (51..=100).map(|n| ("a", n)).chain([("elsewhere", 3)]);
+    let more: Vec<_> = more.map(|(name, n)| open_change(name, n, &s.head, NOW.get())).collect();
+    let (last, first) = more.split_last().unwrap();
+    *s.forge.open.borrow_mut() = Ok(first.to_vec());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| found(s, "a", 53));
+    *s.forge.open.borrow_mut() = Ok(more.clone());
+    s.cfg.shift = Arc::default();
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    let took = s.until(HOUR, |s| found(s, "elsewhere", last.number));
+    assert!(took < MINUTE + Duration::from_secs(40), "{took:?}");
+}
+
+/// An owner can have more repositories than a start looks at. That takes no
+/// place from another owner, whose last change may be from long ago.
+#[test]
+fn an_owner_with_many_repositories_leaves_places_for_the_others() {
+    let mut s = Setup::new("places", |_| Ok(()));
+    s.by_hand();
+    for i in 0..250 {
+        let change = open_change(&format!("r{i}"), 1, &s.head, NOW.get());
+        s.store.apply_change_request(&change, Some(1), 1).unwrap();
+        s.store.note_repository(&change.repo, 1, 1).unwrap();
+    }
+    s.store.note_repository(&repo("elsewhere"), 2, 1).unwrap();
+    *s.forge.open.borrow_mut() = Ok(vec![open_change("elsewhere", 1, &s.head, NOW.get())]);
+    for _ in 0..3 {
+        assert_eq!(plan_catch_up(&s.store, &s.cfg).unwrap(), 200);
+        let found = |s: &Setup| s.store.passport(&repo("elsewhere"), 1, &s.head).unwrap().is_some();
+        let took = s.until(MINUTE * 2, found);
+        assert!(took < MINUTE + Duration::from_secs(20), "{took:?}");
+        // The next start has a queue of its own.
+        s.store.connection().execute("DELETE FROM passports", []).unwrap();
+        s.store.connection().execute("UPDATE events SET state = 'done' WHERE state = 'pending'", []).unwrap();
+        passes(Duration::from_secs(7));
+    }
+}
+
+/// Nor does one with thousands to ask about use up what another may ask.
+#[test]
+fn how_many_are_asked_about_is_counted_for_each_installation() {
+    let mut s = Setup::new("asks", |_| Ok(()));
+    s.by_hand();
+    let names: Vec<String> = (0..5).map(|i| format!("r{i}")).chain(["elsewhere".to_string()]).collect();
+    for name in &names {
+        for n in 1..=if name == "elsewhere" { 10 } else { 310 } {
+            s.store.apply_change_request(&open_change(name, n, &s.head, NOW.get()), Some(whose(name)), 1).unwrap();
+        }
+        s.store.note_repository(&repo(name), whose(name), 1).unwrap();
+    }
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == names.len());
+    let sql = "SELECT COUNT(*) FROM events WHERE kind = 'rivet.catch_up_ask' AND payload ->> '$.installation.id' = ?1";
+    let asks = |id: u64| s.store.connection().query_row(sql, [id as i64], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!((asks(1), asks(2)), (1000, 10));
+}
+
+/// Asking many paused ones whether they are back takes a while. It takes
+/// turns with what was found, as if they were one owner.
+#[test]
+fn paused_ones_do_not_hold_up_what_was_found() {
+    let mut s = Setup::new("paused", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    for id in 10..110 {
+        let removed = vec![repo(&format!("p{id}"))];
+        let gone = InstallationChange { installation_id: id, added: vec![], removed, uninstalled: true };
+        s.store.apply_installation(&gone, 2).unwrap();
+    }
+    s.forge.open_takes.set(Duration::from_secs(1));
+    *s.forge.open.borrow_mut() = Ok((1..=3).map(|n| open_change("a", n, &s.head, NOW.get())).collect());
+    assert_eq!(plan_catch_up(&s.store, &s.cfg).unwrap(), 101);
+    let all = |s: &Setup| (1..=3).all(|n| s.store.passport(&repo("a"), n, &s.head).unwrap().is_some());
+    let took = s.until(HOUR, all);
+    assert!(took < MINUTE + Duration::from_secs(60), "{took:?}");
+    let asked = s.forge.times("(access)");
+    assert!((3..20).contains(&asked), "{asked}: they have their turns, too");
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.forge.times("(access)"), 100);
 }
 
 /// GitHub limits an installation as a whole: one list is enough to know.

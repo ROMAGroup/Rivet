@@ -95,6 +95,22 @@ pub struct ClaimedEvent {
     pub received_at_ms: i64,
 }
 
+/// What waits of one repository in one of Rivet's own queues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnWaiting {
+    /// The first event, for [`Store::claim`].
+    pub seq: i64,
+    /// The repository's full name.
+    pub repo: Option<String>,
+    /// Its installation.
+    pub installation: Option<u64>,
+    /// Whether these only ask GitHub something. The others have a change
+    /// request to work on.
+    pub asks: bool,
+    /// Whether the repository was out of reach when last heard of.
+    pub paused: bool,
+}
+
 /// What [`Store::claim_next_unless`] found.
 #[derive(Debug, Clone)]
 pub enum Claim {
@@ -104,6 +120,11 @@ pub enum Claim {
     More,
     /// No event is ready.
     None,
+}
+
+fn provider_of(seq: i64, name: &str) -> Result<Provider> {
+    let unknown = || StoreError::Corrupt(format!("event {seq} has unknown provider {name:?}"));
+    Provider::parse(name).ok_or_else(unknown)
 }
 
 /// Events passed over in one transaction, and bytes of their bodies: it
@@ -293,12 +314,62 @@ impl Store {
         let Some((seq, provider, kind, delivery_id, payload, before, received_at_ms)) = claimed else {
             return Ok(Claim::None);
         };
-        let provider = Provider::parse(&provider)
-            .ok_or_else(|| crate::StoreError::Corrupt(format!("event {seq} has unknown provider {provider:?}")))?;
+        let provider = provider_of(seq, &provider)?;
         let attempts = before + 1;
         let lease = Lease { seq, attempts, until_ms: now_ms + lease_ms };
         let event = ClaimedEvent { seq, lease, provider, kind, delivery_id, payload, attempts, received_at_ms };
         Ok(Claim::Event(Box::new(event)))
+    }
+
+    /// What is ready in one of Rivet's own queues, by repository, the oldest
+    /// first. Looks through the queue once, and changes nothing.
+    pub fn own_waiting(&self, queue: Queue, now_ms: i64) -> Result<Vec<OwnWaiting>> {
+        // A body that says nothing is a group of its own, and gets its turn.
+        let sql = "WITH ready AS (
+                       SELECT seq, CASE WHEN json_valid(CAST(payload AS TEXT)) THEN CAST(payload AS TEXT) END AS body
+                       FROM events
+                       WHERE ((state = 'pending' AND available_at_ms <= ?1)
+                           OR (state = 'processing' AND lease_until_ms < ?1))
+                         AND CASE kind WHEN ?2 THEN 1 WHEN ?3 THEN 1 WHEN ?4 THEN 2 ELSE 0 END = ?5),
+                   groups AS (
+                       SELECT MIN(seq) AS first, CAST(body ->> '$.repository.full_name' AS TEXT) AS name,
+                           CAST(body ->> '$.installation.id' AS INTEGER) AS id, (body -> '$.change') IS NULL AS asks
+                       FROM ready GROUP BY 2, 3, 4)
+                   SELECT first, name, id, asks,
+                       EXISTS (SELECT 1 FROM repositories WHERE repo = 'github:' || name AND active = 0)
+                   FROM groups ORDER BY first";
+        let mut q = self.conn.prepare_cached(sql)?;
+        let rows = q.query_map(params![now_ms, CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER, queue as i64], |r| {
+            let installation = r.get::<_, Option<i64>>(2)?.and_then(|id| u64::try_from(id).ok());
+            Ok(OwnWaiting { seq: r.get(0)?, repo: r.get(1)?, installation, asks: r.get(3)?, paused: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Leases this event for `lease_ms`, if it is ready.
+    pub fn claim(&self, seq: i64, now_ms: i64, lease_ms: i64) -> Result<Option<ClaimedEvent>> {
+        let sql = "UPDATE events SET state = 'processing', attempts = attempts + 1, lease_until_ms = ?3
+                   WHERE seq = ?1 AND ((state = 'pending' AND available_at_ms <= ?2)
+                                    OR (state = 'processing' AND lease_until_ms < ?2))
+                   RETURNING provider, kind, delivery_id, payload, attempts, received_at_ms";
+        let until_ms = now_ms + lease_ms;
+        let event = self.conn.query_row(sql, params![seq, now_ms, until_ms], |r| {
+            let (provider, attempts) = (r.get::<_, String>(0)?, r.get(4)?);
+            let event = ClaimedEvent {
+                seq,
+                lease: Lease { seq, attempts, until_ms },
+                provider: Provider::Github,
+                kind: r.get(1)?,
+                delivery_id: r.get(2)?,
+                payload: r.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default(),
+                attempts,
+                received_at_ms: r.get(5)?,
+            };
+            Ok((provider, event))
+        });
+        let Some((provider, event)) = event.optional()? else { return Ok(None) };
+        let provider = provider_of(seq, &provider)?;
+        Ok(Some(ClaimedEvent { provider, ..event }))
     }
 
     /// Changes a claimed event, unless its lease is over. `more` are the
@@ -462,6 +533,53 @@ mod tests {
         store.append_event(&NewEvent { kind: CATCH_UP_LATER, ..ev("later", b"{}") }).unwrap();
         let age = store.queue_age(1_000_000).unwrap();
         assert!(age.pending_ms.is_some() && age.due_ms.is_none(), "{age:?}");
+    }
+
+    /// By repository, and whether there is a change request to work on. Each is
+    /// claimed once, like any other.
+    #[test]
+    fn rivets_own_queue_is_told_by_repository() {
+        let store = Store::open_in_memory().unwrap();
+        let about = |name: &str, id: u64, more: &str| {
+            format!(r#"{{"repository":{{"full_name":"o/{name}"}},"installation":{{"id":{id}}}{more}}}"#).into_bytes()
+        };
+        let found = r#","change":{"number":1}"#;
+        let all = [
+            (CATCH_UP, about("a", 4, found)),
+            (CATCH_UP, about("a", 4, found)),
+            (CATCH_UP_ASK, about("a", 4, r#","unlisted":7"#)),
+            (CATCH_UP, about("gone", 5, "")),
+            (CATCH_UP, b"\xff not JSON".to_vec()),
+            (CATCH_UP_LATER, about("b", 4, found)),
+            ("push", about("c", 4, "")),
+        ];
+        for (i, (kind, payload)) in all.iter().enumerate() {
+            store.append_event_for(&NewEvent { kind, ..ev(&format!("e{i}"), payload) }, 10).unwrap();
+        }
+        store.conn.execute("INSERT INTO repositories VALUES ('github:o/gone', 5, 0, 1)", []).unwrap();
+        let is = |seq, name: &str, id, asks, paused| {
+            let (repo, installation) = (Some(format!("o/{name}")), Some(id));
+            OwnWaiting { seq, repo, installation, asks, paused }
+        };
+        let broken = OwnWaiting { seq: 5, repo: None, installation: None, asks: true, paused: false };
+        assert!(store.own_waiting(Queue::Own, 9).unwrap().is_empty() && store.claim(1, 9, 50).unwrap().is_none());
+        let (first, ask) = (is(1, "a", 4, false, false), is(3, "a", 4, true, false));
+        assert_eq!(
+            store.own_waiting(Queue::Own, 10).unwrap(),
+            [first.clone(), ask.clone(), is(4, "gone", 5, true, true), broken]
+        );
+        assert_eq!(store.own_waiting(Queue::Later, 10).unwrap(), [is(6, "b", 4, false, false)]);
+        let ev = store.claim(1, 10, 50).unwrap().unwrap();
+        assert_eq!((ev.delivery_id.as_str(), ev.attempts, &ev.payload), ("e0", 1, &all[0].1));
+        assert!(store.claim(1, 10, 50).unwrap().is_none(), "it is leased");
+        assert_eq!(store.own_waiting(Queue::Own, 10).unwrap()[..2], [is(2, "a", 4, false, false), ask]);
+        // Its worker vanished: then it is there again.
+        assert_eq!(store.own_waiting(Queue::Own, 61).unwrap()[0], first);
+        let again = store.claim(1, 61, 50).unwrap().unwrap();
+        assert_eq!(again.attempts, 2);
+        assert!(store.complete(ev.lease, "late").is_err());
+        store.complete(again.lease, "ok").unwrap();
+        assert!(store.claim(1, 500, 50).unwrap().is_none());
     }
 
     #[test]

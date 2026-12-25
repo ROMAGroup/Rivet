@@ -368,7 +368,7 @@ fn thousands_of_repositories_do_not_take_a_transaction_each() {
     let pages = log(&w) - before;
     assert!(pages < MANY as u64, "{pages} pages");
     assert_eq!(w.count("repository_ids"), MANY as i64);
-    assert_eq!(w.store.repositories(9999).unwrap().len(), MANY);
+    assert_eq!(w.store.repositories().unwrap().len(), MANY);
     w.send("installation", By(4, None), json!({ "action": "deleted", "repositories": list("studio") }));
-    assert!(w.store.repositories(9999).unwrap().is_empty());
+    assert!(w.store.repositories().unwrap().is_empty());
 }
