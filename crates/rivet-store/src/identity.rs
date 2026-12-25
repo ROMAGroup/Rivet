@@ -10,7 +10,7 @@
 //! now, wherever it was: a renamed repository keeps its history, and so does
 //! one that gets its old name back. Nothing is deleted.
 
-use crate::{Result, Store, int};
+use crate::{AT_ONCE, Result, Store, int};
 use rivet_core::RepoKey;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -60,28 +60,59 @@ fn kept(conn: &Connection, name: &str, id: i64) -> Result<(Option<i64>, Option<S
     Ok((holder.optional()?, place.optional()?))
 }
 
+fn name_change(conn: &Connection, seen: &SeenRepository) -> Result<NameChange> {
+    let (name, id) = (seen.repo.to_string(), int(seen.provider_id)?);
+    let (holder, place) = kept(conn, &name, id)?;
+    if holder == Some(id) {
+        return Ok(NameChange::Nothing);
+    }
+    if holder.is_none() && place.is_none() {
+        // Stored before ids were. The same installation is the same
+        // owner. Another may be the same owner's too, who then starts
+        // afresh once: better than to show a stranger what isn't theirs.
+        let sql = "SELECT installation_id FROM repositories WHERE repo = ?1";
+        let known: Option<i64> = conn.query_row(sql, [&name], |r| r.get(0)).optional()?;
+        let now = seen.installation_id.map(int).transpose()?;
+        if known.is_none() || now.is_none() || known == now {
+            return Ok(NameChange::New);
+        }
+    }
+    // One that was set aside had no name.
+    let from = place.and_then(|p| RepoKey::parse(&p).ok());
+    Ok(NameChange::Moves { taken: holder.is_some(), from })
+}
+
 impl Store {
     /// What [`Store::recognize`] will change for this repository.
     pub fn name_change(&self, seen: &SeenRepository) -> Result<NameChange> {
-        let (name, id) = (seen.repo.to_string(), int(seen.provider_id)?);
-        let (holder, place) = kept(&self.conn, &name, id)?;
-        if holder == Some(id) {
-            return Ok(NameChange::Nothing);
-        }
-        if holder.is_none() && place.is_none() {
-            // Stored before ids were. The same installation is the same
-            // owner. Another may be the same owner's too, who then starts
-            // afresh once: better than to show a stranger what isn't theirs.
-            let sql = "SELECT installation_id FROM repositories WHERE repo = ?1";
-            let known: Option<i64> = self.conn.query_row(sql, [&name], |r| r.get(0)).optional()?;
-            let now = seen.installation_id.map(int).transpose()?;
-            if known.is_none() || now.is_none() || known == now {
-                return Ok(NameChange::New);
+        name_change(&self.conn, seen)
+    }
+
+    /// As [`Store::recognize`] for each of these, up to the first whose name
+    /// moves, but many at once. Returns how many it did.
+    pub fn recognize_new(&mut self, all: &[SeenRepository]) -> Result<usize> {
+        let mut done = 0;
+        loop {
+            match all.get(done).map(|seen| self.name_change(seen)).transpose()? {
+                Some(NameChange::Nothing) => done += 1, // nearly always, and nothing to write
+                Some(NameChange::New) => break,
+                Some(NameChange::Moves { .. }) | None => return Ok(done),
             }
         }
-        // One that was set aside had no name.
-        let from = place.and_then(|p| RepoKey::parse(&p).ok());
-        Ok(NameChange::Moves { taken: holder.is_some(), from })
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for seen in all.iter().skip(done).take(AT_ONCE) {
+            match name_change(&tx, seen)? {
+                NameChange::Nothing => {}
+                NameChange::New => {
+                    let new = params![int(seen.provider_id)?, seen.repo.to_string()];
+                    tx.execute("INSERT INTO repository_ids (provider_id, repo) VALUES (?1, ?2)", new)?;
+                }
+                NameChange::Moves { .. } => break,
+            }
+            done += 1;
+        }
+        tx.commit()?;
+        Ok(done)
     }
 
     /// Makes the name stand for this repository from now on: sets aside what
@@ -169,6 +200,103 @@ mod tests {
         }
         let all: i64 = s.conn.query_row("SELECT COUNT(*) FROM change_requests", [], |r| r.get(0)).unwrap();
         assert_eq!(all, 800, "nothing is lost");
+    }
+
+    /// Whatever stops a renaming, at whichever table: a part of what is known
+    /// under one name and a part under the other would be mixed up for good.
+    #[test]
+    fn a_renaming_that_fails_changes_nothing() {
+        let mut s = Store::open_in_memory().unwrap();
+        let named = |name: &str, provider_id| SeenRepository {
+            repo: RepoKey::parse(&format!("github:roma/{name}")).unwrap(),
+            provider_id,
+            installation_id: Some(1),
+        };
+        let columns = |s: &Store, table: &str| -> Vec<String> {
+            let mut q = s.conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let n = q.column_count();
+            let text = |r: &rusqlite::Row<'_>, i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}"));
+            let rows = q.query_map([], |r| (0..n).map(|i| text(r, i)).collect::<rusqlite::Result<Vec<_>>>()).unwrap();
+            rows.map(|r| r.unwrap().join(" ")).collect()
+        };
+        let all = |s: &Store| TABLES.iter().chain(&["repository_ids"]).map(|t| columns(s, t)).collect::<Vec<_>>();
+        for (name, id) in [("a", 1), ("b", 2)] {
+            let seen = named(name, id);
+            s.recognize(&seen, 1).unwrap();
+            // A row in every table, whatever else it holds.
+            s.conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON").unwrap();
+            for table in TABLES {
+                let mut q = s.conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")).unwrap();
+                let names: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(|n| n.unwrap()).collect();
+                let value = |n: &String| if n == "repo" { format!("'{}'", seen.repo) } else { id.to_string() };
+                let values: Vec<String> = names.iter().map(value).collect();
+                let sql = format!("INSERT INTO {table} ({}) VALUES ({})", names.join(","), values.join(","));
+                s.conn.execute(&sql, []).unwrap();
+            }
+        }
+        let before = all(&s);
+        assert!(before.iter().all(|rows| rows.len() == 2), "{before:?}");
+        // The first repository takes the name of the second.
+        for table in TABLES.iter().chain(&["repository_ids"]) {
+            for (name, what) in [("aside", "NEW.repo LIKE '%#%'"), ("here", "NEW.repo = 'github:roma/b'")] {
+                let stop = format!(
+                    "CREATE TEMP TRIGGER stop BEFORE UPDATE ON main.{table} WHEN {what}
+                     BEGIN SELECT RAISE(ABORT, 'stopped'); END"
+                );
+                s.conn.execute_batch(&stop).unwrap();
+                assert!(s.recognize(&named("b", 1), 9).is_err(), "{table} {name}");
+                s.conn.execute_batch("DROP TRIGGER stop").unwrap();
+                assert_eq!(all(&s), before, "{table} {name}");
+            }
+        }
+        s.recognize(&named("b", 1), 9).unwrap();
+        assert!(all(&s).iter().zip(&before).all(|(now, old)| now != old));
+    }
+
+    /// Many at once end as one by one, whatever a list says, and however
+    /// often a name is in it.
+    #[test]
+    fn many_at_once_end_as_one_by_one() {
+        let mut random = 11_u64;
+        let mut below = |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % n
+        };
+        let mut both = [Store::open_in_memory().unwrap(), Store::open_in_memory().unwrap()];
+        for seq in 1..=300 {
+            let list: Vec<SeenRepository> = (0..=below(6))
+                .map(|_| SeenRepository {
+                    repo: RepoKey::parse(&format!("github:o{}/r", below(30))).unwrap(),
+                    provider_id: below(30) + 100,
+                    installation_id: Some(below(2)),
+                })
+                .collect();
+            // Some are known from before the ids were kept.
+            let (old, by) = (RepoKey::parse(&format!("github:o{}/r", below(30))).unwrap(), below(2));
+            both.iter().for_each(|s| s.note_repository(&old, by, seq).unwrap());
+            for seen in &list {
+                both[0].recognize(seen, seq).unwrap();
+            }
+            let mut next = 0;
+            while next < list.len() {
+                match both[1].recognize_new(&list[next..]).unwrap() {
+                    0 => {
+                        both[1].recognize(&list[next], seq).unwrap();
+                        next += 1;
+                    }
+                    n => next += n,
+                }
+            }
+            let [one, many] = both.each_ref().map(|s| {
+                let sql = "SELECT provider_id || ' ' || repo FROM repository_ids
+                           UNION ALL SELECT repo || installation_id FROM repositories ORDER BY 1";
+                let mut q = s.conn.prepare(sql).unwrap();
+                q.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<Vec<String>>>().unwrap()
+            });
+            assert_eq!(one, many, "{seq}: {list:?}");
+        }
     }
 
     #[test]

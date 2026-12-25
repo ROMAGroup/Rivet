@@ -40,6 +40,8 @@ struct TestForge {
     away: Cell<Option<Outage>>,
     /// The open pull requests, or the status that asking for them gets.
     open: RefCell<Result<Vec<ChangeRequestState>, u16>>,
+    /// What GitHub says when asked about one of them. It knows no other.
+    became: RefCell<Vec<ChangeRequestState>>,
     /// How long that takes.
     open_takes: Cell<Duration>,
     /// The repository it fails for, whatever `open` says.
@@ -97,6 +99,16 @@ impl Forge for TestForge {
             })
             .map(|all| all.iter().filter(|c| c.repo == *repo).cloned().collect())
     }
+    fn change(&self, installation: u64, repo: &RepoKey, number: u64, most: Duration) -> Result<ChangeRequestState> {
+        self.note("(one)");
+        assert_eq!(installation, if repo.name == "elsewhere" { 2 } else { 1 });
+        assert!(most <= Duration::from_secs(10), "a push may wait for it");
+        if let Some(Outage { seconds, .. }) = self.away.get() {
+            return Err(status(503, seconds));
+        }
+        let all = self.became.borrow();
+        all.iter().find(|c| c.repo == *repo && c.number == number).cloned().ok_or_else(|| status(404, None))
+    }
     fn outage(&self) -> Option<Outage> {
         self.note("(itself)");
         self.away.get()
@@ -127,6 +139,7 @@ impl Setup {
             publish: RefCell::new(Box::new(publish)),
             away: Cell::new(None),
             open: RefCell::new(Ok(Vec::new())),
+            became: RefCell::default(),
             open_takes: Cell::default(),
             open_fails: Cell::default(),
         };
@@ -660,14 +673,15 @@ fn mute_tls_host(dir: &Path) -> (Running, u16) {
     (child, port)
 }
 
-/// The real `rivet worker`, whose GitHub hands out tokens and lists one
-/// open pull request, and whose Git host never answers.
+/// The real `rivet worker`, whose GitHub hands out tokens, lists one open
+/// pull request, says that number 2 was merged and knows no other, and whose
+/// Git host never answers.
 #[cfg(unix)]
 struct Worker {
     dir: PathBuf,
     api: String,
     git: u16,
-    /// Head and base of the pull request.
+    /// Head and base of the pull requests.
     head: Arc<Mutex<String>>,
 }
 
@@ -683,14 +697,21 @@ impl Worker {
         let h = head.clone();
         std::thread::spawn(move || {
             for req in api.incoming_requests() {
-                let answer = if req.url().contains("/pulls?") {
-                    let side = |name: &str| serde_json::json!({ "ref": name, "sha": *h.lock().unwrap() });
-                    serde_json::json!([{ "number": 1, "title": "t", "state": "open",
-                        "updated_at": "2026-12-13T10:00:00Z", "base": side("main"), "head": side("f") }])
+                let side = |name: &str| serde_json::json!({ "ref": name, "sha": *h.lock().unwrap() });
+                let (code, answer) = if req.url().contains("/pulls?") {
+                    let one = serde_json::json!([{ "number": 1, "title": "t", "state": "open",
+                        "updated_at": "2026-12-13T10:00:00Z", "base": side("main"), "head": side("f") }]);
+                    (200, one)
+                } else if req.url().ends_with("/repos/roma/a/pulls/2") {
+                    let two = serde_json::json!({ "number": 2, "title": "t", "state": "closed", "merged": true,
+                        "updated_at": "2026-12-13T10:00:00Z", "base": side("main"), "head": side("f") });
+                    (200, two)
+                } else if req.url().contains("/pulls/") {
+                    (404, serde_json::json!({ "message": "Not Found" }))
                 } else {
-                    serde_json::json!({ "token": "ghs_x", "expires_at": "2999-01-01T00:00:00Z" })
+                    (201, serde_json::json!({ "token": "ghs_x", "expires_at": "2999-01-01T00:00:00Z" }))
                 };
-                let _ = req.respond(tiny_http::Response::from_string(answer.to_string()).with_status_code(201));
+                let _ = req.respond(tiny_http::Response::from_string(answer.to_string()).with_status_code(code));
             }
         });
         Worker { dir, api: base, git: silent_host(), head }
@@ -899,6 +920,34 @@ fn reconcile_gets_its_turn_beside_a_busy_worker() {
     assert!(store.passport(&repo("a"), 1, &head).unwrap().is_some());
 }
 
+/// Nor does a list say why something is not on it. The answer about one can
+/// be missing without the others going unasked.
+#[test]
+#[cfg(unix)]
+fn reconcile_asks_what_became_of_what_is_not_listed() {
+    let w = Worker::new("closed");
+    let store = Store::open(&w.db()).unwrap();
+    store.note_repository(&repo("a"), 1, 1).unwrap();
+    let remote = TestRepo::new("closed-src");
+    let head = remote.commit(&[("a.rs", "fn a() {}\n")], "a");
+    let mirrors = WorkerConfig::new(w.dir.join("repos")).mirrors();
+    mirrors.fetch(&repo("a"), &remote.path().display().to_string(), &[&head], None).unwrap();
+    *w.head.lock().unwrap() = head.clone();
+    // Number 2 was merged within the second of the last that Rivet heard.
+    let at = 1_797_156_000_000; // 2026-12-13T10:00:00Z
+    for number in [2, 3] {
+        store.apply_change_request(&open_change("a", number, &head, at), Some(1), 5).unwrap();
+    }
+    let mut cmd = w.run("reconcile", &["--no-publish", "--repo", "github:roma/a"]);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let status = |n| store.change_request(&repo("a"), n).unwrap().unwrap().status;
+    assert_eq!((status(1), status(2)), (ChangeRequestStatus::Open, ChangeRequestStatus::Merged));
+    assert_eq!(status(3), ChangeRequestStatus::Open, "nobody said that it is closed");
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(said.contains("1 open, 2 updated") && said.contains("#3 left as it was"), "{said}");
+}
+
 /// How long ago a file was changed.
 fn age(file: &Path) -> Duration {
     std::fs::metadata(file).unwrap().modified().unwrap().elapsed().unwrap_or_default()
@@ -911,6 +960,9 @@ fn the_worker_shows_that_it_is_alive_while_it_waits_but_not_while_it_works() {
     let mut s = Setup::new("beat", |_| Ok(()));
     let file = s.dir.join("beat");
     s.cfg.beat = Some(file.clone());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    assert!(file.exists(), "looking through a long queue takes time, too");
+    std::fs::remove_file(&file).unwrap();
     s.cfg.look_around = Duration::from_millis(50);
     assert!(!s.step());
     let long_ago = {
@@ -1089,6 +1141,44 @@ fn a_start_finds_what_was_missed_before_it() {
     assert_eq!(plan_catch_up(&s.store, &s.cfg).unwrap(), 1);
     s.until(MINUTE * 2, |_| false);
     assert_eq!((s.forge.times("(open)"), s.forge.times("a")), (2, published + 2));
+}
+
+/// A pull request that was closed meanwhile is on no list, but nor is one
+/// that a list had no time for. So GitHub is asked about each.
+#[test]
+fn a_start_finds_what_was_closed_before_it() {
+    let mut s = Setup::new("closed", |_| Ok(()));
+    s.by_hand();
+    for id in ["d1", "d2", "d3", "d4", "d5"] {
+        s.arrives(id, "a"); // its number
+        s.until(HOUR, |s| s.is_done(id));
+    }
+    let known = |s: &Setup, n: u64| s.store.change_request(&repo("a"), n).unwrap().unwrap();
+    let pushed = s.remote.commit(&[("a.rs", "fn a() {}\nfn b() {}\n")], "b");
+    let later =
+        |s: &Setup, n: u64| ChangeRequestState { updated_at_ms: known(s, n).updated_at_ms + 1000, ..known(s, n) };
+    *s.forge.open.borrow_mut() = Ok(vec![known(&s, 3)]);
+    *s.forge.became.borrow_mut() = vec![
+        ChangeRequestState { status: ChangeRequestStatus::Merged, ..later(&s, 1) },
+        // Within the second of the last that Rivet heard.
+        ChangeRequestState { status: ChangeRequestStatus::Closed, ..known(&s, 2) },
+        ChangeRequestState { head_sha: pushed.clone(), ..later(&s, 4) },
+    ];
+    let published = s.forge.times("a");
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    // GitHub goes away between the list and the questions.
+    s.until(MINUTE * 2, |s| s.forge.times("(open)") > 0);
+    s.forge.away.set(Some(Outage { seconds: None, whose: Whose::Everyone }));
+    s.until(MINUTE * 10, |_| false);
+    assert_eq!(s.store.open_change_requests(&repo("a")).unwrap().len(), 5, "no answer is no yes");
+    s.forge.away.set(None);
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    let open: Vec<u64> = s.store.open_change_requests(&repo("a")).unwrap().iter().map(|c| c.number).collect();
+    assert_eq!(open, [3, 4, 5], "nobody said that number 5 is closed");
+    assert_eq!((known(&s, 1).status, known(&s, 2).status), (ChangeRequestStatus::Merged, ChangeRequestStatus::Closed));
+    assert!(s.store.passport(&repo("a"), 4, &pushed).unwrap().is_some());
+    assert_eq!(s.forge.times("a"), published + 1, "only for number 4 there is something new");
+    assert_eq!((s.forge.times("(open)"), s.store.queue_counts().unwrap().dead), (1, 0));
 }
 
 /// What a webhook said since is newer than the list, also when it comes
@@ -1316,12 +1406,13 @@ fn catching_up_keeps_to_the_limits_of_github() {
     assert!((8..=16).contains(&results), "{results} in two minutes");
 }
 
-/// The three ways in which one known at its head has still been missed.
+/// The three ways in which one known at its head has still been missed, and
+/// one in which it only looks so.
 #[test]
 fn a_start_finds_what_only_looks_known() {
     let mut s = Setup::new("known", |_| Ok(()));
     s.by_hand();
-    for (id, _) in [("d1", 1), ("d2", 2), ("d3", 3)] {
+    for (id, _) in [("d1", 1), ("d2", 2), ("d3", 3), ("d4", 4)] {
         s.arrives(id, "a");
         s.until(HOUR, |s| s.is_done(id));
     }
@@ -1336,11 +1427,208 @@ fn a_start_finds_what_only_looks_known() {
     // At another head by the same time as the webhook's, which is right.
     let other = s.remote.commit(&[("a.rs", "fn other() {}\n")], "other");
     let tie = ChangeRequestState { head_sha: other.clone(), ..known(&s, 3) };
-    *s.forge.open.borrow_mut() = Ok(vec![reopened, known(&s, 2), tie]);
+    // Closed since, and the list does not know it yet.
+    let behind = known(&s, 4);
+    let updated_at_ms = behind.updated_at_ms + 1000;
+    let closed = ChangeRequestState { status: ChangeRequestStatus::Closed, updated_at_ms, ..behind.clone() };
+    s.store.apply_change_request(&closed, Some(1), 50).unwrap();
+    *s.forge.open.borrow_mut() = Ok(vec![reopened, known(&s, 2), tie, behind]);
     plan_catch_up(&s.store, &s.cfg).unwrap();
     s.until(MINUTE * 3, |_| false);
+    let sql = "SELECT outcome FROM events WHERE kind = 'rivet.catch_up' ORDER BY seq LIMIT 1";
+    let said: String = s.store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!((said.as_str(), known(&s, 4).status), ("4 open, 3 missed", ChangeRequestStatus::Closed));
     assert_eq!(known(&s, 1).status, ChangeRequestStatus::Open);
     assert!(s.store.passport(&repo("a"), 2, &s.head).unwrap().is_some());
     assert_eq!(known(&s, 3).head_sha, s.head);
     assert!(s.store.passport(&repo("a"), 3, &other).unwrap().is_none());
+}
+
+/// A repository's first run can take hours. What was missed in another one
+/// does not wait for it, nor does each start plan it anew.
+#[test]
+fn a_missed_push_goes_before_the_rest_of_a_first_run() {
+    let mut s = Setup::new("first", |_| Ok(()));
+    s.by_hand();
+    s.arrives("d1", "small");
+    s.until(HOUR, |s| s.is_done("d1"));
+    s.store.note_repository(&repo("big"), 1, 1).unwrap();
+    let day_ago = NOW.get() - 24 * 3_600_000;
+    let first: Vec<_> = (1..=60).map(|n| open_change("big", n, &s.head, day_ago)).collect();
+    let small = s.store.change_request(&repo("small"), 1).unwrap().unwrap();
+    *s.forge.open.borrow_mut() = Ok(first.iter().cloned().chain([small]).collect());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("big") >= 5);
+
+    // Rivet starts again, and misses a push and a new pull request.
+    let pushed = s.remote.commit(&[("a.rs", "fn a() {}\nfn b() {}\n")], "b");
+    let missed = [1, 2].map(|n| open_change("small", n, &pushed, NOW.get()));
+    *s.forge.open.borrow_mut() = Ok(first.into_iter().chain(missed).collect());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    let is_there = |s: &Setup, n| s.store.passport(&repo("small"), n, &pushed).unwrap().is_some();
+    let took = s.until(HOUR, |s| is_there(s, 1) && is_there(s, 2));
+    assert!(took < MINUTE * 2, "{took:?}");
+    let done = s.forge.times("big");
+    assert!(done < 30, "{done} of 60 went first");
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!((s.forge.times("big"), s.store.queue_counts().unwrap().dead), (60, 0), "and none is left out");
+    let sql = "SELECT COUNT(*) FROM events WHERE kind = 'rivet.catch_up_later'";
+    let planned: i64 = s.store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(planned, 60, "once each");
+}
+
+/// Also one that comes when a list has been due for a while.
+#[test]
+fn a_delivery_goes_before_a_list_that_is_due() {
+    let mut s = Setup::new("due", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    passes(MINUTE * 2);
+    s.says("new", "a");
+    assert_eq!(turn(&mut s.store, &s.forge, &s.cfg).unwrap(), Turn::Worked);
+    assert_eq!((s.is_done("new"), s.forge.times("(open)")), (true, 0));
+    turn(&mut s.store, &s.forge, &s.cfg).unwrap();
+    assert_eq!(s.forge.times("(open)"), 1);
+}
+
+/// The clock can jump, as when the machine was asleep. That is no reason to
+/// leave the other lists for as long again.
+#[test]
+fn the_rest_after_a_list_has_an_end() {
+    let mut s = Setup::new("asleep", |_| Ok(()));
+    s.by_hand();
+    for name in ["a", "b"] {
+        s.store.note_repository(&repo(name), 1, 1).unwrap();
+    }
+    s.forge.open_takes.set(HOUR * 9);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == 1);
+    s.forge.open_takes.set(Duration::ZERO);
+    let took = s.until(HOUR * 9, |s| s.forge.times("(open)") == 2);
+    assert!((MINUTE * 14..MINUTE * 16).contains(&took), "{took:?}");
+}
+
+/// Waits grow while GitHub fails at lists, and start over when it answers.
+#[test]
+fn a_list_that_is_answered_ends_the_long_waits() {
+    let mut s = Setup::new("again", |_| Ok(()));
+    s.by_hand();
+    for i in 0..12 {
+        s.store.note_repository(&repo(&format!("r{i}")), 1, 1).unwrap();
+    }
+    *s.forge.open.borrow_mut() = Err(502);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("(open)") == 6);
+    let wait = s.until(HOUR, |s| s.forge.times("(open)") == 7);
+    assert!(wait > MINUTE * 2, "{wait:?}");
+    *s.forge.open.borrow_mut() = Ok(vec![]);
+    s.until(HOUR, |s| s.forge.times("(open)") == 8);
+    *s.forge.open.borrow_mut() = Err(502);
+    s.until(HOUR, |s| s.forge.times("(open)") == 9);
+    let wait = s.until(HOUR, |s| s.forge.times("(open)") == 10);
+    assert!(wait < Duration::from_secs(15), "{wait:?}");
+}
+
+/// What was found belongs to its installation, and is as old as the look for
+/// it.
+#[test]
+fn what_was_missed_shares_the_limit_of_its_installation() {
+    let limit = || GithubError::Status {
+        status: 403,
+        what: "create check run".into(),
+        message: "API rate limit exceeded for installation ID 1.".into(),
+        retry_after: Some(900),
+    };
+    let mut s = Setup::new("shared", move |r| if r.name == "elsewhere" { Ok(()) } else { Err(limit().into()) });
+    s.by_hand();
+    for (name, installation) in [("a", 1), ("b", 1), ("elsewhere", 2)] {
+        s.store.note_repository(&repo(name), installation, 1).unwrap();
+    }
+    let all = ["a", "b", "elsewhere"].map(|name| open_change(name, 1, &s.head, NOW.get()));
+    *s.forge.open.borrow_mut() = Ok(all.to_vec());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("a") + s.forge.times("b") > 0);
+    s.arrives("d1", "c");
+    s.until(MINUTE * 10, |_| false);
+    assert_eq!(s.forge.times("a") + s.forge.times("b"), 1, "one was enough to know");
+    assert_eq!((s.forge.times("c"), s.forge.times("elsewhere")), (0, 1));
+    let sql = "SELECT COUNT(DISTINCT received_at_ms) FROM events WHERE kind = 'rivet.catch_up'";
+    let ages: i64 = s.store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(ages, 1);
+}
+
+/// Closed, and that missed too, while it waited to be worked on for the first time.
+#[test]
+fn what_was_closed_while_it_waited_is_not_stored_as_open() {
+    let mut s = Setup::new("waited", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("big"), 1, 1).unwrap();
+    let day_ago = NOW.get() - 24 * 3_600_000;
+    let first: Vec<_> = (1..=20).map(|n| open_change("big", n, &s.head, day_ago)).collect();
+    *s.forge.open.borrow_mut() = Ok(first.clone());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("big") >= 3);
+    // Rivet starts again, and misses that the last one was merged.
+    let merged =
+        ChangeRequestState { status: ChangeRequestStatus::Merged, updated_at_ms: NOW.get(), ..first[19].clone() };
+    *s.forge.open.borrow_mut() = Ok(first[..19].to_vec());
+    *s.forge.became.borrow_mut() = vec![merged];
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    let status = s.store.change_request(&repo("big"), 20).unwrap().unwrap().status;
+    assert_eq!(status, ChangeRequestStatus::Merged);
+}
+
+/// A question is about one: it does not lead to more of them.
+#[test]
+fn what_is_still_open_is_asked_about_once() {
+    let mut s = Setup::new("once", |_| Ok(()));
+    s.by_hand();
+    for id in ["d1", "d2", "d3"] {
+        s.arrives(id, "a");
+        s.until(HOUR, |s| s.is_done(id));
+    }
+    *s.forge.became.borrow_mut() = s.store.open_change_requests(&repo("a")).unwrap();
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.forge.times("(one)"), 3);
+}
+
+/// One that Rivet knows was missed, however long ago.
+#[test]
+fn a_push_missed_in_a_long_outage_goes_before_a_first_run() {
+    let mut s = Setup::new("known-old", |_| Ok(()));
+    s.by_hand();
+    s.arrives("d1", "small");
+    s.until(HOUR, |s| s.is_done("d1"));
+    s.arrives("d2", "big"); // so its list comes first
+    s.until(HOUR, |s| s.is_done("d2"));
+    let pushed = s.remote.commit(&[("a.rs", "fn a() {}\nfn b() {}\n")], "b");
+    let known = s.store.change_request(&repo("small"), 1).unwrap().unwrap();
+    let missed = ChangeRequestState { head_sha: pushed.clone(), updated_at_ms: known.updated_at_ms + 1000, ..known };
+    passes(HOUR * 24 * 30);
+    let day_ago = NOW.get() - 24 * 3_600_000;
+    let first = (11..=70).map(|n| open_change("big", n, &s.head, day_ago));
+    *s.forge.open.borrow_mut() = Ok(first.chain([missed]).collect());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    let took = s.until(HOUR, |s| s.store.passport(&repo("small"), 1, &pushed).unwrap().is_some());
+    assert!(took < MINUTE * 2, "{took:?}");
+}
+
+/// Each question is a request, and an installation has only so many.
+#[test]
+fn a_start_asks_about_so_many_and_no_more() {
+    let mut s = Setup::new("many-gone", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    for n in 1..=310 {
+        s.store.apply_change_request(&open_change("a", n, &s.head, 1), None, 0).unwrap();
+    }
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR * 24, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.forge.times("(one)"), 300);
+    // An older Rivet would take a question under the old name for a whole list.
+    let sql = "SELECT COUNT(*) FROM events WHERE kind = 'rivet.catch_up_ask'";
+    assert_eq!(s.store.connection().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 300);
 }

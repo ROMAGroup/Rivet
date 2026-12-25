@@ -112,9 +112,16 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    worker's time, and rest together, for longer each time, while GitHub fails at
    them; after an hour a list that still fails is given up. Between two pull
    requests found this way are 8 seconds, since GitHub takes 500 new results an
-   hour. `rivet reconcile` lists all of them, and does the same at once, for one
-   repository. Neither finds a missed CI result, or that a pull request was
-   closed: the next event about it does.
+   hour. One that Rivet never heard of and that did not change in the hour before
+   goes last (`rivet.catch_up_later`): a repository's first run can bring a
+   thousand of them, and a push missed elsewhere does not wait for those. Before
+   one is worked on GitHub is asked for it again: it may have been closed while
+   it waited. A pull request that is stored as open and is not on the list may
+   be closed, or the list was cut short: GitHub is asked about each, up to 300
+   at a start (`rivet.catch_up_ask`), and what it says is stored. Without an
+   answer it stays as it was. `rivet reconcile` lists all of them, and does the
+   same at once, for one repository. Neither finds a
+   missed CI result: the next event about it does.
 
 ### What does not use an attempt
 - **GitHub is away.** A network error, a 5xx, or a 403 or 429 that is a rate
@@ -381,6 +388,11 @@ in the other is two checks, not a re-run. A commit status has no suite and
 groups by its context. Only runs that really ran count: success as a pass, failure or timed out
 as a failure. A skipped, neutral, cancelled or stale run is evidence of
 neither, so it never makes a check look flaky or blamed on the base.
+While one of a check's name still runs on the base commit, the base says
+nothing about it. `ci-budget` sums up the other jobs of its run, so 2 and 4
+count for it only when the base commit ran the same ones: a pass there says
+nothing of a job that did not run there, nor a failure of one that did not run
+here.
 The base is the merge base the passport compares against; its result is
 known when CI also runs on the base branch. A base result that arrives
 after the passport was published is used at the next refresh.

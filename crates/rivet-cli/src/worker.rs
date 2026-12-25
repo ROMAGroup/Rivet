@@ -8,7 +8,7 @@
 
 use crate::holds::{FIRST_WAIT, Holds, MOST_WAIT, Who, doubled, ms};
 use anyhow::{Context, Result};
-use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiResult, DomainEvent};
+use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiConclusion, CiResult, DomainEvent};
 use rivet_core::passport::{ChangePassport, ChangedSymbol, PassportStats};
 use rivet_core::repo::{Provider, RepoKey};
 use rivet_github::NamedRepository;
@@ -25,10 +25,10 @@ use rivet_passport::{
 };
 use rivet_store::Store;
 use rivet_store::{
-    ApplyOutcome, CATCH_UP, Claim, ClaimedEvent, FailOutcome, Lease, NameChange, NewEvent, Queue, RetryPolicy,
-    SeenRepository, StoreError,
+    ApplyOutcome, CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER, Claim, ClaimedEvent, FailOutcome, Lease, NameChange,
+    NewEvent, Queue, RetryPolicy, SeenRepository, StoreError,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -50,6 +50,11 @@ pub trait Forge {
     /// last first, as many as can be had in `most`.
     fn open_changes(&self, _installation: u64, _repo: &RepoKey, _most: Duration) -> Result<Vec<ChangeRequestState>> {
         Ok(Vec::new())
+    }
+    /// One change request as it is now, open or not, asked for at most that
+    /// long.
+    fn change(&self, _installation: u64, repo: &RepoKey, number: u64, _most: Duration) -> Result<ChangeRequestState> {
+        anyhow::bail!("nobody to ask about {repo}#{number}")
     }
     /// What is wrong with the forge as a whole, asked in a way that has to
     /// do with no repository. `None` when it answers.
@@ -96,6 +101,10 @@ impl Forge for GithubForge {
 
     fn open_changes(&self, installation: u64, repo: &RepoKey, most: Duration) -> Result<Vec<ChangeRequestState>> {
         Ok(self.client.latest_pull_requests(installation, repo, most)?)
+    }
+
+    fn change(&self, installation: u64, repo: &RepoKey, number: u64, most: Duration) -> Result<ChangeRequestState> {
+        Ok(self.client.pull_request(installation, repo, number, most)?)
     }
 
     fn outage(&self) -> Option<Outage> {
@@ -357,7 +366,7 @@ pub fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<
     let done = finish(store, forge, cfg, &ev, &whose, result);
     cfg.shift.set_event(None);
     let end = (cfg.clock)();
-    if ev.kind == CATCH_UP {
+    if is_own(&ev.kind) {
         // Never more than half of the time, nor more results than GitHub takes.
         let found = whose.first() != Some(&Who::Missed);
         let rest = (end - now).clamp(if found { ms(BETWEEN_FOUND) } else { 0 }, ms(MOST_WAIT));
@@ -385,7 +394,10 @@ fn claim(store: &mut Store, cfg: &WorkerConfig, now: i64) -> rivet_store::Result
     if delivery.is_some() || lock(&cfg.shift.holds).until(&[Who::Missed], now).is_some() {
         return Ok(delivery);
     }
-    claim_from(Queue::Own, store, cfg, now)
+    match claim_from(Queue::Own, store, cfg, now)? {
+        None => claim_from(Queue::Later, store, cfg, now),
+        own => Ok(own),
+    }
 }
 
 fn claim_from(
@@ -614,7 +626,7 @@ pub fn drain(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result
 }
 
 fn process(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<String> {
-    if ev.kind == CATCH_UP {
+    if is_own(&ev.kind) {
         return catch_up(store, forge, cfg, ev);
     }
     let events = match rivet_github::normalize(&ev.kind, &ev.payload) {
@@ -675,13 +687,22 @@ fn process(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &Claime
 /// that one has nothing to do with it.
 fn recognize(store: &mut Store, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<Vec<RepoKey>> {
     let (installation_id, named) = rivet_github::named_repositories(&ev.payload);
-    let mut gone = Vec::new();
-    for NamedRepository { repo, id, left } in named {
-        let seen = SeenRepository { repo, provider_id: id, installation_id };
-        match store.name_change(&seen)? {
+    let seen = |n: NamedRepository| (SeenRepository { repo: n.repo, provider_id: n.id, installation_id }, n.left);
+    let (all, left): (Vec<_>, Vec<_>) = named.into_iter().map(seen).unzip();
+    let (mut next, mut gone) = (0, Vec::new());
+    while next < all.len() {
+        // An installation can bring thousands at once.
+        let new = store.recognize_new(&all[next..])?;
+        next += new;
+        if new > 0 {
+            continue;
+        }
+        let (seen, left) = (&all[next], left[next]);
+        next += 1;
+        match store.name_change(seen)? {
             // Unless it was only renamed.
             NameChange::Moves { taken, ref from } if left && (taken || from.is_none()) => {
-                gone.push(seen.repo);
+                gone.push(seen.repo.clone());
                 continue;
             }
             NameChange::Moves { taken, from } => {
@@ -695,7 +716,7 @@ fn recognize(store: &mut Store, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result
             }
             NameChange::Nothing | NameChange::New => {}
         }
-        store.recognize(&seen, ev.seq)?;
+        store.recognize(seen, ev.seq)?;
     }
     Ok(gone)
 }
@@ -828,19 +849,34 @@ fn refresh_ci(store: &Store, cfg: &WorkerConfig, p: &mut ChangePassport) -> Resu
     let mut facts = Vec::new();
     for r in &ci {
         let Some(conclusion) = r.conclusion.filter(|c| c.ran_and_failed()) else { continue };
-        let on_base = base.iter().filter(|b| b.source == r.source && b.name == r.name).filter_map(|b| b.conclusion);
+        let on_base: Vec<&CiResult> = base.iter().filter(|b| b.source == r.source && b.name == r.name).collect();
+        // A pass there covers what it saw, and so does a failure here. One
+        // workflow of those that share the name is enough: they have to agree
+        // anyway.
+        let comparable = |b: &&CiResult| {
+            let (there, here) = (summed_up(&base, b), summed_up(&ci, r));
+            let failed = b.conclusion.is_some_and(CiConclusion::ran_and_failed);
+            if failed { there.is_subset(&here) } else { here.is_subset(&there) }
+        };
         let passed_here = store.ci_rerun_passes(&p.repo, &p.head_sha, r.source, &r.name, r.check_suite)?;
         let flaky_elsewhere = store.ci_flaky_commits(&p.repo, r.source, &r.name, &p.head_sha)?;
         facts.push(FailureFacts {
             name: r.name.clone(),
             conclusion,
-            base: on_base.collect(),
+            base: on_base.iter().map(|b| b.conclusion).collect(),
+            base_ran_others: r.sums_up_others() && !on_base.is_empty() && !on_base.iter().any(comparable),
             passed_here,
             flaky_elsewhere,
         });
     }
     explain_failures(p, &facts);
     Ok(())
+}
+
+/// The jobs that ran beside this one in its workflow run.
+fn summed_up<'a>(all: &'a [CiResult], one: &CiResult) -> BTreeSet<&'a str> {
+    let beside = all.iter().filter(|r| r.app == one.app && r.check_suite == one.check_suite && r.name != one.name);
+    beside.filter(|r| r.conclusion != Some(CiConclusion::Skipped)).map(|r| r.name.as_str()).collect()
 }
 
 /// CI results for a commit, without Rivet's own check run and review gates.
@@ -1052,7 +1088,7 @@ fn build_passport(
         // the newest one. The newest stands in while a new head is analysed.
         let current = store.passport(&state.repo, other.number, &other.head_sha)?;
         if let Some(p) = current.map_or_else(|| store.latest_passport(&state.repo, other.number), |p| Ok(Some(p)))? {
-            let modules = p.changed_files.iter().map(|f| f.module.clone()).collect::<std::collections::BTreeSet<_>>();
+            let modules = p.changed_files.iter().map(|f| f.module.clone()).collect::<BTreeSet<_>>();
             // Only what changed is compared, not why Rivet said so.
             let symbols = p.changed_symbols.into_iter().map(|s| ChangedSymbol { evidence: vec![], ..s });
             open_changes.push(OpenChange {
@@ -1095,12 +1131,29 @@ const CATCH_UP_LIST: Duration = Duration::from_secs(10);
 /// in an hour, and everyone waits when it has had enough.
 const BETWEEN_FOUND: Duration = Duration::from_secs(8);
 
+/// A change request that Rivet never heard of and that did not change for this
+/// long was not missed just now: it was there before Rivet was. A repository
+/// can have a thousand of them, so they go last.
+const LONG_AGO: Duration = Duration::from_secs(60 * 60);
+
+/// How many are asked about in one look. The next start asks about the rest: an
+/// installation has some 5,000 requests an hour for everything.
+const ASKED_AT_ONCE: usize = 300;
+
+/// Whether Rivet planned an event itself, to look for what it missed.
+fn is_own(kind: &str) -> bool {
+    [CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER].contains(&kind)
+}
+
 /// The body of a [`CATCH_UP`] event: to look for changes of a repository that
 /// Rivet was never told about. With a change request in it, about that one.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CatchUp {
     repository: Named,
     installation: Numbered,
+    /// To ask what became of this one: it was open, and is not on the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unlisted: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     change: Option<ChangeRequestState>,
 }
@@ -1128,7 +1181,8 @@ pub fn plan_catch_up(store: &Store, cfg: &WorkerConfig) -> Result<usize> {
     for repo in store.repositories(CATCH_UP_MOST)? {
         let Some(id) = store.installation_for(&repo)? else { continue };
         let full_name = repo.full_name();
-        let look = CatchUp { repository: Named { full_name }, installation: Numbered { id }, change: None };
+        let look =
+            CatchUp { repository: Named { full_name }, installation: Numbered { id }, unlisted: None, change: None };
         let payload = serde_json::to_vec(&look)?;
         // A worker that starts over and over plans it once.
         if !waiting.contains(&payload) {
@@ -1147,7 +1201,8 @@ pub fn plan_catch_up(store: &Store, cfg: &WorkerConfig) -> Result<usize> {
     Ok(planned)
 }
 
-/// Whether a [`CATCH_UP`] event asks what is open, instead of naming one.
+/// Whether a [`CATCH_UP`] event only asks GitHub something: what is open, or
+/// what became of one.
 fn is_look_through(payload: &[u8]) -> bool {
     serde_json::from_slice::<CatchUp>(payload).is_ok_and(|c| c.change.is_none())
 }
@@ -1155,10 +1210,18 @@ fn is_look_through(payload: &[u8]) -> bool {
 /// Every change request found gets an event of its own: with that, each has
 /// its own time, attempts and place in the queue.
 fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<String> {
-    let CatchUp { repository, change, .. } = serde_json::from_slice(&ev.payload)?;
-    if let Some(state) = change {
-        // Sequence 0: a webhook with the same timestamp wins the tie.
-        store.apply_change_request(&state, None, 0)?;
+    let CatchUp { repository, unlisted, change, .. } = serde_json::from_slice(&ev.payload)?;
+    if let Some(found) = change {
+        // It may have waited for hours, and been closed with nobody told.
+        let now = match store.installation_for(&found.repo)? {
+            Some(id) => forge.change(id, &found.repo, found.number, CATCH_UP_LIST),
+            None => return Ok("nothing to catch up with: the App has left".into()),
+        };
+        let state = match now {
+            Err(e) if outage_of(&e).is_none() => found,
+            now => now?,
+        };
+        store.apply_change_request(&state, None, weight(&state))?;
         let current = store.change_request(&state.repo, state.number)?.unwrap_or(state);
         if current.status != ChangeRequestStatus::Open {
             return Ok(format!("#{} is {}", current.number, current.status.as_str()));
@@ -1169,15 +1232,44 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
     let Some(installation) = store.installation_for(&repo)? else {
         return Ok("nothing to catch up with: the App has left".into());
     };
-    let open = match forge.open_changes(installation, &repo, CATCH_UP_LIST) {
+    let now = match unlisted {
+        None => forge.open_changes(installation, &repo, CATCH_UP_LIST),
+        Some(number) => forge.change(installation, &repo, number, CATCH_UP_LIST).map(|state| vec![state]),
+    };
+    let now = match now {
         // The App may have left without a word, too.
         Err(e) if outage_of(&e).is_none() => return Ok(format!("could not catch up: {e:#}")),
-        open => open?,
+        now => now?,
     };
     cfg.shift.answered.store(true, Ordering::Relaxed);
+    // What an earlier start found may still wait.
+    let mut waiting = store.waiting(CATCH_UP)?;
+    waiting.extend(store.waiting(CATCH_UP_ASK)?);
+    waiting.extend(store.waiting(CATCH_UP_LATER)?);
+    let plan = |kind: &str, what: &str, unlisted, change| {
+        let repository = Named { full_name: repository.full_name.clone() };
+        let next = CatchUp { repository, installation: Numbered { id: installation }, unlisted, change };
+        let payload = serde_json::to_vec(&next)?;
+        if !waiting.contains(&payload) {
+            store.append_event(&NewEvent {
+                provider: Provider::Github,
+                delivery_id: &format!("catch-up:{repo}#{what}@{}", ev.seq),
+                kind,
+                payload: &payload,
+                received_at_ms: ev.received_at_ms,
+            })?;
+        }
+        anyhow::Ok(())
+    };
     let mut missed = 0;
-    for state in &open {
+    for state in &now {
+        if state.status != ChangeRequestStatus::Open {
+            let done = store.apply_change_request(state, None, CLOSED)?;
+            let newer = if done == ApplyOutcome::Applied { "" } else { ", but something newer is stored" };
+            return Ok(format!("#{} is {}{newer}", state.number, state.status.as_str()));
+        }
         let known = store.change_request(&repo, state.number)?;
+        let old = known.is_none() && state.updated_at_ms + ms(LONG_AGO) < ev.received_at_ms;
         let same = known.is_some_and(|k| {
             let open = k.status == ChangeRequestStatus::Open; // or it was opened again since
             k.updated_at_ms > state.updated_at_ms
@@ -1186,23 +1278,45 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
         if same && store.passport(&repo, state.number, &state.head_sha)?.is_some() {
             continue;
         }
-        let repository = Named { full_name: repository.full_name.clone() };
-        let found = CatchUp { repository, installation: Numbered { id: installation }, change: Some(state.clone()) };
-        let ev = NewEvent {
-            provider: Provider::Github,
-            delivery_id: &format!("catch-up:{repo}#{}@{}", state.number, ev.seq),
-            kind: CATCH_UP,
-            payload: &serde_json::to_vec(&found)?,
-            received_at_ms: ev.received_at_ms,
-        };
-        store.append_event(&ev)?;
+        let kind = if old { CATCH_UP_LATER } else { CATCH_UP };
+        plan(kind, &state.number.to_string(), None, Some(state.clone()))?;
         missed += 1;
     }
-    Ok(format!("{} open, {missed} missed", open.len()))
+    if unlisted.is_some() {
+        return Ok(format!("still open, {missed} missed"));
+    }
+    let mut gone = not_listed(store, &repo, &now)?;
+    gone.truncate(ASKED_AT_ONCE);
+    for number in &gone {
+        plan(CATCH_UP_ASK, &format!("{number}?"), Some(*number), None)?;
+    }
+    let asks = if gone.is_empty() { String::new() } else { format!(", {} to ask about", gone.len()) };
+    Ok(format!("{} open, {missed} missed{asks}", now.len()))
+}
+
+/// In place of a delivery's number, for what GitHub says of one that is not
+/// open any more: the last there is about it, also within the same second.
+/// (One that is opened again within that second stays closed until its next
+/// change.)
+const CLOSED: i64 = i64::MAX;
+
+/// What GitHub said of one, in place of a delivery's number.
+fn weight(state: &ChangeRequestState) -> i64 {
+    // 0: a webhook with the same timestamp wins the tie.
+    if state.status == ChangeRequestStatus::Open { 0 } else { CLOSED }
+}
+
+/// The change requests stored as open that a list of the open ones lacks.
+/// They may be closed, or the list was cut short: only GitHub knows.
+fn not_listed(store: &Store, repo: &RepoKey, listed: &[ChangeRequestState]) -> Result<Vec<u64>> {
+    let listed: HashSet<u64> = listed.iter().map(|c| c.number).collect();
+    let open = store.open_change_requests(repo)?;
+    Ok(open.into_iter().map(|c| c.number).filter(|n| !listed.contains(n)).collect())
 }
 
 /// Re-reads every open pull request from GitHub and applies any that are
-/// newer than what is stored, then analyses heads without a passport.
+/// newer than what is stored, then analyses heads without a passport. Asks
+/// about each that is stored as open and that GitHub does not list.
 /// Catches up after missed or failed webhook deliveries.
 pub fn reconcile(
     store: &Store,
@@ -1215,9 +1329,8 @@ pub fn reconcile(
     let token = client.installation_token(installation, repo)?;
     let open = client.open_pull_requests(&token, repo)?;
     let (mut applied, mut analysed) = (0, 0);
-    for state in &open {
-        // Sequence 0: a webhook with the same timestamp wins the tie.
-        if store.apply_change_request(state, Some(installation), 0)? == ApplyOutcome::Applied {
+    let mut catch_up = |state: &ChangeRequestState| -> Result<()> {
+        if store.apply_change_request(state, Some(installation), weight(state))? == ApplyOutcome::Applied {
             applied += 1;
         }
         let current = store.change_request(repo, state.number)?.unwrap_or_else(|| state.clone());
@@ -1233,8 +1346,19 @@ pub fn reconcile(
             analyse(store, forge, cfg, &current)?;
             analysed += 1;
         }
+        Ok(())
+    };
+    open.iter().try_for_each(&mut catch_up)?;
+    let mut unanswered = String::new();
+    for number in not_listed(store, repo, &open)? {
+        match client.pull_request(installation, repo, number, cfg.work) {
+            Ok(state) => catch_up(&state)?,
+            // The others may be answered.
+            Err(e) if e.outage().is_none() => unanswered += &format!(", #{number} left as it was: {e}"),
+            Err(e) => return Err(e.into()),
+        }
     }
-    Ok(format!("{} open, {applied} updated, {analysed} analysed", open.len()))
+    Ok(format!("{} open, {applied} updated, {analysed} analysed{unanswered}", open.len()))
 }
 
 #[cfg(test)]

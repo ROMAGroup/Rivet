@@ -16,13 +16,22 @@ use std::collections::HashSet;
 /// never told. Any delivery goes before them, whatever came first.
 pub const CATCH_UP: &str = "rivet.catch_up";
 
+/// As [`CATCH_UP`], to ask what became of one. A name of its own, as an older
+/// Rivet (after a rollback) would list the whole repository for each.
+pub const CATCH_UP_ASK: &str = "rivet.catch_up_ask";
+
+/// As [`CATCH_UP`], for what was there long before: all others go before it.
+pub const CATCH_UP_LATER: &str = "rivet.catch_up_later";
+
 /// Which of the waiting events are meant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Queue {
     /// What GitHub sent.
     Deliveries,
-    /// Rivet's own: [`CATCH_UP`].
+    /// Rivet's own: [`CATCH_UP`] and [`CATCH_UP_ASK`].
     Own,
+    /// Rivet's own that can wait: [`CATCH_UP_LATER`].
+    Later,
 }
 
 /// A verified delivery to store.
@@ -169,8 +178,8 @@ impl Store {
             pending_ms: since("SELECT MIN(received_at_ms) FROM events WHERE state = 'pending'", &[])?,
             due_ms: since(
                 "SELECT MIN(MAX(received_at_ms, available_at_ms)) FROM events
-                 WHERE state = 'pending' AND available_at_ms <= ?1 AND kind <> ?2",
-                &[&now_ms, &CATCH_UP], // which give way to all others, for as long as it takes
+                 WHERE state = 'pending' AND available_at_ms <= ?1 AND kind NOT IN (?2, ?3, ?4)",
+                &[&now_ms, &CATCH_UP, &CATCH_UP_ASK, &CATCH_UP_LATER], // which give way to all others, for as long as it takes
             )?,
         })
     }
@@ -208,7 +217,7 @@ impl Store {
     /// ran out is ready again; one that has used all its attempts that way
     /// goes dead instead of being handed out forever.
     pub fn claim_next(&mut self, now_ms: i64, lease_ms: i64, policy: RetryPolicy) -> Result<Option<ClaimedEvent>> {
-        for queue in [Queue::Deliveries, Queue::Own] {
+        for queue in [Queue::Deliveries, Queue::Own, Queue::Later] {
             if let Claim::Event(e) = self.claim_next_unless(queue, now_ms, lease_ms, policy, |_| None)? {
                 return Ok(Some(*e));
             }
@@ -249,9 +258,9 @@ impl Store {
                      WHERE seq = (SELECT seq FROM events
                                   WHERE ((state = 'pending' AND available_at_ms <= ?1)
                                       OR (state = 'processing' AND lease_until_ms < ?1))
-                                    AND (kind = ?2) = ?3
+                                    AND CASE kind WHEN ?2 THEN 1 WHEN ?3 THEN 1 WHEN ?4 THEN 2 ELSE 0 END = ?5
                                   ORDER BY seq LIMIT 1)",
-                    params![now_ms, CATCH_UP, queue == Queue::Own],
+                    params![now_ms, CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER, queue as i64],
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
@@ -434,15 +443,36 @@ mod tests {
         assert_eq!(next(&mut store, Queue::Own), "own1");
         assert_eq!(store.claim_next(10, 50, POLICY).unwrap().unwrap().delivery_id, "b");
         assert_eq!(next(&mut store, Queue::Deliveries), "none");
+        // Nor does one of Rivet's own wait for what can wait.
+        for new in [
+            NewEvent { kind: CATCH_UP_LATER, ..ev("later", b"{}") },
+            NewEvent { kind: CATCH_UP_ASK, ..ev("own3", b"{}") },
+        ] {
+            store.append_event(&new).unwrap();
+        }
+        assert_eq!((next(&mut store, Queue::Own), next(&mut store, Queue::Own)), ("own2".into(), "own3".into()));
+        assert_eq!(next(&mut store, Queue::Later), "later");
         // One whose worker vanished stays in its queue.
-        assert_eq!(next(&mut store, Queue::Own), "own2");
         let again = store.claim_next_unless(Queue::Own, 70, 50, POLICY, |_| None).unwrap();
         assert!(matches!(again, Claim::Event(e) if (e.delivery_id.as_str(), e.attempts) == ("own1", 2)));
         // Nor does it look as if deliveries had to wait, however long it does.
         let store = Store::open_in_memory().unwrap();
         store.append_event(&own("own")).unwrap();
+        store.append_event(&NewEvent { kind: CATCH_UP_ASK, ..ev("ask", b"{}") }).unwrap();
+        store.append_event(&NewEvent { kind: CATCH_UP_LATER, ..ev("later", b"{}") }).unwrap();
         let age = store.queue_age(1_000_000).unwrap();
         assert!(age.pending_ms.is_some() && age.due_ms.is_none(), "{age:?}");
+    }
+
+    #[test]
+    fn what_waits_is_told_by_its_kind() {
+        let mut store = Store::open_in_memory().unwrap();
+        for (id, kind) in [("a", "push"), ("b", CATCH_UP), ("c", CATCH_UP), ("d", CATCH_UP_LATER)] {
+            store.append_event(&NewEvent { kind, ..ev(id, id.as_bytes()) }).unwrap();
+        }
+        assert!(matches!(store.claim_next_unless(Queue::Own, 1, 50, POLICY, |_| None).unwrap(), Claim::Event(_)));
+        assert_eq!(store.waiting(CATCH_UP).unwrap(), HashSet::from([b"c".to_vec()]));
+        assert_eq!(store.waiting(CATCH_UP_LATER).unwrap(), HashSet::from([b"d".to_vec()]));
     }
 
     #[test]

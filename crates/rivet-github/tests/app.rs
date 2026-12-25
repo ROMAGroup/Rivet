@@ -276,6 +276,10 @@ fn a_list_ends_in_time() {
                 let url = req.url().to_string();
                 let json = "Content-Type: application/json".parse::<tiny_http::Header>().unwrap();
                 let say = |text: String| tiny_http::Response::from_string(text).with_header(json);
+                if url.ends_with("/pulls/7") {
+                    held.push(req);
+                    continue;
+                }
                 let Some((_, n)) = url.split_once("&page=") else {
                     let token = r#"{"token":"ghs_test","expires_at":"2099-01-01T00:00:00Z"}"#;
                     match page {
@@ -315,5 +319,32 @@ fn a_list_ends_in_time() {
             (Err(e), None) => assert!(e.outage().is_some(), "{e}"),
             (list, _) => panic!("page {page}: {list:?}"),
         }
+        // Nor does the question about one take longer.
+        let start = Instant::now();
+        let one = client.pull_request(42, &repo, 7, Duration::from_millis(700)).unwrap_err();
+        assert!(one.outage().is_some() && start.elapsed() < Duration::from_secs(3), "{one} {:?}", start.elapsed());
     }
+}
+
+/// Only a list that ran out of time is taken as it is. One that broke off is
+/// asked for again: else what is missing looks as if it was not there.
+#[test]
+fn a_list_that_breaks_off_is_no_list() {
+    let keys = Keys::new("breaks");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            let (code, text) = match req.url() {
+                u if u.ends_with("&page=1") => (200, longest_pulls(u)),
+                u if u.ends_with("&page=2") => (502, "{}".into()),
+                _ => (201, r#"{"token":"ghs_test","expires_at":"2099-01-01T00:00:00Z"}"#.into()),
+            };
+            req.respond(tiny_http::Response::from_string(text).with_status_code(code)).unwrap();
+        }
+    });
+    let client = AppClient::new(config(&keys, &base), false).unwrap();
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    let e = client.latest_pull_requests(42, &repo, Duration::from_secs(20)).unwrap_err();
+    assert!(e.outage().is_some(), "{e}");
 }

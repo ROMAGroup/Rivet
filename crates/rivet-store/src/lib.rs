@@ -18,7 +18,8 @@ mod work;
 
 pub use changes::ApplyOutcome;
 pub use events::{
-    Appended, CATCH_UP, Claim, ClaimedEvent, FailOutcome, Lease, NewEvent, Queue, QueueAge, QueueCounts, RetryPolicy,
+    Appended, CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER, Claim, ClaimedEvent, FailOutcome, Lease, NewEvent, Queue,
+    QueueAge, QueueCounts, RetryPolicy,
 };
 pub use identity::{NameChange, SeenRepository};
 pub use pushes::StoredPush;
@@ -178,6 +179,11 @@ fn set_wal(conn: &Connection) -> Result<()> {
         }
     }
 }
+
+/// Repositories written in one transaction: each waits for the disk once, so
+/// thousands take long one by one. No more, since a delivery that comes
+/// meanwhile needs the same lock.
+pub(crate) const AT_ONCE: usize = 500;
 
 /// SQLite integers are signed; ids above `i64::MAX` cannot come from a
 /// real provider, so they are refused rather than wrapped.

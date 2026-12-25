@@ -134,7 +134,10 @@ const EXPLANATIONS: &[(&str, &str)] = &[
         "Rivet stopped before it had read the change, after two tries, so nothing in it was analysed. Review it by hand, or split it; empty lists don't mean no impact.",
     ),
     ("no-test-found", "No test reaches the changed code. Consider adding one."),
-    ("coverage-not-checked", "Rivet does not read coverage, so a listed test may not exercise the changed lines."),
+    (
+        "coverage-not-checked",
+        "The change has so many files that not all were checked for a test that reaches them. For those in the evidence, look for tests by hand; `no-test-found` says nothing about them.",
+    ),
     ("list-truncated", "A list was cut to its size limit; the totals say how many there were."),
     (
         "analysis-limit",
@@ -335,6 +338,12 @@ mod tests {
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(lines[1]["error"]["code"], -32700);
         assert_eq!(lines[2]["id"], 2, "still serving after the bad line");
+    }
+
+    #[test]
+    fn a_change_with_too_many_files_to_check_is_explained_as_that() {
+        let text = EXPLANATIONS.iter().find(|(code, _)| *code == "coverage-not-checked").unwrap().1;
+        assert!(text.contains("many files") && !text.contains("does not read coverage"), "{text}");
     }
 
     #[test]

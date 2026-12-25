@@ -1,6 +1,6 @@
 //! Change requests, repositories and passports.
 
-use crate::{Result, Store, StoreError, int, uint};
+use crate::{AT_ONCE, Result, Store, StoreError, int, uint};
 use rivet_core::event::InstallationChange;
 use rivet_core::passport::ChangePassport;
 use rivet_core::{ChangeRequestState, ChangeRequestStatus, RepoKey};
@@ -165,11 +165,14 @@ impl Store {
                       ON CONFLICT (repo) DO UPDATE SET installation_id = excluded.installation_id,
                           active = excluded.active, updated_seq = excluded.updated_seq
                       WHERE excluded.updated_seq > repositories.updated_seq";
-        for repo in &change.added {
-            self.conn.execute(upsert, params![repo.to_string(), int(change.installation_id)?, true, seq])?;
-        }
-        for repo in &change.removed {
-            self.conn.execute(upsert, params![repo.to_string(), int(change.installation_id)?, false, seq])?;
+        for (repos, active) in [(&change.added, true), (&change.removed, false)] {
+            for some in repos.chunks(AT_ONCE) {
+                let tx = self.conn.unchecked_transaction()?;
+                for repo in some {
+                    tx.execute(upsert, params![repo.to_string(), int(change.installation_id)?, active, seq])?;
+                }
+                tx.commit()?;
+            }
         }
         if change.uninstalled {
             self.conn.execute(
@@ -337,6 +340,9 @@ mod tests {
         store.apply_installation(&gone, 3).unwrap();
         assert_eq!(store.repositories(10).unwrap(), [key("new"), key("old"), key("none")]);
         assert_eq!(store.repositories(1).unwrap(), [key("new")]);
+        let change = ChangeRequestState { repo: key("old"), ..state('2', 400, ChangeRequestStatus::Open) };
+        store.apply_change_request(&change, Some(4), 4).unwrap();
+        assert_eq!(store.repositories(10).unwrap(), [key("old"), key("new"), key("none")]);
     }
 
     #[test]

@@ -215,6 +215,14 @@ pub struct CiResult {
 }
 
 impl CiResult {
+    /// True for ROMA's `ci-budget`, also where a workflow calls it: it fails
+    /// when another job of its run was slow or failed. So how it ended on
+    /// another commit says something only if the same jobs ran there. GitHub
+    /// doesn't tell which jobs sum up others, hence by name.
+    pub fn sums_up_others(&self) -> bool {
+        self.source == CiSource::CheckRun && self.name.rsplit(" / ").next() == Some("ci-budget")
+    }
+
     /// True for ROMA's `review-gate` status and the workflow job that sets
     /// it. A review gate follows the review, not the build: it stays pending
     /// until the review passes, so it is not a CI result.
