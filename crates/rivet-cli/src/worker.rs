@@ -25,8 +25,8 @@ use rivet_passport::{
 };
 use rivet_store::Store;
 use rivet_store::{
-    ApplyOutcome, CATCH_UP, CATCH_UP_LATER, Claim, ClaimedEvent, FailOutcome, Lease, NameChange, NewEvent, Queue,
-    RetryPolicy, SeenRepository, StoreError,
+    ApplyOutcome, CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER, Claim, ClaimedEvent, FailOutcome, Lease, NameChange,
+    NewEvent, Queue, RetryPolicy, SeenRepository, StoreError,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -1136,9 +1136,13 @@ const BETWEEN_FOUND: Duration = Duration::from_secs(8);
 /// can have a thousand of them, so they go last.
 const LONG_AGO: Duration = Duration::from_secs(60 * 60);
 
+/// How many are asked about in one look. The next start asks about the rest: an
+/// installation has some 5,000 requests an hour for everything.
+const ASKED_AT_ONCE: usize = 300;
+
 /// Whether Rivet planned an event itself, to look for what it missed.
 fn is_own(kind: &str) -> bool {
-    [CATCH_UP, CATCH_UP_LATER].contains(&kind)
+    [CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER].contains(&kind)
 }
 
 /// The body of a [`CATCH_UP`] event: to look for changes of a repository that
@@ -1207,9 +1211,17 @@ fn is_look_through(payload: &[u8]) -> bool {
 /// its own time, attempts and place in the queue.
 fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<String> {
     let CatchUp { repository, unlisted, change, .. } = serde_json::from_slice(&ev.payload)?;
-    if let Some(state) = change {
-        // Sequence 0: a webhook with the same timestamp wins the tie.
-        store.apply_change_request(&state, None, 0)?;
+    if let Some(found) = change {
+        // It may have waited for hours, and been closed with nobody told.
+        let now = match store.installation_for(&found.repo)? {
+            Some(id) => forge.change(id, &found.repo, found.number, CATCH_UP_LIST),
+            None => return Ok("nothing to catch up with: the App has left".into()),
+        };
+        let state = match now {
+            Err(e) if outage_of(&e).is_none() => found,
+            now => now?,
+        };
+        store.apply_change_request(&state, None, weight(&state))?;
         let current = store.change_request(&state.repo, state.number)?.unwrap_or(state);
         if current.status != ChangeRequestStatus::Open {
             return Ok(format!("#{} is {}", current.number, current.status.as_str()));
@@ -1232,6 +1244,7 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
     cfg.shift.answered.store(true, Ordering::Relaxed);
     // What an earlier start found may still wait.
     let mut waiting = store.waiting(CATCH_UP)?;
+    waiting.extend(store.waiting(CATCH_UP_ASK)?);
     waiting.extend(store.waiting(CATCH_UP_LATER)?);
     let plan = |kind: &str, what: &str, unlisted, change| {
         let repository = Named { full_name: repository.full_name.clone() };
@@ -1251,8 +1264,9 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
     let mut missed = 0;
     for state in &now {
         if state.status != ChangeRequestStatus::Open {
-            store.apply_change_request(state, None, CLOSED)?;
-            return Ok(format!("#{} is {}", state.number, state.status.as_str()));
+            let done = store.apply_change_request(state, None, CLOSED)?;
+            let newer = if done == ApplyOutcome::Applied { "" } else { ", but something newer is stored" };
+            return Ok(format!("#{} is {}{newer}", state.number, state.status.as_str()));
         }
         let known = store.change_request(&repo, state.number)?;
         let old = known.is_none() && state.updated_at_ms + ms(LONG_AGO) < ev.received_at_ms;
@@ -1271,9 +1285,10 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
     if unlisted.is_some() {
         return Ok(format!("still open, {missed} missed"));
     }
-    let gone = not_listed(store, &repo, &now)?;
+    let mut gone = not_listed(store, &repo, &now)?;
+    gone.truncate(ASKED_AT_ONCE);
     for number in &gone {
-        plan(CATCH_UP, &format!("{number}?"), Some(*number), None)?;
+        plan(CATCH_UP_ASK, &format!("{number}?"), Some(*number), None)?;
     }
     let asks = if gone.is_empty() { String::new() } else { format!(", {} to ask about", gone.len()) };
     Ok(format!("{} open, {missed} missed{asks}", now.len()))
@@ -1281,7 +1296,15 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
 
 /// In place of a delivery's number, for what GitHub says of one that is not
 /// open any more: the last there is about it, also within the same second.
+/// (One that is opened again within that second stays closed until its next
+/// change.)
 const CLOSED: i64 = i64::MAX;
+
+/// What GitHub said of one, in place of a delivery's number.
+fn weight(state: &ChangeRequestState) -> i64 {
+    // 0: a webhook with the same timestamp wins the tie.
+    if state.status == ChangeRequestStatus::Open { 0 } else { CLOSED }
+}
 
 /// The change requests stored as open that a list of the open ones lacks.
 /// They may be closed, or the list was cut short: only GitHub knows.
@@ -1307,9 +1330,7 @@ pub fn reconcile(
     let open = client.open_pull_requests(&token, repo)?;
     let (mut applied, mut analysed) = (0, 0);
     let mut catch_up = |state: &ChangeRequestState| -> Result<()> {
-        // Sequence 0: a webhook with the same timestamp wins the tie.
-        let seq = if state.status == ChangeRequestStatus::Open { 0 } else { CLOSED };
-        if store.apply_change_request(state, Some(installation), seq)? == ApplyOutcome::Applied {
+        if store.apply_change_request(state, Some(installation), weight(state))? == ApplyOutcome::Applied {
             applied += 1;
         }
         let current = store.change_request(repo, state.number)?.unwrap_or_else(|| state.clone());

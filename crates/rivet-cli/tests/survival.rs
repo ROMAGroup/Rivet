@@ -101,7 +101,8 @@ impl Forge for TestForge {
     }
     fn change(&self, installation: u64, repo: &RepoKey, number: u64, most: Duration) -> Result<ChangeRequestState> {
         self.note("(one)");
-        assert!(installation == 1 && most <= Duration::from_secs(10), "a push may wait for it");
+        assert_eq!(installation, if repo.name == "elsewhere" { 2 } else { 1 });
+        assert!(most <= Duration::from_secs(10), "a push may wait for it");
         if let Some(Outage { seconds, .. }) = self.away.get() {
             return Err(status(503, seconds));
         }
@@ -1555,4 +1556,79 @@ fn what_was_missed_shares_the_limit_of_its_installation() {
     let sql = "SELECT COUNT(DISTINCT received_at_ms) FROM events WHERE kind = 'rivet.catch_up'";
     let ages: i64 = s.store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
     assert_eq!(ages, 1);
+}
+
+/// Closed, and that missed too, while it waited to be worked on for the first time.
+#[test]
+fn what_was_closed_while_it_waited_is_not_stored_as_open() {
+    let mut s = Setup::new("waited", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("big"), 1, 1).unwrap();
+    let day_ago = NOW.get() - 24 * 3_600_000;
+    let first: Vec<_> = (1..=20).map(|n| open_change("big", n, &s.head, day_ago)).collect();
+    *s.forge.open.borrow_mut() = Ok(first.clone());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("big") >= 3);
+    // Rivet starts again, and misses that the last one was merged.
+    let merged =
+        ChangeRequestState { status: ChangeRequestStatus::Merged, updated_at_ms: NOW.get(), ..first[19].clone() };
+    *s.forge.open.borrow_mut() = Ok(first[..19].to_vec());
+    *s.forge.became.borrow_mut() = vec![merged];
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    let status = s.store.change_request(&repo("big"), 20).unwrap().unwrap().status;
+    assert_eq!(status, ChangeRequestStatus::Merged);
+}
+
+/// A question is about one: it does not lead to more of them.
+#[test]
+fn what_is_still_open_is_asked_about_once() {
+    let mut s = Setup::new("once", |_| Ok(()));
+    s.by_hand();
+    for id in ["d1", "d2", "d3"] {
+        s.arrives(id, "a");
+        s.until(HOUR, |s| s.is_done(id));
+    }
+    *s.forge.became.borrow_mut() = s.store.open_change_requests(&repo("a")).unwrap();
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.forge.times("(one)"), 3);
+}
+
+/// One that Rivet knows was missed, however long ago.
+#[test]
+fn a_push_missed_in_a_long_outage_goes_before_a_first_run() {
+    let mut s = Setup::new("known-old", |_| Ok(()));
+    s.by_hand();
+    s.arrives("d1", "small");
+    s.until(HOUR, |s| s.is_done("d1"));
+    s.arrives("d2", "big"); // so its list comes first
+    s.until(HOUR, |s| s.is_done("d2"));
+    let pushed = s.remote.commit(&[("a.rs", "fn a() {}\nfn b() {}\n")], "b");
+    let known = s.store.change_request(&repo("small"), 1).unwrap().unwrap();
+    let missed = ChangeRequestState { head_sha: pushed.clone(), updated_at_ms: known.updated_at_ms + 1000, ..known };
+    passes(HOUR * 24 * 30);
+    let day_ago = NOW.get() - 24 * 3_600_000;
+    let first = (11..=70).map(|n| open_change("big", n, &s.head, day_ago));
+    *s.forge.open.borrow_mut() = Ok(first.chain([missed]).collect());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    let took = s.until(HOUR, |s| s.store.passport(&repo("small"), 1, &pushed).unwrap().is_some());
+    assert!(took < MINUTE * 2, "{took:?}");
+}
+
+/// Each question is a request, and an installation has only so many.
+#[test]
+fn a_start_asks_about_so_many_and_no_more() {
+    let mut s = Setup::new("many-gone", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    for n in 1..=310 {
+        s.store.apply_change_request(&open_change("a", n, &s.head, 1), None, 0).unwrap();
+    }
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR * 24, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.forge.times("(one)"), 300);
+    // An older Rivet would take a question under the old name for a whole list.
+    let sql = "SELECT COUNT(*) FROM events WHERE kind = 'rivet.catch_up_ask'";
+    assert_eq!(s.store.connection().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 300);
 }

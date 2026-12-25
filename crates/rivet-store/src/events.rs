@@ -16,6 +16,10 @@ use std::collections::HashSet;
 /// never told. Any delivery goes before them, whatever came first.
 pub const CATCH_UP: &str = "rivet.catch_up";
 
+/// As [`CATCH_UP`], to ask what became of one. A name of its own, as an older
+/// Rivet (after a rollback) would list the whole repository for each.
+pub const CATCH_UP_ASK: &str = "rivet.catch_up_ask";
+
 /// As [`CATCH_UP`], for what was there long before: all others go before it.
 pub const CATCH_UP_LATER: &str = "rivet.catch_up_later";
 
@@ -24,7 +28,7 @@ pub const CATCH_UP_LATER: &str = "rivet.catch_up_later";
 pub enum Queue {
     /// What GitHub sent.
     Deliveries,
-    /// Rivet's own: [`CATCH_UP`].
+    /// Rivet's own: [`CATCH_UP`] and [`CATCH_UP_ASK`].
     Own,
     /// Rivet's own that can wait: [`CATCH_UP_LATER`].
     Later,
@@ -174,8 +178,8 @@ impl Store {
             pending_ms: since("SELECT MIN(received_at_ms) FROM events WHERE state = 'pending'", &[])?,
             due_ms: since(
                 "SELECT MIN(MAX(received_at_ms, available_at_ms)) FROM events
-                 WHERE state = 'pending' AND available_at_ms <= ?1 AND kind NOT IN (?2, ?3)",
-                &[&now_ms, &CATCH_UP, &CATCH_UP_LATER], // which give way to all others, for as long as it takes
+                 WHERE state = 'pending' AND available_at_ms <= ?1 AND kind NOT IN (?2, ?3, ?4)",
+                &[&now_ms, &CATCH_UP, &CATCH_UP_ASK, &CATCH_UP_LATER], // which give way to all others, for as long as it takes
             )?,
         })
     }
@@ -254,9 +258,9 @@ impl Store {
                      WHERE seq = (SELECT seq FROM events
                                   WHERE ((state = 'pending' AND available_at_ms <= ?1)
                                       OR (state = 'processing' AND lease_until_ms < ?1))
-                                    AND CASE kind WHEN ?2 THEN 1 WHEN ?3 THEN 2 ELSE 0 END = ?4
+                                    AND CASE kind WHEN ?2 THEN 1 WHEN ?3 THEN 1 WHEN ?4 THEN 2 ELSE 0 END = ?5
                                   ORDER BY seq LIMIT 1)",
-                    params![now_ms, CATCH_UP, CATCH_UP_LATER, queue as i64],
+                    params![now_ms, CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER, queue as i64],
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
@@ -440,7 +444,10 @@ mod tests {
         assert_eq!(store.claim_next(10, 50, POLICY).unwrap().unwrap().delivery_id, "b");
         assert_eq!(next(&mut store, Queue::Deliveries), "none");
         // Nor does one of Rivet's own wait for what can wait.
-        for new in [NewEvent { kind: CATCH_UP_LATER, ..ev("later", b"{}") }, own("own3")] {
+        for new in [
+            NewEvent { kind: CATCH_UP_LATER, ..ev("later", b"{}") },
+            NewEvent { kind: CATCH_UP_ASK, ..ev("own3", b"{}") },
+        ] {
             store.append_event(&new).unwrap();
         }
         assert_eq!((next(&mut store, Queue::Own), next(&mut store, Queue::Own)), ("own2".into(), "own3".into()));
@@ -451,6 +458,7 @@ mod tests {
         // Nor does it look as if deliveries had to wait, however long it does.
         let store = Store::open_in_memory().unwrap();
         store.append_event(&own("own")).unwrap();
+        store.append_event(&NewEvent { kind: CATCH_UP_ASK, ..ev("ask", b"{}") }).unwrap();
         store.append_event(&NewEvent { kind: CATCH_UP_LATER, ..ev("later", b"{}") }).unwrap();
         let age = store.queue_age(1_000_000).unwrap();
         assert!(age.pending_ms.is_some() && age.due_ms.is_none(), "{age:?}");

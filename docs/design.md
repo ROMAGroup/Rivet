@@ -114,10 +114,13 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    requests found this way are 8 seconds, since GitHub takes 500 new results an
    hour. One that Rivet never heard of and that did not change in the hour before
    goes last (`rivet.catch_up_later`): a repository's first run can bring a
-   thousand of them, and a push missed elsewhere does not wait for those. A pull request that is stored as open and is not on the list may be
-   closed, or the list was cut short: GitHub is asked about each, and what it
-   says is stored. Without an answer it stays as it was. `rivet reconcile` lists
-   all of them, and does the same at once, for one repository. Neither finds a
+   thousand of them, and a push missed elsewhere does not wait for those. Before
+   one is worked on GitHub is asked for it again: it may have been closed while
+   it waited. A pull request that is stored as open and is not on the list may
+   be closed, or the list was cut short: GitHub is asked about each, up to 300
+   at a start (`rivet.catch_up_ask`), and what it says is stored. Without an
+   answer it stays as it was. `rivet reconcile` lists all of them, and does the
+   same at once, for one repository. Neither finds a
    missed CI result: the next event about it does.
 
 ### What does not use an attempt
