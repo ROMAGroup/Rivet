@@ -30,7 +30,7 @@ use rivet_store::{
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -171,6 +171,9 @@ pub struct Shift {
     answered: AtomicBool,
     /// Heads of change requests that took too long once.
     slow: Mutex<HashSet<String>>,
+    /// How many change requests this start has asked about, of
+    /// [`ASKED_IN_A_START`].
+    asked: AtomicUsize,
 }
 
 /// Slow heads remembered. Past this all are forgotten, and get another try.
@@ -1136,9 +1139,11 @@ const BETWEEN_FOUND: Duration = Duration::from_secs(8);
 /// can have a thousand of them, so they go last.
 const LONG_AGO: Duration = Duration::from_secs(60 * 60);
 
-/// How many are asked about in one look. The next start asks about the rest: an
-/// installation has some 5,000 requests an hour for everything.
-const ASKED_AT_ONCE: usize = 300;
+/// How many a start asks about, of one repository and of all: an installation
+/// has some 5,000 requests an hour for everything. Each start begins somewhere
+/// else, so that no change request is always left out.
+const ASKED_OF_ONE: usize = 300;
+const ASKED_IN_A_START: usize = 1000;
 
 /// Whether Rivet planned an event itself, to look for what it missed.
 fn is_own(kind: &str) -> bool {
@@ -1218,9 +1223,12 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
             None => return Ok("nothing to catch up with: the App has left".into()),
         };
         let state = match now {
-            Err(e) if outage_of(&e).is_none() => found,
+            // Not what the list said: the name may have another repository by now,
+            // and nobody there may read about this one.
+            Err(e) if outage_of(&e).is_none() => return Ok(format!("could not catch up: {e:#}")),
             now => now?,
         };
+        cfg.shift.answered.store(true, Ordering::Relaxed);
         store.apply_change_request(&state, None, weight(&state))?;
         let current = store.change_request(&state.repo, state.number)?.unwrap_or(state);
         if current.status != ChangeRequestStatus::Open {
@@ -1286,7 +1294,14 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
         return Ok(format!("still open, {missed} missed"));
     }
     let mut gone = not_listed(store, &repo, &now)?;
-    gone.truncate(ASKED_AT_ONCE);
+    let room = ASKED_IN_A_START.saturating_sub(cfg.shift.asked.load(Ordering::Relaxed)).min(ASKED_OF_ONE);
+    if gone.len() > room {
+        let second = usize::try_from(ev.received_at_ms / 1000).unwrap_or(0);
+        let first = second % gone.len();
+        gone.rotate_left(first);
+        gone.truncate(room);
+    }
+    cfg.shift.asked.fetch_add(gone.len(), Ordering::Relaxed);
     for number in &gone {
         plan(CATCH_UP_ASK, &format!("{number}?"), Some(*number), None)?;
     }
