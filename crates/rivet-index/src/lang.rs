@@ -40,6 +40,12 @@ impl Language {
     }
 }
 
+/// True when the file may hold JSX: all JavaScript, but of TypeScript only
+/// `.tsx`, as TypeScript itself decides.
+pub fn may_hold_jsx(path: &str) -> bool {
+    Language::from_path(path) == Some(Language::JavaScript) || path.ends_with(".tsx")
+}
+
 /// True when the path is a test file by its language's usual convention.
 /// Rust files holding `#[test]` are found by extraction instead.
 pub fn is_test_path(path: &str) -> bool {
