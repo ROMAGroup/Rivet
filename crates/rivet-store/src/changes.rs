@@ -221,15 +221,14 @@ impl Store {
 
     /// The repositories that [`Store::paused_installation`] is about, with
     /// their installations: first one of each, those paused last first, then
-    /// another one of each. `most` at most.
-    pub fn paused_repositories(&self, most: u32) -> Result<Vec<(RepoKey, u64)>> {
+    /// another one of each.
+    pub fn paused_repositories(&self) -> Result<Vec<(RepoKey, u64)>> {
         // `#`: set aside, and without a name.
         let sql = "SELECT repo, installation_id FROM repositories WHERE active = 0 AND repo NOT LIKE '%#%'
                    ORDER BY ROW_NUMBER() OVER (PARTITION BY installation_id ORDER BY updated_seq DESC, repo),
-                       updated_seq DESC, repo
-                   LIMIT ?1";
+                       updated_seq DESC, repo";
         let mut q = self.conn.prepare(sql)?;
-        let rows = q.query_map([most], |r| Ok((r.get::<_, String>(0)?, uint(r.get(1)?)?)))?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, uint(r.get(1)?)?)))?;
         rows.map(|row| {
             let (name, id) = row?;
             Ok((RepoKey::parse(&name).map_err(|e| StoreError::Corrupt(e.to_string()))?, id))
@@ -249,16 +248,21 @@ impl Store {
         Ok(())
     }
 
-    /// The repositories the App can read, those with the latest changes
-    /// first; `most` at most.
-    pub fn repositories(&self, most: u32) -> Result<Vec<RepoKey>> {
+    /// The repositories the App can read: first one of each installation, those
+    /// with the latest changes first, then another one of each. So no owner
+    /// takes the first places from the others.
+    pub fn repositories(&self) -> Result<Vec<RepoKey>> {
         // `#`: set aside, and without a name. One of those must not keep all
         // others from being found.
-        let sql = "SELECT repo FROM repositories r WHERE active = 1 AND repo NOT LIKE '%#%'
-                   ORDER BY (SELECT MAX(updated_at_ms) FROM change_requests c WHERE c.repo = r.repo) DESC NULLS LAST, repo
-                   LIMIT ?1";
+        let sql = "WITH named AS (
+                       SELECT repo, installation_id AS whose,
+                           (SELECT MAX(updated_at_ms) FROM change_requests c WHERE c.repo = r.repo) AS changed
+                       FROM repositories r WHERE active = 1 AND repo NOT LIKE '%#%')
+                   SELECT repo FROM named
+                   ORDER BY ROW_NUMBER() OVER (PARTITION BY whose ORDER BY changed DESC NULLS LAST, repo),
+                       changed DESC NULLS LAST, repo";
         let mut q = self.conn.prepare(sql)?;
-        let names = q.query_map([most], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let names = q.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         names.iter().map(|n| RepoKey::parse(n).map_err(|e| StoreError::Corrupt(e.to_string()))).collect()
     }
 
@@ -378,11 +382,18 @@ mod tests {
         let gone =
             InstallationChange { installation_id: 4, added: vec![], removed: vec![key("left")], uninstalled: false };
         store.apply_installation(&gone, 3).unwrap();
-        assert_eq!(store.repositories(10).unwrap(), [key("new"), key("old"), key("none")]);
-        assert_eq!(store.repositories(1).unwrap(), [key("new")]);
+        assert_eq!(store.repositories().unwrap(), [key("new"), key("old"), key("none")]);
         let change = ChangeRequestState { repo: key("old"), ..state('2', 400, ChangeRequestStatus::Open) };
         store.apply_change_request(&change, Some(4), 4).unwrap();
-        assert_eq!(store.repositories(10).unwrap(), [key("old"), key("new"), key("none")]);
+        assert_eq!(store.repositories().unwrap(), [key("old"), key("new"), key("none")]);
+        // One of each installation first.
+        for (name, id) in [("quiet", 5), ("quiet2", 5), ("x", 6)] {
+            store.note_repository(&key(name), id, 5).unwrap();
+        }
+        let change = ChangeRequestState { repo: key("x"), ..state('3', 300, ChangeRequestStatus::Open) };
+        store.apply_change_request(&change, Some(6), 6).unwrap();
+        let all = ["old", "x", "quiet", "new", "quiet2", "none"].map(key);
+        assert_eq!(store.repositories().unwrap(), all);
     }
 
     #[test]
@@ -498,10 +509,9 @@ mod tests {
         // One whose name another repository has by now.
         store.conn.execute("INSERT INTO repositories VALUES ('github:o/a#7', 7, 0, 4)", []).unwrap();
         store.conn.execute("INSERT INTO repositories VALUES ('github:o/read#8', 8, 1, 5)", []).unwrap();
-        assert_eq!(store.repositories(9).unwrap(), [key("read")]);
+        assert_eq!(store.repositories().unwrap(), [key("read")]);
         let all = [("c", 5), ("a", 4), ("d", 5), ("b", 4)].map(|(name, id)| (key(name), id));
-        assert_eq!(store.paused_repositories(9).unwrap(), all);
-        assert_eq!(store.paused_repositories(2).unwrap(), all[..2]);
+        assert_eq!(store.paused_repositories().unwrap(), all);
     }
 
     #[test]
