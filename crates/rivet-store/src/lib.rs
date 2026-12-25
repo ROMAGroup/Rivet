@@ -179,6 +179,11 @@ fn set_wal(conn: &Connection) -> Result<()> {
     }
 }
 
+/// Repositories written in one transaction: each waits for the disk once, so
+/// thousands take long one by one. No more, since a delivery that comes
+/// meanwhile needs the same lock.
+pub(crate) const AT_ONCE: usize = 500;
+
 /// SQLite integers are signed; ids above `i64::MAX` cannot come from a
 /// real provider, so they are refused rather than wrapped.
 pub(crate) fn int(v: u64) -> Result<i64> {

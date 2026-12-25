@@ -684,13 +684,22 @@ fn process(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &Claime
 /// that one has nothing to do with it.
 fn recognize(store: &mut Store, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<Vec<RepoKey>> {
     let (installation_id, named) = rivet_github::named_repositories(&ev.payload);
-    let mut gone = Vec::new();
-    for NamedRepository { repo, id, left } in named {
-        let seen = SeenRepository { repo, provider_id: id, installation_id };
-        match store.name_change(&seen)? {
+    let seen = |n: NamedRepository| (SeenRepository { repo: n.repo, provider_id: n.id, installation_id }, n.left);
+    let (all, left): (Vec<_>, Vec<_>) = named.into_iter().map(seen).unzip();
+    let (mut next, mut gone) = (0, Vec::new());
+    while next < all.len() {
+        // An installation can bring thousands at once.
+        let new = store.recognize_new(&all[next..])?;
+        next += new;
+        if new > 0 {
+            continue;
+        }
+        let (seen, left) = (&all[next], left[next]);
+        next += 1;
+        match store.name_change(seen)? {
             // Unless it was only renamed.
             NameChange::Moves { taken, ref from } if left && (taken || from.is_none()) => {
-                gone.push(seen.repo);
+                gone.push(seen.repo.clone());
                 continue;
             }
             NameChange::Moves { taken, from } => {
@@ -704,7 +713,7 @@ fn recognize(store: &mut Store, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result
             }
             NameChange::Nothing | NameChange::New => {}
         }
-        store.recognize(&seen, ev.seq)?;
+        store.recognize(seen, ev.seq)?;
     }
     Ok(gone)
 }

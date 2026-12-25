@@ -297,3 +297,25 @@ fn a_late_uninstall_sets_nothing_aside() {
     w.installation(By(9, Some(200)), "deleted");
     assert_eq!((w.installed(), w.titles()), (Some(5), vec!["Newest".to_string()]));
 }
+
+/// An installation can bring thousands of repositories in one message. Each
+/// transaction waits for the disk and writes its pages to the log, so one for
+/// each repository shows in how long that gets.
+#[test]
+fn thousands_of_repositories_do_not_take_a_transaction_each() {
+    const MANY: usize = 1200; // more than are written at once
+    let mut w = World::new("many");
+    w.store.connection().pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    let list = |owner: &str| -> Vec<Value> {
+        (0..MANY).map(|i| json!({ "id": 1000 + i, "full_name": format!("{owner}/r{i}") })).collect()
+    };
+    let log = |w: &World| std::fs::metadata(w.dir.join("r.db-wal")).unwrap().len() / 4096;
+    let before = log(&w);
+    w.send("installation", By(4, None), json!({ "action": "created", "repositories": list("studio") }));
+    let pages = log(&w) - before;
+    assert!(pages < MANY as u64, "{pages} pages");
+    assert_eq!(w.count("repository_ids"), MANY as i64);
+    assert_eq!(w.store.repositories(9999).unwrap().len(), MANY);
+    w.send("installation", By(4, None), json!({ "action": "deleted", "repositories": list("studio") }));
+    assert!(w.store.repositories(9999).unwrap().is_empty());
+}

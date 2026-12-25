@@ -10,7 +10,7 @@
 //! now, wherever it was: a renamed repository keeps its history, and so does
 //! one that gets its old name back. Nothing is deleted.
 
-use crate::{Result, Store, int};
+use crate::{AT_ONCE, Result, Store, int};
 use rivet_core::RepoKey;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -60,28 +60,59 @@ fn kept(conn: &Connection, name: &str, id: i64) -> Result<(Option<i64>, Option<S
     Ok((holder.optional()?, place.optional()?))
 }
 
+fn name_change(conn: &Connection, seen: &SeenRepository) -> Result<NameChange> {
+    let (name, id) = (seen.repo.to_string(), int(seen.provider_id)?);
+    let (holder, place) = kept(conn, &name, id)?;
+    if holder == Some(id) {
+        return Ok(NameChange::Nothing);
+    }
+    if holder.is_none() && place.is_none() {
+        // Stored before ids were. The same installation is the same
+        // owner. Another may be the same owner's too, who then starts
+        // afresh once: better than to show a stranger what isn't theirs.
+        let sql = "SELECT installation_id FROM repositories WHERE repo = ?1";
+        let known: Option<i64> = conn.query_row(sql, [&name], |r| r.get(0)).optional()?;
+        let now = seen.installation_id.map(int).transpose()?;
+        if known.is_none() || now.is_none() || known == now {
+            return Ok(NameChange::New);
+        }
+    }
+    // One that was set aside had no name.
+    let from = place.and_then(|p| RepoKey::parse(&p).ok());
+    Ok(NameChange::Moves { taken: holder.is_some(), from })
+}
+
 impl Store {
     /// What [`Store::recognize`] will change for this repository.
     pub fn name_change(&self, seen: &SeenRepository) -> Result<NameChange> {
-        let (name, id) = (seen.repo.to_string(), int(seen.provider_id)?);
-        let (holder, place) = kept(&self.conn, &name, id)?;
-        if holder == Some(id) {
-            return Ok(NameChange::Nothing);
-        }
-        if holder.is_none() && place.is_none() {
-            // Stored before ids were. The same installation is the same
-            // owner. Another may be the same owner's too, who then starts
-            // afresh once: better than to show a stranger what isn't theirs.
-            let sql = "SELECT installation_id FROM repositories WHERE repo = ?1";
-            let known: Option<i64> = self.conn.query_row(sql, [&name], |r| r.get(0)).optional()?;
-            let now = seen.installation_id.map(int).transpose()?;
-            if known.is_none() || now.is_none() || known == now {
-                return Ok(NameChange::New);
+        name_change(&self.conn, seen)
+    }
+
+    /// As [`Store::recognize`] for each of these, up to the first whose name
+    /// moves, but many at once. Returns how many it did.
+    pub fn recognize_new(&mut self, all: &[SeenRepository]) -> Result<usize> {
+        let mut done = 0;
+        loop {
+            match all.get(done).map(|seen| self.name_change(seen)).transpose()? {
+                Some(NameChange::Nothing) => done += 1, // nearly always, and nothing to write
+                Some(NameChange::New) => break,
+                Some(NameChange::Moves { .. }) | None => return Ok(done),
             }
         }
-        // One that was set aside had no name.
-        let from = place.and_then(|p| RepoKey::parse(&p).ok());
-        Ok(NameChange::Moves { taken: holder.is_some(), from })
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for seen in all.iter().skip(done).take(AT_ONCE) {
+            match name_change(&tx, seen)? {
+                NameChange::Nothing => {}
+                NameChange::New => {
+                    let new = params![int(seen.provider_id)?, seen.repo.to_string()];
+                    tx.execute("INSERT INTO repository_ids (provider_id, repo) VALUES (?1, ?2)", new)?;
+                }
+                NameChange::Moves { .. } => break,
+            }
+            done += 1;
+        }
+        tx.commit()?;
+        Ok(done)
     }
 
     /// Makes the name stand for this repository from now on: sets aside what
@@ -169,6 +200,52 @@ mod tests {
         }
         let all: i64 = s.conn.query_row("SELECT COUNT(*) FROM change_requests", [], |r| r.get(0)).unwrap();
         assert_eq!(all, 800, "nothing is lost");
+    }
+
+    /// Many at once end as one by one, whatever a list says, and however
+    /// often a name is in it.
+    #[test]
+    fn many_at_once_end_as_one_by_one() {
+        let mut random = 11_u64;
+        let mut below = |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % n
+        };
+        let mut both = [Store::open_in_memory().unwrap(), Store::open_in_memory().unwrap()];
+        for seq in 1..=300 {
+            let list: Vec<SeenRepository> = (0..=below(6))
+                .map(|_| SeenRepository {
+                    repo: RepoKey::parse(&format!("github:o{}/r", below(30))).unwrap(),
+                    provider_id: below(30) + 100,
+                    installation_id: Some(below(2)),
+                })
+                .collect();
+            // Some are known from before the ids were kept.
+            let (old, by) = (RepoKey::parse(&format!("github:o{}/r", below(30))).unwrap(), below(2));
+            both.iter().for_each(|s| s.note_repository(&old, by, seq).unwrap());
+            for seen in &list {
+                both[0].recognize(seen, seq).unwrap();
+            }
+            let mut next = 0;
+            while next < list.len() {
+                match both[1].recognize_new(&list[next..]).unwrap() {
+                    0 => {
+                        both[1].recognize(&list[next], seq).unwrap();
+                        next += 1;
+                    }
+                    n => next += n,
+                }
+            }
+            let [one, many] = both.each_ref().map(|s| {
+                let sql = "SELECT provider_id || ' ' || repo FROM repository_ids
+                           UNION ALL SELECT repo || installation_id FROM repositories ORDER BY 1";
+                let mut q = s.conn.prepare(sql).unwrap();
+                q.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<Vec<String>>>().unwrap()
+            });
+            assert_eq!(one, many, "{seq}: {list:?}");
+        }
     }
 
     #[test]
