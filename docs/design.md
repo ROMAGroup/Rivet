@@ -383,6 +383,11 @@ in the other is two checks, not a re-run. A commit status has no suite and
 groups by its context. Only runs that really ran count: success as a pass, failure or timed out
 as a failure. A skipped, neutral, cancelled or stale run is evidence of
 neither, so it never makes a check look flaky or blamed on the base.
+While one of a check's name still runs on the base commit, the base says
+nothing about it. `ci-budget` sums up the other jobs of its run, so 2 and 4
+count for it only when the base commit ran the same ones: a pass there says
+nothing of a job that did not run there, nor a failure of one that did not run
+here.
 The base is the merge base the passport compares against; its result is
 known when CI also runs on the base branch. A base result that arrives
 after the passport was published is used at the next refresh.

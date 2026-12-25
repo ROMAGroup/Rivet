@@ -235,10 +235,14 @@ pub struct FailureFacts {
     pub name: String,
     /// How it ended on the head.
     pub conclusion: CiConclusion,
-    /// How the checks of this name ended on the base commit. Two workflows
-    /// can share a job name and reports don't say which is which, so the base
-    /// explains something only when they all agree.
-    pub base: Vec<CiConclusion>,
+    /// How the checks of this name ended on the base commit, `None` for one
+    /// that is still running. Two workflows can share a job name and reports
+    /// don't say which is which, so the base explains something only when they
+    /// all agree.
+    pub base: Vec<Option<CiConclusion>>,
+    /// The check sums up other jobs, and not the same ones ran on the base
+    /// commit: how it ended there says nothing.
+    pub base_ran_others: bool,
     /// Passing reports of the same check on the head in a check suite where
     /// it also failed (re-runs, not another workflow with the same job name).
     pub passed_here: u32,
@@ -252,21 +256,29 @@ const FLAKY_COMMITS: u32 = 2;
 /// Fills `ci_failures`: for each failed check, the most likely reason, in
 /// this order. It also passed on this commit: flaky. It fails on the base
 /// commit too: not this change. It flipped on other commits: possibly
-/// flaky. It passed on the base: likely this change. Otherwise unknown.
+/// flaky. It passed on the base: likely this change. Otherwise unknown, as
+/// when the base commit can't be compared with.
 pub fn explain_failures(p: &mut ChangePassport, facts: &[FailureFacts]) {
     let base = &p.base_sha[..p.base_sha.len().min(12)];
     p.ci_failures = facts
         .iter()
         .map(|f| {
             let mut evidence = vec![];
-            let ended: Vec<&str> = f.base.iter().map(|c| c.as_str()).collect();
+            let ended: Vec<&str> = f.base.iter().map(|c| c.map_or("running", CiConclusion::as_str)).collect();
             let on_base = if ended.is_empty() {
                 format!("no `{}` result was reported on the base commit {base}", f.name)
             } else {
                 format!("`{}` on the base commit {base}: {}", f.name, ended.join(", "))
             };
-            let agreed = f.base.first().copied().filter(|first| f.base.iter().all(|c| c == first));
+            let agreed = f.base.first().copied().filter(|first| f.base.iter().all(|c| c == first)).flatten();
+            let agreed = agreed.filter(|_| !f.base_ran_others);
             evidence.push(Evidence::note(EvidenceKind::CiResult, on_base));
+            if f.base_ran_others {
+                evidence.push(Evidence::note(
+                    EvidenceKind::CiResult,
+                    format!("`{}` sums up other jobs, and not the same ones ran on the base commit", f.name),
+                ));
+            }
             if f.passed_here > 0 {
                 evidence.push(Evidence::note(
                     EvidenceKind::CiResult,
@@ -297,6 +309,11 @@ pub fn explain_failures(p: &mut ChangePassport, facts: &[FailureFacts]) {
                 )
             } else if base_passed {
                 ("Passed on the base commit, so this change likely broke it.".to_string(), Confidence::Medium)
+            } else if f.base_ran_others {
+                (
+                    "Cause unknown: it sums up other jobs, and not the same ones ran on the base commit.".to_string(),
+                    Confidence::Low,
+                )
             } else {
                 ("Cause unknown: no pass or failure on the base commit to compare with.".to_string(), Confidence::Low)
             };
@@ -1281,7 +1298,8 @@ mod ci_tests {
         FailureFacts {
             name: "test".into(),
             conclusion: CiConclusion::Failure,
-            base: base.into_iter().collect(),
+            base: base.into_iter().map(Some).collect(),
+            base_ran_others: false,
             passed_here,
             flaky_elsewhere,
         }
@@ -1289,6 +1307,8 @@ mod ci_tests {
 
     #[test]
     fn failures_are_explained_in_order() {
+        let running = |other| vec![Some(other), None];
+        let others = |f| FailureFacts { base_ran_others: true, ..f };
         let cases = [
             (facts(Some(CiConclusion::Success), 1, 0), "Flaky: it both passed", Confidence::High),
             // Review R32-3: a re-run that passed outranks a failing base.
@@ -1303,6 +1323,20 @@ mod ci_tests {
             (facts(Some(CiConclusion::Skipped), 0, 0), "Cause unknown", Confidence::Low),
             (facts(Some(CiConclusion::Neutral), 0, 0), "Cause unknown", Confidence::Low),
             (facts(Some(CiConclusion::Stale), 0, 0), "Cause unknown", Confidence::Low),
+            // Two of that name, and one is not done yet.
+            (
+                FailureFacts { base: running(CiConclusion::Success), ..facts(None, 0, 0) },
+                "Cause unknown",
+                Confidence::Low,
+            ),
+            (
+                FailureFacts { base: running(CiConclusion::Failure), ..facts(None, 0, 0) },
+                "Cause unknown",
+                Confidence::Low,
+            ),
+            (others(facts(Some(CiConclusion::Success), 0, 0)), "Cause unknown: it sums up", Confidence::Low),
+            (others(facts(Some(CiConclusion::Failure), 0, 0)), "Cause unknown: it sums up", Confidence::Low),
+            (others(facts(Some(CiConclusion::Success), 1, 0)), "Flaky: it both passed", Confidence::High),
         ];
         for (f, want, confidence) in cases {
             let mut p = passport();

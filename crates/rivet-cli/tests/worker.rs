@@ -625,6 +625,69 @@ fn a_failed_job_is_not_hidden_by_another_workflows_pass() {
     assert!(title.contains("1 CI check(s) not passed"), "{title}");
 }
 
+/// `ci-budget` fails when another job was slow. On a commit where that job
+/// did not run, it can only have ended otherwise.
+#[test]
+fn a_job_that_sums_up_others_is_compared_only_where_the_same_ones_ran() {
+    let budget = "budget / ci-budget";
+    // The other jobs on the base, how the budget ended there, those on the
+    // change, and what is said of its failure there.
+    let cases: [(&[&str], &str, &[&str], &str); 6] = [
+        (&["check", "web"], "success", &["check", "web"], "Passed on the base commit"),
+        (&["check"], "success", &["check", "web"], "Cause unknown: it sums up other jobs"),
+        (&["check", "web"], "success", &["check"], "Passed on the base commit"),
+        (&["check", "web"], "failure", &["check"], "Cause unknown: it sums up other jobs"),
+        (&["check"], "failure", &["check", "web"], "Already failing on the base commit"),
+        (&["-check", "web"], "success", &["check", "web"], "Cause unknown: it sums up other jobs"),
+    ];
+    for (i, (there, ended, here, want)) in cases.into_iter().enumerate() {
+        let s = Setup::new(&format!("sums-up{i}"));
+        let mut store = Store::open_in_memory().unwrap();
+        let mut n = 0;
+        let mut report = |name: &str, sha: &str, conclusion: &str, suite| {
+            n += 1;
+            // One with a dash was skipped.
+            let conclusion = if name.starts_with('-') { "skipped" } else { conclusion };
+            let run = suite_check_run(name.trim_start_matches('-'), sha, conclusion, suite, "2026-12-13T10:05:00Z");
+            deliver(&store, &format!("c{n}"), "check_run", &run);
+        };
+        there.iter().for_each(|job| report(job, &s.base, "success", 1));
+        report(budget, &s.base, ended, 1);
+        // Another workflow of the base is no part of it.
+        report("nightly", &s.base, "success", 2);
+        here.iter().for_each(|job| report(job, &s.head, "success", 10));
+        report(budget, &s.head, "failure", 10);
+        // An ordinary job is what it is, whatever ran beside it.
+        report("test", &s.base, "success", 3);
+        report("test", &s.head, "failure", 30);
+        report("lint", &s.head, "success", 30);
+        deliver(&store, "d1", "pull_request", &pr_event(41, "open", &s.base, &s.head, "2026-12-13T10:30:00Z"));
+        drain(&mut store, &s.forge(), &WorkerConfig::new(s.data.clone())).unwrap();
+        let (_, why) = ci_story(&store, 41, &s.head, budget);
+        assert!(why.len() == 1 && why[0].starts_with(want), "{i}: {why:?}");
+        let (_, why) = ci_story(&store, 41, &s.head, "test");
+        assert!(why.len() == 1 && why[0].starts_with("Passed on the base commit"), "{i}: {why:?}");
+    }
+}
+
+/// Two workflows have a job of that name. On the base one has passed, and the
+/// other may still fail.
+#[test]
+fn a_check_that_still_runs_on_the_base_is_no_pass() {
+    let s = Setup::new("base-runs");
+    let mut store = Store::open_in_memory().unwrap();
+    deliver(&store, "b1", "check_run", &suite_check_run("test", &s.base, "success", 1, "2026-12-13T09:00:00Z"));
+    deliver(&store, "b2", "check_run", &check_run_event("test", &s.base, "in_progress", None, "2026-12-13T09:00:00Z"));
+    deliver(&store, "c1", "check_run", &suite_check_run("test", &s.head, "failure", 10, "2026-12-13T10:05:00Z"));
+    deliver(&store, "d1", "pull_request", &pr_event(41, "open", &s.base, &s.head, "2026-12-13T10:30:00Z"));
+    drain(&mut store, &s.forge(), &WorkerConfig::new(s.data.clone())).unwrap();
+    let (_, why) = ci_story(&store, 41, &s.head, "test");
+    assert!(why.len() == 1 && why[0].starts_with("Cause unknown"), "{why:?}");
+    let p = store.passport(&RepoKey::parse("github:roma/fixture").unwrap(), 41, &s.head).unwrap().unwrap();
+    let said = format!("{:?}", p.ci_failures[0].evidence);
+    assert!(said.contains("running") && said.contains("success"), "{said}");
+}
+
 #[test]
 fn after_a_force_push_back_the_answers_are_about_the_current_head() {
     let s = Setup::new("force-back");

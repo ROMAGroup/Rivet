@@ -8,7 +8,7 @@
 
 use crate::holds::{FIRST_WAIT, Holds, MOST_WAIT, Who, doubled, ms};
 use anyhow::{Context, Result};
-use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiResult, DomainEvent};
+use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiConclusion, CiResult, DomainEvent};
 use rivet_core::passport::{ChangePassport, ChangedSymbol, PassportStats};
 use rivet_core::repo::{Provider, RepoKey};
 use rivet_github::NamedRepository;
@@ -28,7 +28,7 @@ use rivet_store::{
     ApplyOutcome, CATCH_UP, Claim, ClaimedEvent, FailOutcome, Lease, NameChange, NewEvent, Queue, RetryPolicy,
     SeenRepository, StoreError,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -837,19 +837,34 @@ fn refresh_ci(store: &Store, cfg: &WorkerConfig, p: &mut ChangePassport) -> Resu
     let mut facts = Vec::new();
     for r in &ci {
         let Some(conclusion) = r.conclusion.filter(|c| c.ran_and_failed()) else { continue };
-        let on_base = base.iter().filter(|b| b.source == r.source && b.name == r.name).filter_map(|b| b.conclusion);
+        let on_base: Vec<&CiResult> = base.iter().filter(|b| b.source == r.source && b.name == r.name).collect();
+        // A pass there covers what it saw, and so does a failure here. One
+        // workflow of those that share the name is enough: they have to agree
+        // anyway.
+        let comparable = |b: &&CiResult| {
+            let (there, here) = (summed_up(&base, b), summed_up(&ci, r));
+            let failed = b.conclusion.is_some_and(CiConclusion::ran_and_failed);
+            if failed { there.is_subset(&here) } else { here.is_subset(&there) }
+        };
         let passed_here = store.ci_rerun_passes(&p.repo, &p.head_sha, r.source, &r.name, r.check_suite)?;
         let flaky_elsewhere = store.ci_flaky_commits(&p.repo, r.source, &r.name, &p.head_sha)?;
         facts.push(FailureFacts {
             name: r.name.clone(),
             conclusion,
-            base: on_base.collect(),
+            base: on_base.iter().map(|b| b.conclusion).collect(),
+            base_ran_others: r.sums_up_others() && !on_base.is_empty() && !on_base.iter().any(comparable),
             passed_here,
             flaky_elsewhere,
         });
     }
     explain_failures(p, &facts);
     Ok(())
+}
+
+/// The jobs that ran beside this one in its workflow run.
+fn summed_up<'a>(all: &'a [CiResult], one: &CiResult) -> BTreeSet<&'a str> {
+    let beside = all.iter().filter(|r| r.app == one.app && r.check_suite == one.check_suite && r.name != one.name);
+    beside.filter(|r| r.conclusion != Some(CiConclusion::Skipped)).map(|r| r.name.as_str()).collect()
 }
 
 /// CI results for a commit, without Rivet's own check run and review gates.
@@ -1061,7 +1076,7 @@ fn build_passport(
         // the newest one. The newest stands in while a new head is analysed.
         let current = store.passport(&state.repo, other.number, &other.head_sha)?;
         if let Some(p) = current.map_or_else(|| store.latest_passport(&state.repo, other.number), |p| Ok(Some(p)))? {
-            let modules = p.changed_files.iter().map(|f| f.module.clone()).collect::<std::collections::BTreeSet<_>>();
+            let modules = p.changed_files.iter().map(|f| f.module.clone()).collect::<BTreeSet<_>>();
             // Only what changed is compared, not why Rivet said so.
             let symbols = p.changed_symbols.into_iter().map(|s| ChangedSymbol { evidence: vec![], ..s });
             open_changes.push(OpenChange {
