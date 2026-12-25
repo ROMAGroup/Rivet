@@ -729,16 +729,18 @@ impl Worker {
         let h = head.clone();
         std::thread::spawn(move || {
             for req in api.incoming_requests() {
+                // Number 4 is another repository's.
+                let id = if req.url().ends_with("/pulls/4") { 8 } else { 7 };
                 let side = |name: &str| {
-                    let repo = serde_json::json!({ "id": 7, "name": "a" });
+                    let repo = serde_json::json!({ "id": id, "name": "a" });
                     serde_json::json!({ "ref": name, "sha": *h.lock().unwrap(), "repo": repo })
                 };
                 let (code, answer) = if req.url().contains("/pulls?") {
                     let one = serde_json::json!([{ "number": 1, "title": "t", "state": "open",
                         "updated_at": "2026-12-13T10:00:00Z", "base": side("main"), "head": side("f") }]);
                     (200, one)
-                } else if req.url().ends_with("/repos/roma/a/pulls/2") {
-                    let two = serde_json::json!({ "number": 2, "title": "t", "state": "closed", "merged": true,
+                } else if id == 8 || req.url().ends_with("/repos/roma/a/pulls/2") {
+                    let two = serde_json::json!({ "number": if id == 8 { 4 } else { 2 }, "title": "t", "state": "closed", "merged": true,
                         "updated_at": "2026-12-13T10:00:00Z", "base": side("main"), "head": side("f") });
                     (200, two)
                 } else if req.url().contains("/pulls/") {
@@ -962,6 +964,8 @@ fn reconcile_gets_its_turn_beside_a_busy_worker() {
 fn reconcile_asks_what_became_of_what_is_not_listed() {
     let w = Worker::new("closed");
     let mut store = Store::open(&w.db()).unwrap();
+    let is = |id| rivet_store::SeenRepository { repo: repo("a"), provider_id: id, installation_id: Some(1) };
+    store.recognize(&is(7), 1).unwrap();
     store.note_repository(&repo("a"), 1, 1).unwrap();
     let remote = TestRepo::new("closed-src");
     let head = remote.commit(&[("a.rs", "fn a() {}\n")], "a");
@@ -970,7 +974,7 @@ fn reconcile_asks_what_became_of_what_is_not_listed() {
     *w.head.lock().unwrap() = head.clone();
     // Number 2 was merged within the second of the last that Rivet heard.
     let at = 1_797_156_000_000; // 2026-12-13T10:00:00Z
-    for number in [2, 3] {
+    for number in [2, 3, 4] {
         store.apply_change_request(&open_change("a", number, &head, at), Some(1), 5).unwrap();
     }
     let mut cmd = w.run("reconcile", &["--no-publish", "--repo", "github:roma/a"]);
@@ -979,12 +983,14 @@ fn reconcile_asks_what_became_of_what_is_not_listed() {
     let status = |n| store.change_request(&repo("a"), n).unwrap().unwrap().status;
     assert_eq!((status(1), status(2)), (ChangeRequestStatus::Open, ChangeRequestStatus::Merged));
     assert_eq!(status(3), ChangeRequestStatus::Open, "nobody said that it is closed");
+    assert_eq!(status(4), ChangeRequestStatus::Open, "the answer is not about it");
     let said = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(said.contains("1 open, 2 updated") && said.contains("#3 left as it was"), "{said}");
+    assert!(said.contains("#4 left as it was: another repository"), "{said}");
 
-    // Another repository has the name now, and Rivet was not told.
-    let seen = rivet_store::SeenRepository { repo: repo("a"), provider_id: 8, installation_id: Some(1) };
-    store.recognize(&seen, 6).unwrap();
+    // Nor is a whole list taken that is not its own.
+    store.recognize(&is(8), 6).unwrap();
+    store.note_repository(&repo("a"), 1, 6).unwrap();
     let out = w.run("reconcile", &["--no-publish", "--repo", "github:roma/a"]).output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(!out.status.success() && said.contains("another repository has the name github:roma/a now"), "{said}");
@@ -1779,10 +1785,9 @@ fn what_waited_does_not_go_to_the_next_owner_of_the_name() {
     assert_eq!(s.store.change_request(&repo("a"), 5).unwrap(), None);
 }
 
-/// Its owner can make another of the same name at once, and Rivet can miss
-/// both messages. Only the id tells the two apart.
+/// What GitHub says counts by the id in it.
 #[test]
-fn a_name_that_changed_hands_unnoticed_is_not_asked_about() {
+fn only_answers_about_the_repository_itself_are_stored() {
     let mut s = Setup::new("x-unnoticed", |_| Ok(()));
     s.by_hand();
     let seen = rivet_store::SeenRepository { repo: repo("a"), provider_id: 1, installation_id: Some(1) };
@@ -1809,7 +1814,7 @@ fn a_name_that_changed_hands_unnoticed_is_not_asked_about() {
         assert_eq!(s.store.open_change_requests(&repo("a")).unwrap(), before);
     }
 
-    // It changes hands while what was found waits.
+    // The same for what was found and waits.
     s.forge.owner.set(1);
     *s.forge.open.borrow_mut() = Ok(listed);
     plan_catch_up(&s.store, &s.cfg).unwrap();

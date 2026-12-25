@@ -349,7 +349,7 @@ fn a_list_that_breaks_off_is_no_list() {
     assert!(e.outage().is_some(), "{e}");
 }
 
-/// A name can have another repository by the time that GitHub is asked.
+/// Every question says which repository it means.
 #[test]
 fn an_answer_about_another_repository_is_no_answer() {
     let keys = Keys::new("taken");
