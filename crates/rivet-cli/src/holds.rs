@@ -5,7 +5,8 @@
 //! makes the next wait longer. A repository whose event took long rests too,
 //! so that no single one takes more than half of the worker's time. Those that
 //! were slow within the last hour share one such rest: else three of them
-//! would fill each other's, and nobody else had a turn.
+//! would fill each other's, and nobody else had a turn. What Rivet does
+//! unasked, to look for what it missed, rests as a whole.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -26,6 +27,8 @@ pub(crate) enum Who {
     Repo(String),
     /// Every repository of an installation: they share a rate limit.
     Installation(u64),
+    /// The look for what was missed, in whatever repository.
+    Missed,
 }
 
 #[derive(Debug, Clone, Copy)]

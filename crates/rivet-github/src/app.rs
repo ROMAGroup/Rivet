@@ -11,7 +11,7 @@ use rivet_core::repo::RepoKey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Something went wrong talking to GitHub or reading configuration.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +46,12 @@ pub enum GithubError {
         detail: String,
     },
 }
+
+/// Longest wait for one answer.
+const LONGEST: Duration = Duration::from_secs(30);
+/// Pull requests on a page: so few that it stays under 10 MB, the most that
+/// is read, when every description is as long as GitHub lets it be.
+const PER_PAGE: usize = 30;
 
 /// Seconds GitHub asks for when it limits without saying how long.
 const LEAST_LIMIT_WAIT: u64 = 60;
@@ -325,10 +331,8 @@ impl AppClient {
     pub fn new(config: AppConfig, use_env_proxy: bool) -> Result<AppClient, GithubError> {
         let key = jsonwebtoken::EncodingKey::from_rsa_pem(config.private_key.expose())
             .map_err(|e| GithubError::Key(format!("not an RSA private key in PEM format ({e})")))?;
-        let builder = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
-            .http_status_as_error(false)
-            .user_agent("rivet");
+        let builder =
+            ureq::Agent::config_builder().timeout_global(Some(LONGEST)).http_status_as_error(false).user_agent("rivet");
         let builder = if use_env_proxy { builder } else { builder.proxy(None) };
         Ok(AppClient { config, key, agent: builder.build().new_agent(), tokens: Mutex::new(HashMap::new()) })
     }
@@ -349,6 +353,15 @@ impl AppClient {
     /// A token for one repository of one installation, with
     /// [`TOKEN_PERMISSIONS`]. Reused until 5 minutes before expiry.
     pub fn installation_token(&self, installation_id: u64, repo: &RepoKey) -> Result<InstallationToken, GithubError> {
+        self.token_within(LONGEST, installation_id, repo)
+    }
+
+    fn token_within(
+        &self,
+        most: Duration,
+        installation_id: u64,
+        repo: &RepoKey,
+    ) -> Result<InstallationToken, GithubError> {
         let key = (installation_id, repo.name.clone());
         {
             let cache = self.tokens.lock().unwrap_or_else(|p| p.into_inner());
@@ -361,7 +374,7 @@ impl AppClient {
         let body = serde_json::json!({ "repositories": [repo.name], "permissions": permissions });
         let url = format!("{}/app/installations/{installation_id}/access_tokens", self.config.api_base);
         let jwt = self.app_jwt()?;
-        let resp: TokenResponse = self.send("create installation token", "POST", &url, &jwt, Some(&body))?;
+        let resp: TokenResponse = self.send(most, "create installation token", "POST", &url, &jwt, Some(&body))?;
         let expires_at = rivet_core::time::parse_rfc3339_ms(&resp.expires_at)
             .and_then(|ms| u64::try_from(ms / 1000).ok())
             .ok_or_else(|| GithubError::Decode {
@@ -392,7 +405,7 @@ impl AppClient {
             "conclusion": run.conclusion,
             "output": { "title": run.title, "summary": run.summary },
         });
-        let created: Created = self.send("create check run", "POST", &url, token.expose(), Some(&body))?;
+        let created: Created = self.send(LONGEST, "create check run", "POST", &url, token.expose(), Some(&body))?;
         Ok(created.id)
     }
 
@@ -400,8 +413,9 @@ impl AppClient {
     /// installation. An answer only when GitHub fails even at that.
     pub fn outage(&self) -> Option<Outage> {
         let url = format!("{}/app", self.config.api_base);
-        let answer =
-            self.app_jwt().and_then(|jwt| self.send::<serde_json::Value>("read the App", "GET", &url, &jwt, None));
+        let answer = self
+            .app_jwt()
+            .and_then(|jwt| self.send::<serde_json::Value>(LONGEST, "read the App", "GET", &url, &jwt, None));
         answer.err().and_then(|e| e.outage())
     }
 
@@ -412,19 +426,8 @@ impl AppClient {
         repo: &RepoKey,
     ) -> Result<Vec<ChangeRequestState>, GithubError> {
         let mut out = Vec::new();
-        for page in 1..=50 {
-            let url = format!(
-                "{}/repos/{}/{}/pulls?state=open&per_page=100&page={page}",
-                self.config.api_base, repo.owner, repo.name
-            );
-            let prs: Vec<PullRequest> = self.send("list pull requests", "GET", &url, token.expose(), None)?;
-            let n = prs.len();
-            for pr in prs {
-                let state = pull_request_state("pull_request", repo.clone(), pr)
-                    .map_err(|e| GithubError::Decode { what: "pull request".into(), detail: e.to_string() })?;
-                out.push(state);
-            }
-            if n < 100 {
+        for page in 1..=5000_usize.div_ceil(PER_PAGE) {
+            if self.open_page(LONGEST, token, repo, page, &mut out)? < PER_PAGE {
                 return Ok(out);
             }
         }
@@ -434,8 +437,56 @@ impl AppClient {
         })
     }
 
+    /// The open pull requests that changed last, as many as can be read in
+    /// `most`, the wait for an answer that never comes included.
+    pub fn latest_pull_requests(
+        &self,
+        installation_id: u64,
+        repo: &RepoKey,
+        most: Duration,
+    ) -> Result<Vec<ChangeRequestState>, GithubError> {
+        let end = Instant::now() + most;
+        let left = || end.saturating_duration_since(Instant::now());
+        let token = self.token_within(most.min(LONGEST), installation_id, repo)?;
+        let mut out = Vec::new();
+        for page in 1..=5000_usize.div_ceil(PER_PAGE) {
+            match self.open_page(left().min(LONGEST), &token, repo, page, &mut out) {
+                Ok(PER_PAGE) => {}
+                // What came before is the more important part.
+                Err(e) if page == 1 || !left().is_zero() => return Err(e),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adds one page of the open pull requests, those that changed last
+    /// first, and returns how many were on it.
+    fn open_page(
+        &self,
+        most: Duration,
+        token: &InstallationToken,
+        repo: &RepoKey,
+        page: usize,
+        out: &mut Vec<ChangeRequestState>,
+    ) -> Result<usize, GithubError> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls?state=open&sort=updated&direction=desc&per_page={PER_PAGE}&page={page}",
+            self.config.api_base, repo.owner, repo.name
+        );
+        let prs: Vec<PullRequest> = self.send(most, "list pull requests", "GET", &url, token.expose(), None)?;
+        let n = prs.len();
+        for pr in prs {
+            let state = pull_request_state("pull_request", repo.clone(), pr)
+                .map_err(|e| GithubError::Decode { what: "pull request".into(), detail: e.to_string() })?;
+            out.push(state);
+        }
+        Ok(n)
+    }
+
     fn send<T: for<'de> Deserialize<'de>>(
         &self,
+        most: Duration,
         what: &str,
         method: &str,
         url: &str,
@@ -447,6 +498,9 @@ impl AppClient {
             ("GET", _) => self
                 .agent
                 .get(url)
+                .config()
+                .timeout_global(Some(most))
+                .build()
                 .header("Authorization", &auth)
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
@@ -454,6 +508,9 @@ impl AppClient {
             (_, body) => self
                 .agent
                 .post(url)
+                .config()
+                .timeout_global(Some(most))
+                .build()
                 .header("Authorization", &auth)
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")

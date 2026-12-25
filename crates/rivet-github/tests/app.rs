@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 struct Keys {
     dir: PathBuf,
@@ -72,6 +73,7 @@ fn mock() -> (String, Log) {
                 }
                 "/repos/roma/fixture/check-runs" => (201, "{\"id\": 7}".to_string()),
                 u if u.starts_with("/repos/roma/fixture/pulls") => (200, pulls()),
+                u if u.starts_with("/repos/roma/big/pulls") => (200, longest_pulls(u)),
                 _ => (403, "{\"message\":\"API rate limit exceeded\"}".to_string()),
             };
             let resp = tiny_http::Response::from_string(text)
@@ -90,6 +92,21 @@ fn pulls() -> String {
         "[{{\"number\":3,\"title\":\"Add cache\",\"state\":\"open\",\"draft\":false,\"updated_at\":\"2026-12-13T08:30:00Z\",\
          \"base\":{{\"ref\":\"main\",\"sha\":\"{sha}\"}},\"head\":{{\"ref\":\"claude/cache\",\"sha\":\"{sha}\"}}}}]"
     )
+}
+
+/// A page of 45 pull requests that say as much as GitHub lets them.
+fn longest_pulls(url: &str) -> String {
+    let get = |name: &str| -> usize {
+        url.split(['?', '&']).find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).unwrap().parse().unwrap()
+    };
+    let (each, page) = (get("per_page"), get("page"));
+    let side = |name: &str| serde_json::json!({ "ref": name, "sha": "a".repeat(40) });
+    let numbers = (1..=45).skip(each * (page - 1)).take(each);
+    let all = numbers.map(|n| {
+        serde_json::json!({ "number": n, "title": "t", "state": "open", "body": "\u{1f980}".repeat(65_536),
+            "updated_at": "2026-12-13T08:30:00Z", "base": side("main"), "head": side("f") })
+    });
+    serde_json::Value::from(all.collect::<Vec<_>>()).to_string()
 }
 
 fn config(keys: &Keys, base: &str) -> AppConfig {
@@ -230,4 +247,73 @@ fn config_is_validated_and_redacted() {
     assert!(!shown.contains("PRIVATE KEY") && !shown.contains("0123456789abcdef"), "{shown}");
     let bad_key = AppConfig { private_key: rivet_github::app::Secret::new(b"not a key".to_vec()), ..ok };
     assert!(matches!(AppClient::new(bad_key, false), Err(GithubError::Key(_))));
+}
+
+/// Anyone can open pull requests with long descriptions. However many there
+/// are, they can all be listed.
+#[test]
+fn open_pull_requests_are_listed_however_much_they_say() {
+    let keys = Keys::new("long");
+    let (base, _) = mock();
+    let client = AppClient::new(config(&keys, &base), false).unwrap();
+    let token = client.installation_token(42, &RepoKey::parse("github:roma/fixture").unwrap()).unwrap();
+    let open = client.open_pull_requests(&token, &RepoKey::parse("github:roma/big").unwrap()).unwrap();
+    assert_eq!(open.iter().map(|c| c.number).collect::<Vec<_>>(), (1..=45).collect::<Vec<_>>());
+}
+
+/// The worker does nothing else meanwhile, so the latest pull requests are
+/// read for so long and no longer, whatever GitHub does.
+#[test]
+fn a_list_ends_in_time() {
+    let keys = Keys::new("time");
+    // Answers at once, up to this page of a repository without end.
+    let slow_from = |page: usize| {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for req in server.incoming_requests() {
+                let url = req.url().to_string();
+                let json = "Content-Type: application/json".parse::<tiny_http::Header>().unwrap();
+                let say = |text: String| tiny_http::Response::from_string(text).with_header(json);
+                let Some((_, n)) = url.split_once("&page=") else {
+                    let token = r#"{"token":"ghs_test","expires_at":"2099-01-01T00:00:00Z"}"#;
+                    match page {
+                        0 => held.push(req),
+                        _ => req.respond(say(token.into()).with_status_code(201)).unwrap(),
+                    }
+                    continue;
+                };
+                assert!(url.contains("sort=updated&direction=desc"), "the latest first: {url}");
+                let n: usize = n.parse().unwrap();
+                if n >= page {
+                    held.push(req);
+                    continue;
+                }
+                let side = |name: &str| serde_json::json!({ "ref": name, "sha": "a".repeat(40) });
+                let all: Vec<_> = (0..30)
+                    .map(|i| {
+                        serde_json::json!({ "number": n * 100 + i, "title": "t", "state": "open",
+                            "updated_at": "2026-12-13T08:30:00Z", "base": side("main"), "head": side("f") })
+                    })
+                    .collect();
+                req.respond(say(serde_json::Value::from(all).to_string())).unwrap();
+            }
+        });
+        base
+    };
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    for (page, found) in [(0, None), (1, None), (3, Some(60)), (usize::MAX, Some(0))] {
+        let client = AppClient::new(config(&keys, &slow_from(page)), false).unwrap();
+        let start = Instant::now();
+        let list = client.latest_pull_requests(42, &repo, Duration::from_millis(700));
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(3), "page {page}: {took:?}");
+        match (list, found) {
+            (Ok(list), Some(0)) => assert!(list.len() >= 30 && list.len() % 30 == 0, "{}", list.len()),
+            (Ok(list), Some(n)) => assert_eq!(list.len(), n),
+            (Err(e), None) => assert!(e.outage().is_some(), "{e}"),
+            (list, _) => panic!("page {page}: {list:?}"),
+        }
+    }
 }

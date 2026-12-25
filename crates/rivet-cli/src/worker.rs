@@ -10,7 +10,7 @@ use crate::holds::{FIRST_WAIT, Holds, MOST_WAIT, Who, doubled, ms};
 use anyhow::{Context, Result};
 use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiResult, DomainEvent};
 use rivet_core::passport::{ChangePassport, ChangedSymbol, PassportStats};
-use rivet_core::repo::RepoKey;
+use rivet_core::repo::{Provider, RepoKey};
 use rivet_github::NamedRepository;
 use rivet_github::app::{AppClient, CheckRun, GithubError, Outage, Whose};
 use rivet_github::webhook::Source;
@@ -25,7 +25,8 @@ use rivet_passport::{
 };
 use rivet_store::Store;
 use rivet_store::{
-    ApplyOutcome, Claim, ClaimedEvent, FailOutcome, Lease, NameChange, RetryPolicy, SeenRepository, StoreError,
+    ApplyOutcome, CATCH_UP, Claim, ClaimedEvent, FailOutcome, Lease, NameChange, NewEvent, Queue, RetryPolicy,
+    SeenRepository, StoreError,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,11 @@ pub trait Forge {
     fn fetch_auth(&self, installation: Option<u64>, repo: &RepoKey) -> Result<Option<FetchAuth>>;
     /// Publishes a check run; returns its id when one was created.
     fn publish(&self, installation: Option<u64>, repo: &RepoKey, run: &CheckRun) -> Result<Option<u64>>;
+    /// The change requests that are open in a repository, those that changed
+    /// last first, as many as can be had in `most`.
+    fn open_changes(&self, _installation: u64, _repo: &RepoKey, _most: Duration) -> Result<Vec<ChangeRequestState>> {
+        Ok(Vec::new())
+    }
     /// What is wrong with the forge as a whole, asked in a way that has to
     /// do with no repository. `None` when it answers.
     fn outage(&self) -> Option<Outage> {
@@ -86,6 +92,10 @@ impl Forge for GithubForge {
         let id = installation.context("no installation is known for this repository")?;
         let token = self.client.installation_token(id, repo)?;
         Ok(Some(self.client.create_check_run(&token, repo, run)?))
+    }
+
+    fn open_changes(&self, installation: u64, repo: &RepoKey, most: Duration) -> Result<Vec<ChangeRequestState>> {
+        Ok(self.client.latest_pull_requests(installation, repo, most)?)
     }
 
     fn outage(&self) -> Option<Outage> {
@@ -346,8 +356,15 @@ pub fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<
     let took = started.elapsed();
     let done = finish(store, forge, cfg, &ev, &whose, result);
     cfg.shift.set_event(None);
-    if took >= cfg.long && !whose.is_empty() {
-        lock(&cfg.shift.holds).took_long(&whose, took, (cfg.clock)());
+    let end = (cfg.clock)();
+    if ev.kind == CATCH_UP {
+        // Never more than half of the time, nor more results than GitHub takes.
+        let found = whose.first() != Some(&Who::Missed);
+        let rest = (end - now).clamp(if found { ms(BETWEEN_FOUND) } else { 0 }, ms(MOST_WAIT));
+        lock(&cfg.shift.holds).rest(Who::Missed, end + rest, end);
+    }
+    if took >= cfg.long && matches!(whose.first(), Some(Who::Repo(_))) {
+        lock(&cfg.shift.holds).took_long(&whose, took, end);
         tracing::info!(seq = ev.seq, seconds = took.as_secs(), "took long: others go first for as long");
     }
     match done {
@@ -361,13 +378,30 @@ pub fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<
 }
 
 /// Claims the next event that nothing holds up, with whose it is: first the
-/// repository, when it is about one.
+/// repository, when it is about one. One of Rivet's own only when no delivery
+/// is ready.
 fn claim(store: &mut Store, cfg: &WorkerConfig, now: i64) -> rivet_store::Result<Option<(ClaimedEvent, Vec<Who>)>> {
+    let delivery = claim_from(Queue::Deliveries, store, cfg, now)?;
+    if delivery.is_some() || lock(&cfg.shift.holds).until(&[Who::Missed], now).is_some() {
+        return Ok(delivery);
+    }
+    claim_from(Queue::Own, store, cfg, now)
+}
+
+fn claim_from(
+    queue: Queue,
+    store: &mut Store,
+    cfg: &WorkerConfig,
+    now: i64,
+) -> rivet_store::Result<Option<(ClaimedEvent, Vec<Who>)>> {
     let mut whose = Vec::new();
     loop {
-        let claim = store.claim_next_unless(now, ms(cfg.lease), cfg.retry, |body| {
+        let claim = store.claim_next_unless(queue, now, ms(cfg.lease), cfg.retry, |body| {
             let source = Source::of(body);
-            whose = source.repo.map(Who::Repo).into_iter().chain(source.installation.map(Who::Installation)).collect();
+            // Whatever becomes of a list, its repository's deliveries go on.
+            let look = queue == Queue::Own && is_look_through(body);
+            let first = if look { Some(Who::Missed) } else { source.repo.map(Who::Repo) };
+            whose = first.into_iter().chain(source.installation.map(Who::Installation)).collect();
             lock(&cfg.shift.holds).until(&whose, now)
         })?;
         match claim {
@@ -470,13 +504,21 @@ fn finish(
     // this repository after all, others get their turn first.
     let patient = away || age < ms(cfg.patience);
     let at = match whose.first() {
+        // The other installations' lists go on.
+        Some(Who::Missed) if met.whose == Whose::Installation => after,
+        // The other lists go first.
+        Some(who @ Who::Missed) => lock(&cfg.shift.holds).failed(who.clone(), after, MOST_WAIT) + wait_ms(age),
         Some(who) => {
             let most = if patient { MOST_WAIT } else { LAST_WAIT };
             lock(&cfg.shift.holds).failed(who.clone(), after, most)
         }
         None => after + wait_ms(age),
     };
-    if patient {
+    if whose.first() == Some(&Who::Missed) && age > ms(CATCH_UP_FOR) {
+        // This is a second look: not worth asking GitHub all day.
+        until_stored(cfg, || store.complete(lease, &format!("could not catch up: {msg}")))?;
+        tracing::warn!(seq, error = %msg, "gave up looking for missed changes here");
+    } else if patient {
         until_stored(cfg, || store.put_back(lease, &msg, at))?;
         tracing::warn!(seq, error = %msg, everyone = pause.is_some(), retry_at_ms = at, "GitHub is away or limits us; the event waits, without using an attempt");
     } else {
@@ -572,6 +614,9 @@ pub fn drain(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result
 }
 
 fn process(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<String> {
+    if ev.kind == CATCH_UP {
+        return catch_up(store, forge, cfg, ev);
+    }
     let events = match rivet_github::normalize(&ev.kind, &ev.payload) {
         Ok(e) => e,
         // A malformed payload will not improve on retry: record and move on.
@@ -1035,6 +1080,125 @@ fn build_passport(
         },
     };
     Ok(compute(&input, &cfg.passport))
+}
+
+/// How long after a start that is done. Until the server takes deliveries
+/// again more can be missed.
+const CATCH_UP_AFTER: Duration = Duration::from_secs(60);
+/// For how long a repository is asked about when GitHub does not answer.
+const CATCH_UP_FOR: Duration = Duration::from_secs(60 * 60);
+/// For how many repositories, so that a start does not keep the worker busy.
+const CATCH_UP_MOST: u32 = 200;
+/// The longest that one list may take: a push can arrive just after it began.
+const CATCH_UP_LIST: Duration = Duration::from_secs(10);
+/// From one missed change request to the next. GitHub takes 500 new results
+/// in an hour, and everyone waits when it has had enough.
+const BETWEEN_FOUND: Duration = Duration::from_secs(8);
+
+/// The body of a [`CATCH_UP`] event: to look for changes of a repository that
+/// Rivet was never told about. With a change request in it, about that one.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CatchUp {
+    repository: Named,
+    installation: Numbered,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change: Option<ChangeRequestState>,
+}
+
+/// As in GitHub's events, so that the repository waits its turn with them.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Named {
+    full_name: String,
+}
+
+/// As there, for the same reason.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Numbered {
+    id: u64,
+}
+
+/// GitHub does not send again what it could not deliver, as while Rivet
+/// starts anew for a deploy. So every start has the worker look for itself,
+/// a little later. Returns for how many repositories.
+pub fn plan_catch_up(store: &Store, cfg: &WorkerConfig) -> Result<usize> {
+    let now = (cfg.clock)();
+    let mut planned = 0;
+    cfg.beat(); // the queue may be long
+    let waiting = store.waiting(CATCH_UP)?;
+    for repo in store.repositories(CATCH_UP_MOST)? {
+        let Some(id) = store.installation_for(&repo)? else { continue };
+        let full_name = repo.full_name();
+        let look = CatchUp { repository: Named { full_name }, installation: Numbered { id }, change: None };
+        let payload = serde_json::to_vec(&look)?;
+        // A worker that starts over and over plans it once.
+        if !waiting.contains(&payload) {
+            let delivery_id = format!("catch-up:{repo}@{now}");
+            let ev = NewEvent {
+                provider: Provider::Github,
+                delivery_id: &delivery_id,
+                kind: CATCH_UP,
+                payload: &payload,
+                received_at_ms: now,
+            };
+            store.append_event_for(&ev, now + ms(CATCH_UP_AFTER))?;
+            planned += 1;
+        }
+    }
+    Ok(planned)
+}
+
+/// Whether a [`CATCH_UP`] event asks what is open, instead of naming one.
+fn is_look_through(payload: &[u8]) -> bool {
+    serde_json::from_slice::<CatchUp>(payload).is_ok_and(|c| c.change.is_none())
+}
+
+/// Every change request found gets an event of its own: with that, each has
+/// its own time, attempts and place in the queue.
+fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<String> {
+    let CatchUp { repository, change, .. } = serde_json::from_slice(&ev.payload)?;
+    if let Some(state) = change {
+        // Sequence 0: a webhook with the same timestamp wins the tie.
+        store.apply_change_request(&state, None, 0)?;
+        let current = store.change_request(&state.repo, state.number)?.unwrap_or(state);
+        if current.status != ChangeRequestStatus::Open {
+            return Ok(format!("#{} is {}", current.number, current.status.as_str()));
+        }
+        return Ok(format!("caught up: {}", analyse_within(store, forge, cfg, &current, &cfg.limits())?));
+    }
+    let repo = RepoKey::parse(&format!("github:{}", repository.full_name))?;
+    let Some(installation) = store.installation_for(&repo)? else {
+        return Ok("nothing to catch up with: the App has left".into());
+    };
+    let open = match forge.open_changes(installation, &repo, CATCH_UP_LIST) {
+        // The App may have left without a word, too.
+        Err(e) if outage_of(&e).is_none() => return Ok(format!("could not catch up: {e:#}")),
+        open => open?,
+    };
+    cfg.shift.answered.store(true, Ordering::Relaxed);
+    let mut missed = 0;
+    for state in &open {
+        let known = store.change_request(&repo, state.number)?;
+        let same = known.is_some_and(|k| {
+            let open = k.status == ChangeRequestStatus::Open; // or it was opened again since
+            k.updated_at_ms > state.updated_at_ms
+                || (open && k.head_sha == state.head_sha && k.base_ref == state.base_ref)
+        });
+        if same && store.passport(&repo, state.number, &state.head_sha)?.is_some() {
+            continue;
+        }
+        let repository = Named { full_name: repository.full_name.clone() };
+        let found = CatchUp { repository, installation: Numbered { id: installation }, change: Some(state.clone()) };
+        let ev = NewEvent {
+            provider: Provider::Github,
+            delivery_id: &format!("catch-up:{repo}#{}@{}", state.number, ev.seq),
+            kind: CATCH_UP,
+            payload: &serde_json::to_vec(&found)?,
+            received_at_ms: ev.received_at_ms,
+        };
+        store.append_event(&ev)?;
+        missed += 1;
+    }
+    Ok(format!("{} open, {missed} missed", open.len()))
 }
 
 /// Re-reads every open pull request from GitHub and applies any that are
