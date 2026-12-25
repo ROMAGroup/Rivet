@@ -107,6 +107,17 @@ impl GithubError {
     }
 }
 
+/// Whether an installation can read a repository now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// It can.
+    Yes,
+    /// Not this one: it is not among those that were selected.
+    NotThis,
+    /// Nor any other: it is suspended, or was uninstalled.
+    None,
+}
+
 /// A pull request as GitHub gave it, if it is one of the repository `id`.
 fn state_of(repo: &RepoKey, id: Option<u64>, pr: PullRequest) -> Result<ChangeRequestState, GithubError> {
     if id.zip(pr.repository_id()).is_some_and(|(meant, given)| meant != given) {
@@ -381,6 +392,28 @@ impl AppClient {
                 return Ok(t.clone());
             }
         }
+        self.new_token(most, installation_id, repo)
+    }
+
+    /// Asks GitHub whether an installation can read a repository now, by the
+    /// token that it needs for that anyway. One from before says nothing: the
+    /// installation may have been suspended since.
+    pub fn access(&self, installation_id: u64, repo: &RepoKey, most: Duration) -> Result<Access, GithubError> {
+        match self.new_token(most.min(LONGEST), installation_id, repo) {
+            Ok(_) => Ok(Access::Yes),
+            Err(e) if e.outage().is_some() => Err(e),
+            Err(GithubError::Status { status: 422, .. }) => Ok(Access::NotThis),
+            Err(GithubError::Status { status: 403 | 404, .. }) => Ok(Access::None),
+            Err(e) => Err(e), // about Rivet, not about the installation
+        }
+    }
+
+    fn new_token(
+        &self,
+        most: Duration,
+        installation_id: u64,
+        repo: &RepoKey,
+    ) -> Result<InstallationToken, GithubError> {
         let permissions: serde_json::Map<String, serde_json::Value> =
             TOKEN_PERMISSIONS.iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(*v))).collect();
         let body = serde_json::json!({ "repositories": [repo.name], "permissions": permissions });
@@ -394,6 +427,7 @@ impl AppClient {
                 detail: "bad expires_at".into(),
             })?;
         let token = InstallationToken { token: Secret(resp.token.into_bytes()), expires_at };
+        let key = (installation_id, repo.name.clone());
         self.tokens.lock().unwrap_or_else(|p| p.into_inner()).insert(key, token.clone());
         Ok(token)
     }

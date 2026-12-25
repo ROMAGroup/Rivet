@@ -12,7 +12,7 @@ use rivet_core::event::{BranchPush, ChangeRequestState, ChangeRequestStatus, CiC
 use rivet_core::passport::{ChangePassport, ChangedSymbol, PassportStats};
 use rivet_core::repo::{Provider, RepoKey};
 use rivet_github::NamedRepository;
-use rivet_github::app::{AppClient, CheckRun, GithubError, Outage, Whose};
+use rivet_github::app::{Access, AppClient, CheckRun, GithubError, Outage, Whose};
 use rivet_github::webhook::Source;
 use rivet_index::disk::{DiskLimits, Mirrors};
 use rivet_index::git::{GitError, GitRepo};
@@ -28,7 +28,7 @@ use rivet_store::{
     ApplyOutcome, CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER, Claim, ClaimedEvent, FailOutcome, Lease, NameChange,
     NewEvent, Queue, RetryPolicy, SeenRepository, StoreError,
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -70,6 +70,11 @@ pub trait Forge {
         _most: Duration,
     ) -> Result<ChangeRequestState> {
         anyhow::bail!("nobody to ask about {repo}#{number}")
+    }
+    /// Whether an installation can read a repository now, asked for at most
+    /// that long. Never from memory.
+    fn access(&self, _installation: u64, _repo: &RepoKey, _most: Duration) -> Result<Access> {
+        Ok(Access::None)
     }
     /// What is wrong with the forge as a whole, asked in a way that has to
     /// do with no repository. `None` when it answers.
@@ -133,6 +138,10 @@ impl Forge for GithubForge {
         most: Duration,
     ) -> Result<ChangeRequestState> {
         Ok(self.client.pull_request(installation, repo, id, number, most)?)
+    }
+
+    fn access(&self, installation: u64, repo: &RepoKey, most: Duration) -> Result<Access> {
+        Ok(self.client.access(installation, repo, most)?)
     }
 
     fn outage(&self) -> Option<Outage> {
@@ -202,10 +211,16 @@ pub struct Shift {
     /// How many change requests this start has asked about, of
     /// [`ASKED_IN_A_START`].
     asked: AtomicUsize,
+    /// When GitHub was asked last about what it said a repository or an
+    /// installation has no access to.
+    no_access: Mutex<HashMap<Who, i64>>,
 }
 
 /// Slow heads remembered. Past this all are forgotten, and get another try.
 const SLOW_REMEMBERED: usize = 1000;
+/// Answers remembered that there is no access. Past this all are forgotten, and
+/// GitHub is asked again.
+const NO_ACCESS_REMEMBERED: usize = 1000;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -223,6 +238,21 @@ impl Shift {
             slow.clear();
         }
         !slow.insert(format!("{}#{}@{}", state.repo, state.number, state.head_sha))
+    }
+
+    /// Whether GitHub said that there is no access for one of these, when
+    /// asked at `at_ms` or later.
+    fn had_no_access(&self, whose: &[Who], at_ms: i64) -> bool {
+        let said = lock(&self.no_access);
+        whose.iter().filter_map(|w| said.get(w)).any(|asked| *asked >= at_ms)
+    }
+
+    fn has_no_access(&self, who: Who, asked_at_ms: i64) {
+        let mut said = lock(&self.no_access);
+        if said.len() >= NO_ACCESS_REMEMBERED {
+            said.clear();
+        }
+        said.insert(who, asked_at_ms);
     }
 
     /// Gives back the event being worked on, for a process that is about to
@@ -658,6 +688,7 @@ pub fn drain(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result
 
 fn process(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<String> {
     if is_own(&ev.kind) {
+        see_if_back(store, forge, cfg, ev)?;
         return catch_up(store, forge, cfg, ev);
     }
     let events = match rivet_github::normalize(&ev.kind, &ev.payload) {
@@ -666,6 +697,7 @@ fn process(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &Claime
         Err(e) => return Ok(format!("rejected: {e}")),
     };
     let gone = recognize(store, cfg, ev)?;
+    see_if_back(store, forge, cfg, ev)?;
     let limits = cfg.limits();
     let mut outcomes = Vec::new();
     for de in events {
@@ -750,6 +782,42 @@ fn recognize(store: &mut Store, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result
         store.recognize(seen, ev.seq)?;
     }
     Ok(gone)
+}
+
+/// GitHub sends an event once. When the one is lost that says that an
+/// installation is no longer suspended, or has a repository again, Rivet would
+/// leave its repositories alone for good. So an event about one that is thought
+/// to be out of reach is a reason to ask GitHub, and only its answer counts:
+/// the event itself may be from before.
+fn see_if_back(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<()> {
+    let Source { repo: Some(name), installation: Some(id) } = Source::of(&ev.payload) else { return Ok(()) };
+    let Ok(repo) = RepoKey::parse(&format!("github:{name}")) else { return Ok(()) };
+    if store.paused_installation(&repo)? != Some(id) {
+        return Ok(());
+    }
+    let (this, all) = (Who::Repo(name), Who::Installation(id));
+    // An answer is newer than all that had arrived when it was asked for. So
+    // however many events waited, one question is enough.
+    if cfg.shift.had_no_access(&[this.clone(), all.clone()], ev.received_at_ms) {
+        return Ok(());
+    }
+    let asked = (cfg.clock)();
+    let access = match forge.access(id, &repo, CATCH_UP_LIST) {
+        Err(e) if outage_of(&e).is_none() => {
+            tracing::warn!(%repo, installation = id, error = %format!("{e:#}"), "could not ask whether the App is back");
+            return Ok(()); // no answer is no yes
+        }
+        access => access?,
+    };
+    match access {
+        Access::Yes => {
+            store.resume_repository(&repo, id, ev.seq)?;
+            tracing::info!(%repo, installation = id, "the App can read it again, and nothing had said so");
+        }
+        Access::NotThis => cfg.shift.has_no_access(this, asked),
+        Access::None => cfg.shift.has_no_access(all, asked),
+    }
+    Ok(())
 }
 
 /// Records a push. When the branch is the base of an open change request,
@@ -1156,6 +1224,8 @@ const CATCH_UP_AFTER: Duration = Duration::from_secs(60);
 const CATCH_UP_FOR: Duration = Duration::from_secs(60 * 60);
 /// For how many repositories, so that a start does not keep the worker busy.
 const CATCH_UP_MOST: u32 = 200;
+/// For how many more, that were out of reach when last heard of.
+const PAUSED_MOST: u32 = 100;
 /// The longest that one list may take: a push can arrive just after it began.
 const CATCH_UP_LIST: Duration = Duration::from_secs(10);
 /// From one missed change request to the next. GitHub takes 500 new results
@@ -1212,10 +1282,14 @@ pub fn plan_catch_up(store: &Store, cfg: &WorkerConfig) -> Result<usize> {
     let mut planned = 0;
     cfg.beat(); // the queue may be long
     let waiting = store.waiting(CATCH_UP)?;
-    let mut repos = store.repositories(CATCH_UP_MOST)?;
+    let mut repos = Vec::new();
+    for repo in store.repositories(CATCH_UP_MOST)? {
+        repos.extend(store.installation_for(&repo)?.map(|id| (repo, id)));
+    }
     begin_elsewhere(&mut repos, now);
-    for repo in repos {
-        let Some(id) = store.installation_for(&repo)? else { continue };
+    // It may be over, and Rivet was not told (`see_if_back`). Mostly it isn't.
+    repos.extend(store.paused_repositories(PAUSED_MOST)?);
+    for (repo, id) in repos {
         let full_name = repo.full_name();
         let look =
             CatchUp { repository: Named { full_name }, installation: Numbered { id }, unlisted: None, change: None };
@@ -1419,6 +1493,15 @@ pub fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_that_there_is_no_access_do_not_pile_up() {
+        let shift = Shift::default();
+        let last = 3 * NO_ACCESS_REMEMBERED as u64;
+        (0..=last).for_each(|id| shift.has_no_access(Who::Installation(id), 5));
+        assert!(lock(&shift.no_access).len() <= NO_ACCESS_REMEMBERED);
+        assert!(shift.had_no_access(&[Who::Installation(last)], 5));
+    }
 
     #[test]
     fn a_pause_is_what_github_asks_or_grows() {
