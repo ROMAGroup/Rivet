@@ -3,6 +3,8 @@
 //! extractors match on tokens instead of raw text and are never fooled by
 //! a keyword inside a comment or a string.
 
+use super::jsx::Jsx;
+
 /// Which comment and string syntax to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Syntax {
@@ -12,6 +14,8 @@ pub enum Syntax {
     Python,
     /// `//`, `/* */`, quotes, template literals, regex literals.
     Js,
+    /// [`Syntax::Js`] in a file that may hold JSX.
+    Jsx,
 }
 
 /// What a token is.
@@ -72,15 +76,16 @@ impl Tok {
     }
 }
 
-struct Cursor<'a> {
-    c: &'a [char],
-    i: usize,
-    line: u32,
-    col: u32,
+#[derive(Clone, Copy)]
+pub(super) struct Cursor<'a> {
+    pub(super) c: &'a [char],
+    pub(super) i: usize,
+    pub(super) line: u32,
+    pub(super) col: u32,
 }
 
 impl Cursor<'_> {
-    fn peek(&self, n: usize) -> Option<char> {
+    pub(super) fn peek(&self, n: usize) -> Option<char> {
         self.c.get(self.i + n).copied()
     }
     /// True when the `/` coming next belongs to a JSX closing tag: right
@@ -92,7 +97,7 @@ impl Cursor<'_> {
             && self.c[self.i - 1] == '<'
             && after.skip_while(|c| name(*c)).find(|c| !c.is_whitespace()) == Some('>')
     }
-    fn bump(&mut self) -> Option<char> {
+    pub(super) fn bump(&mut self) -> Option<char> {
         let ch = self.c.get(self.i).copied()?;
         self.i += 1;
         if ch == '\n' {
@@ -103,7 +108,7 @@ impl Cursor<'_> {
         }
         Some(ch)
     }
-    fn starts_with(&self, s: &str) -> bool {
+    pub(super) fn starts_with(&self, s: &str) -> bool {
         s.chars().enumerate().all(|(k, ch)| self.peek(k) == Some(ch))
     }
     /// Reads a quoted string body up to `quote` (already consumed),
@@ -151,9 +156,9 @@ pub(super) fn lex_up_to(src: &str, syntax: Syntax, max: usize) -> Vec<Tok> {
     let chars: Vec<char> = src.chars().collect();
     let mut cur = Cursor { c: &chars, i: 0, line: 1, col: 0 };
     let mut toks: Vec<Tok> = Vec::new();
-    while let Some(ch) = cur.peek(0)
-        && toks.len() <= max
-    {
+    let mut jsx = Jsx::new(syntax == Syntax::Jsx, chars.len());
+    let syntax = if syntax == Syntax::Jsx { Syntax::Js } else { syntax };
+    while let Some(ch) = jsx.next(&mut cur, &mut toks, max) {
         let (line, col) = (cur.line, cur.col);
         let push = |toks: &mut Vec<Tok>, kind| toks.push(Tok { kind, line, col });
         if ch.is_whitespace() {
@@ -378,7 +383,7 @@ mod tests {
                     alphabet[(x % alphabet.len() as u64) as usize]
                 })
                 .collect();
-            for syn in [Syntax::Rust, Syntax::Python, Syntax::Js] {
+            for syn in [Syntax::Rust, Syntax::Python, Syntax::Js, Syntax::Jsx] {
                 let _ = lex(&s, syn);
             }
         }

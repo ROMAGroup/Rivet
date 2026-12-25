@@ -22,6 +22,15 @@ Cold is an empty database; warm reuses the per-file cache.
 Most of vite's unresolved imports are its own `vite` package, whose
 `package.json` entry points at build output that isn't in Git.
 
+Reading JSX came later. Extraction alone, before and after it, on 2026-12-25
+(a loop around `extract_file`, one thread, release build; best of 20, 5 and 5):
+
+| Input | Before | After |
+|-------|--------|-------|
+| 123 versions of Dashboard's `.tsx` files, 1.5 MB | 35 ms | 30 ms |
+| 7,408 JavaScript and TypeScript files | 1,746 ms | 1,741 ms |
+| 1 MB made to be slow: 600 elements never closed | 3 ms | 12 ms |
+
 ## Change Passport (`rivet passport --base <range>`)
 Cold indexes both commits into an empty database; re-run has both cached.
 

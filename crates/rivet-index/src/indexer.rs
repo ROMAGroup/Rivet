@@ -13,7 +13,7 @@ use crate::diff::FileDiff;
 use crate::extract::{self, EXTRACTOR_VERSION, Extraction};
 use crate::git::{BlobReader, GitError, GitRepo, TreeEntry};
 use crate::graph::{ChangeGraph, FileNode};
-use crate::lang::{Language, is_test_path};
+use crate::lang::{Language, is_test_path, may_hold_jsx};
 use crate::manifest::{self, MANIFEST_VERSION, Manifest, ManifestKind};
 use rivet_core::cache::BlobCache;
 use rivet_core::passport::ChangeKind;
@@ -83,14 +83,17 @@ pub enum IndexError {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Analyzer {
-    Extract(Language),
+    /// With whether the file may hold JSX: the same bytes can read differently.
+    Extract(Language, bool),
     Manifest(ManifestKind),
 }
 
 impl Analyzer {
     fn key(self) -> (String, u32) {
         match self {
-            Analyzer::Extract(l) => (format!("extract:{}", l.as_str()), EXTRACTOR_VERSION),
+            Analyzer::Extract(l, jsx) => {
+                (format!("extract:{}{}", l.as_str(), if jsx { ":jsx" } else { "" }), EXTRACTOR_VERSION)
+            }
             Analyzer::Manifest(k) => (format!("manifest:{k:?}").to_lowercase(), MANIFEST_VERSION),
         }
     }
@@ -160,7 +163,7 @@ fn index_first<C: BlobCache>(
     let mut jobs: Vec<(Analyzer, usize)> = Vec::new();
     let mut skipped: HashMap<usize, String> = HashMap::new();
     for (i, e) in tree.iter().enumerate() {
-        let extract = Language::from_path(&e.path).map(Analyzer::Extract);
+        let extract = Language::from_path(&e.path).map(|l| Analyzer::Extract(l, may_hold_jsx(&e.path)));
         let Some(job) = extract.or(manifest::manifest_kind(&e.path).map(Analyzer::Manifest)) else { continue };
         if e.size > opts.max_file_bytes {
             skipped.insert(i, format!("larger than {} bytes", opts.max_file_bytes));
@@ -168,7 +171,7 @@ fn index_first<C: BlobCache>(
             jobs.push((job, i));
         }
     }
-    jobs.sort_by_key(|&(an, i)| (!first.contains(tree[i].path.as_str()), matches!(an, Analyzer::Extract(_)), i));
+    jobs.sort_by_key(|&(an, i)| (!first.contains(tree[i].path.as_str()), matches!(an, Analyzer::Extract(..)), i));
     // By size and not by what is cached, so the answer is always the same.
     jobs.retain(|&(_, i)| {
         let fits = stats.source_bytes + tree[i].size <= opts.max_source_bytes;
@@ -319,7 +322,7 @@ fn analyse_batch<C: BlobCache>(
 fn analyse_one(an: Analyzer, bytes: &[u8]) -> Option<Output> {
     let src = std::str::from_utf8(bytes).ok()?;
     Some(match an {
-        Analyzer::Extract(l) => Output::Extract(extract::extract(l, src)),
+        Analyzer::Extract(l, jsx) => Output::Extract(extract::extract_file(l, jsx, src)),
         Analyzer::Manifest(k) => Output::Manifest(manifest::parse(k, src)),
     })
 }
@@ -356,7 +359,7 @@ fn encode(out: &Output) -> Vec<u8> {
 
 fn decode(an: Analyzer, bytes: &[u8]) -> Option<Output> {
     match an {
-        Analyzer::Extract(_) => serde_json::from_slice(bytes).ok().map(Output::Extract),
+        Analyzer::Extract(..) => serde_json::from_slice(bytes).ok().map(Output::Extract),
         Analyzer::Manifest(_) => serde_json::from_slice(bytes).ok().map(Output::Manifest),
     }
 }
