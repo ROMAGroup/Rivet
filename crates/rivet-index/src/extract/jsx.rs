@@ -65,10 +65,7 @@ impl<'a> Jsx<'a> {
             match self.step(ch, cur, toks) {
                 None => return Some(ch),
                 Some(true) if self.open.len() <= MAX_OPEN => {}
-                Some(fits) => {
-                    if fits {
-                        self.spare = 0;
-                    }
+                Some(_) => {
                     self.go_back(cur, toks);
                 }
             }
@@ -212,7 +209,7 @@ impl<'a> Jsx<'a> {
 fn value_may_start(toks: &[Tok]) -> bool {
     let Some((last, rest)) = toks.split_last() else { return false };
     match &last.kind {
-        Kind::Ident(w) => matches!(w.as_str(), "return" | "default" | "case" | "else" | "yield" | "await"),
+        Kind::Ident(w) => matches!(w.as_str(), "return" | "default" | "case" | "else" | "throw" | "yield" | "await"),
         Kind::Punct('>') => rest.last().is_some_and(|t| t.is_p('=')),
         Kind::Punct(c) => matches!(c, '(' | '[' | '{' | ',' | '=' | ':' | '?' | '&' | '|'),
         _ => false,
@@ -278,6 +275,7 @@ mod tests {
             "return <b>\"hi\"</b>;",
             "return <li>\"{i}\"</li>;",
             "return <p>don't {a} \" ` { b }</p>;",
+            "throw <p>it's {a\n  }</p>;",
             "return <p>http://x.y/{path} /* {'}'} // {a}</p>;",
             "return <p>) ] ( [ class Foo { b } function g() if (x) const y = 1;</p>;",
         ] {
@@ -387,6 +385,8 @@ mod tests {
             "f(<a b=",
             "f(<a>{",
             "f(<p><b>don't</b>); g('{')",
+            // Nothing before it: no place where a value may start.
+            "<p>don't</p>; g('{')",
         ] {
             same_as_without_jsx(src);
         }
