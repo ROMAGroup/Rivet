@@ -25,8 +25,8 @@ use rivet_passport::{
 };
 use rivet_store::Store;
 use rivet_store::{
-    ApplyOutcome, CATCH_UP, Claim, ClaimedEvent, FailOutcome, Lease, NameChange, NewEvent, Queue, RetryPolicy,
-    SeenRepository, StoreError,
+    ApplyOutcome, CATCH_UP, CATCH_UP_LATER, Claim, ClaimedEvent, FailOutcome, Lease, NameChange, NewEvent, Queue,
+    RetryPolicy, SeenRepository, StoreError,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -366,7 +366,7 @@ pub fn turn(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result<
     let done = finish(store, forge, cfg, &ev, &whose, result);
     cfg.shift.set_event(None);
     let end = (cfg.clock)();
-    if ev.kind == CATCH_UP {
+    if is_own(&ev.kind) {
         // Never more than half of the time, nor more results than GitHub takes.
         let found = whose.first() != Some(&Who::Missed);
         let rest = (end - now).clamp(if found { ms(BETWEEN_FOUND) } else { 0 }, ms(MOST_WAIT));
@@ -394,7 +394,10 @@ fn claim(store: &mut Store, cfg: &WorkerConfig, now: i64) -> rivet_store::Result
     if delivery.is_some() || lock(&cfg.shift.holds).until(&[Who::Missed], now).is_some() {
         return Ok(delivery);
     }
-    claim_from(Queue::Own, store, cfg, now)
+    match claim_from(Queue::Own, store, cfg, now)? {
+        None => claim_from(Queue::Later, store, cfg, now),
+        own => Ok(own),
+    }
 }
 
 fn claim_from(
@@ -623,7 +626,7 @@ pub fn drain(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig) -> Result
 }
 
 fn process(store: &mut Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEvent) -> Result<String> {
-    if ev.kind == CATCH_UP {
+    if is_own(&ev.kind) {
         return catch_up(store, forge, cfg, ev);
     }
     let events = match rivet_github::normalize(&ev.kind, &ev.payload) {
@@ -1128,6 +1131,16 @@ const CATCH_UP_LIST: Duration = Duration::from_secs(10);
 /// in an hour, and everyone waits when it has had enough.
 const BETWEEN_FOUND: Duration = Duration::from_secs(8);
 
+/// A change request that Rivet never heard of and that did not change for this
+/// long was not missed just now: it was there before Rivet was. A repository
+/// can have a thousand of them, so they go last.
+const LONG_AGO: Duration = Duration::from_secs(60 * 60);
+
+/// Whether Rivet planned an event itself, to look for what it missed.
+fn is_own(kind: &str) -> bool {
+    [CATCH_UP, CATCH_UP_LATER].contains(&kind)
+}
+
 /// The body of a [`CATCH_UP`] event: to look for changes of a repository that
 /// Rivet was never told about. With a change request in it, about that one.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1217,16 +1230,22 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
         now => now?,
     };
     cfg.shift.answered.store(true, Ordering::Relaxed);
-    let plan = |what: &str, unlisted, change| {
+    // What an earlier start found may still wait.
+    let mut waiting = store.waiting(CATCH_UP)?;
+    waiting.extend(store.waiting(CATCH_UP_LATER)?);
+    let plan = |kind: &str, what: &str, unlisted, change| {
         let repository = Named { full_name: repository.full_name.clone() };
         let next = CatchUp { repository, installation: Numbered { id: installation }, unlisted, change };
-        store.append_event(&NewEvent {
-            provider: Provider::Github,
-            delivery_id: &format!("catch-up:{repo}#{what}@{}", ev.seq),
-            kind: CATCH_UP,
-            payload: &serde_json::to_vec(&next)?,
-            received_at_ms: ev.received_at_ms,
-        })?;
+        let payload = serde_json::to_vec(&next)?;
+        if !waiting.contains(&payload) {
+            store.append_event(&NewEvent {
+                provider: Provider::Github,
+                delivery_id: &format!("catch-up:{repo}#{what}@{}", ev.seq),
+                kind,
+                payload: &payload,
+                received_at_ms: ev.received_at_ms,
+            })?;
+        }
         anyhow::Ok(())
     };
     let mut missed = 0;
@@ -1236,6 +1255,7 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
             return Ok(format!("#{} is {}", state.number, state.status.as_str()));
         }
         let known = store.change_request(&repo, state.number)?;
+        let old = known.is_none() && state.updated_at_ms + ms(LONG_AGO) < ev.received_at_ms;
         let same = known.is_some_and(|k| {
             let open = k.status == ChangeRequestStatus::Open; // or it was opened again since
             k.updated_at_ms > state.updated_at_ms
@@ -1244,7 +1264,8 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
         if same && store.passport(&repo, state.number, &state.head_sha)?.is_some() {
             continue;
         }
-        plan(&state.number.to_string(), None, Some(state.clone()))?;
+        let kind = if old { CATCH_UP_LATER } else { CATCH_UP };
+        plan(kind, &state.number.to_string(), None, Some(state.clone()))?;
         missed += 1;
     }
     if unlisted.is_some() {
@@ -1252,7 +1273,7 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
     }
     let gone = not_listed(store, &repo, &now)?;
     for number in &gone {
-        plan(&format!("{number}?"), Some(*number), None)?;
+        plan(CATCH_UP, &format!("{number}?"), Some(*number), None)?;
     }
     let asks = if gone.is_empty() { String::new() } else { format!(", {} to ask about", gone.len()) };
     Ok(format!("{} open, {missed} missed{asks}", now.len()))

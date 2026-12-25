@@ -1430,3 +1430,36 @@ fn a_start_finds_what_only_looks_known() {
     assert_eq!(known(&s, 3).head_sha, s.head);
     assert!(s.store.passport(&repo("a"), 3, &other).unwrap().is_none());
 }
+
+/// A repository's first run can take hours. What was missed in another one
+/// does not wait for it, nor does each start plan it anew.
+#[test]
+fn a_missed_push_goes_before_the_rest_of_a_first_run() {
+    let mut s = Setup::new("first", |_| Ok(()));
+    s.by_hand();
+    s.arrives("d1", "small");
+    s.until(HOUR, |s| s.is_done("d1"));
+    s.store.note_repository(&repo("big"), 1, 1).unwrap();
+    let day_ago = NOW.get() - 24 * 3_600_000;
+    let first: Vec<_> = (1..=60).map(|n| open_change("big", n, &s.head, day_ago)).collect();
+    let small = s.store.change_request(&repo("small"), 1).unwrap().unwrap();
+    *s.forge.open.borrow_mut() = Ok(first.iter().cloned().chain([small]).collect());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.forge.times("big") >= 5);
+
+    // Rivet starts again, and misses a push and a new pull request.
+    let pushed = s.remote.commit(&[("a.rs", "fn a() {}\nfn b() {}\n")], "b");
+    let missed = [1, 2].map(|n| open_change("small", n, &pushed, NOW.get()));
+    *s.forge.open.borrow_mut() = Ok(first.into_iter().chain(missed).collect());
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    let is_there = |s: &Setup, n| s.store.passport(&repo("small"), n, &pushed).unwrap().is_some();
+    let took = s.until(HOUR, |s| is_there(s, 1) && is_there(s, 2));
+    assert!(took < MINUTE * 2, "{took:?}");
+    let done = s.forge.times("big");
+    assert!(done < 30, "{done} of 60 went first");
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!((s.forge.times("big"), s.store.queue_counts().unwrap().dead), (60, 0), "and none is left out");
+    let sql = "SELECT COUNT(*) FROM events WHERE kind = 'rivet.catch_up_later'";
+    let planned: i64 = s.store.connection().query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(planned, 60, "once each");
+}

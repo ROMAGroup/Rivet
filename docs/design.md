@@ -112,7 +112,9 @@ GitHub ──webhook──> rivet serve ──insert──> SQLite events (queue
    worker's time, and rest together, for longer each time, while GitHub fails at
    them; after an hour a list that still fails is given up. Between two pull
    requests found this way are 8 seconds, since GitHub takes 500 new results an
-   hour. A pull request that is stored as open and is not on the list may be
+   hour. One that Rivet never heard of and that did not change in the hour before
+   goes last (`rivet.catch_up_later`): a repository's first run can bring a
+   thousand of them, and a push missed elsewhere does not wait for those. A pull request that is stored as open and is not on the list may be
    closed, or the list was cut short: GitHub is asked about each, and what it
    says is stored. Without an answer it stays as it was. `rivet reconcile` lists
    all of them, and does the same at once, for one repository. Neither finds a
