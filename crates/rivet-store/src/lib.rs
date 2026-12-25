@@ -19,7 +19,7 @@ mod work;
 pub use changes::ApplyOutcome;
 pub use events::{
     Appended, CATCH_UP, CATCH_UP_ASK, CATCH_UP_LATER, Claim, ClaimedEvent, FailOutcome, Lease, NewEvent, OwnWaiting,
-    Queue, QueueAge, QueueCounts, RetryPolicy,
+    Queue, QueueAge, QueueCounts, RetryPolicy, look_id,
 };
 pub use identity::{NameChange, SeenRepository};
 pub use pushes::StoredPush;
