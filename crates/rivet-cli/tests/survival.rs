@@ -46,6 +46,9 @@ struct TestForge {
     open_takes: Cell<Duration>,
     /// The repository it fails for, whatever `open` says.
     open_fails: Cell<Option<&'static str>>,
+    /// GitHub's id of whoever has the name now. Only looked at when Rivet
+    /// says whom it means.
+    owner: Cell<u64>,
 }
 
 impl TestForge {
@@ -53,6 +56,14 @@ impl TestForge {
         let mut asked = self.asked.lock().unwrap();
         asked.push((what.into(), NOW.get()));
         assert!(asked.len() < 5000, "GitHub is asked over and over");
+    }
+
+    /// As the client does with GitHub's answer.
+    fn only_of(&self, repo: &RepoKey, id: Option<u64>) -> Result<()> {
+        match id {
+            Some(id) if id != self.owner.get() => Err(GithubError::Taken(repo.to_string()).into()),
+            _ => Ok(()),
+        }
     }
 
     /// How often it was asked about these.
@@ -75,7 +86,13 @@ impl Forge for TestForge {
         }
         (self.publish.borrow())(repo).map(|()| Some(1))
     }
-    fn open_changes(&self, installation: u64, repo: &RepoKey, most: Duration) -> Result<Vec<ChangeRequestState>> {
+    fn open_changes(
+        &self,
+        installation: u64,
+        repo: &RepoKey,
+        id: Option<u64>,
+        most: Duration,
+    ) -> Result<Vec<ChangeRequestState>> {
         self.note("(open)");
         assert!(most <= Duration::from_secs(10), "a push may wait for it");
         passes(self.open_takes.get());
@@ -85,6 +102,9 @@ impl Forge for TestForge {
         }
         if let Some(Outage { seconds, .. }) = self.away.get() {
             return Err(status(503, seconds));
+        }
+        if self.open.borrow().as_ref().is_ok_and(|all| !all.is_empty()) {
+            self.only_of(repo, id)?;
         }
         self.open
             .borrow()
@@ -99,7 +119,14 @@ impl Forge for TestForge {
             })
             .map(|all| all.iter().filter(|c| c.repo == *repo).cloned().collect())
     }
-    fn change(&self, installation: u64, repo: &RepoKey, number: u64, most: Duration) -> Result<ChangeRequestState> {
+    fn change(
+        &self,
+        installation: u64,
+        repo: &RepoKey,
+        id: Option<u64>,
+        number: u64,
+        most: Duration,
+    ) -> Result<ChangeRequestState> {
         self.note("(one)");
         assert_eq!(installation, if repo.name == "elsewhere" { 2 } else { 1 });
         assert!(most <= Duration::from_secs(10), "a push may wait for it");
@@ -110,7 +137,8 @@ impl Forge for TestForge {
         // What is on the list can be asked for, too.
         let listed = || self.open.borrow().as_ref().ok().and_then(|all| all.iter().find(is).cloned());
         let became = self.became.borrow().iter().find(is).cloned();
-        became.or_else(listed).ok_or_else(|| status(404, None))
+        let state = became.or_else(listed).ok_or_else(|| status(404, None))?;
+        self.only_of(repo, id).map(|()| state)
     }
     fn outage(&self) -> Option<Outage> {
         self.note("(itself)");
@@ -145,6 +173,7 @@ impl Setup {
             became: RefCell::default(),
             open_takes: Cell::default(),
             open_fails: Cell::default(),
+            owner: Cell::new(1),
         };
         let cfg = WorkerConfig::new(dir.join("repos"));
         let store = Store::open(&dir.join("r.db")).unwrap();
@@ -700,7 +729,10 @@ impl Worker {
         let h = head.clone();
         std::thread::spawn(move || {
             for req in api.incoming_requests() {
-                let side = |name: &str| serde_json::json!({ "ref": name, "sha": *h.lock().unwrap() });
+                let side = |name: &str| {
+                    let repo = serde_json::json!({ "id": 7, "name": "a" });
+                    serde_json::json!({ "ref": name, "sha": *h.lock().unwrap(), "repo": repo })
+                };
                 let (code, answer) = if req.url().contains("/pulls?") {
                     let one = serde_json::json!([{ "number": 1, "title": "t", "state": "open",
                         "updated_at": "2026-12-13T10:00:00Z", "base": side("main"), "head": side("f") }]);
@@ -929,7 +961,7 @@ fn reconcile_gets_its_turn_beside_a_busy_worker() {
 #[cfg(unix)]
 fn reconcile_asks_what_became_of_what_is_not_listed() {
     let w = Worker::new("closed");
-    let store = Store::open(&w.db()).unwrap();
+    let mut store = Store::open(&w.db()).unwrap();
     store.note_repository(&repo("a"), 1, 1).unwrap();
     let remote = TestRepo::new("closed-src");
     let head = remote.commit(&[("a.rs", "fn a() {}\n")], "a");
@@ -949,6 +981,13 @@ fn reconcile_asks_what_became_of_what_is_not_listed() {
     assert_eq!(status(3), ChangeRequestStatus::Open, "nobody said that it is closed");
     let said = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(said.contains("1 open, 2 updated") && said.contains("#3 left as it was"), "{said}");
+
+    // Another repository has the name now, and Rivet was not told.
+    let seen = rivet_store::SeenRepository { repo: repo("a"), provider_id: 8, installation_id: Some(1) };
+    store.recognize(&seen, 6).unwrap();
+    let out = w.run("reconcile", &["--no-publish", "--repo", "github:roma/a"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success() && said.contains("another repository has the name github:roma/a now"), "{said}");
 }
 
 /// How long ago a file was changed.
@@ -1682,6 +1721,30 @@ fn all_repositories_share_what_a_start_asks_about() {
     assert_eq!(planned(&s).len(), 1000);
 }
 
+/// With more repositories than that is enough for, each has its turn too.
+#[test]
+fn a_start_begins_with_another_repository_than_the_last() {
+    let mut s = Setup::new("many-repositories", |_| Ok(()));
+    s.by_hand();
+    let names = ["r1", "r2", "r3", "r4", "r5"];
+    for name in names {
+        s.store.note_repository(&repo(name), 1, 1).unwrap();
+        for n in 1..=310 {
+            s.store.apply_change_request(&open_change(name, n, &s.head, 1), None, 0).unwrap();
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for start in 1..=5 {
+        s.cfg.shift = Default::default(); // as of a new process
+        plan_catch_up(&s.store, &s.cfg).unwrap();
+        s.until(HOUR, |s| s.forge.times("(open)") == start * 5);
+        seen.extend(planned(&s));
+        s.store.connection().execute("DELETE FROM events", []).unwrap();
+        passes(Duration::from_secs(1));
+    }
+    assert_eq!(seen.len(), 5 * 310);
+}
+
 /// GitHub no longer knows it, or no longer tells the App.
 #[test]
 fn what_github_does_not_know_is_not_stored() {
@@ -1714,6 +1777,76 @@ fn what_waited_does_not_go_to_the_next_owner_of_the_name() {
     s.store.note_repository(&repo("a"), 1, 60).unwrap();
     s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
     assert_eq!(s.store.change_request(&repo("a"), 5).unwrap(), None);
+}
+
+/// Its owner can make another of the same name at once, and Rivet can miss
+/// both messages. Only the id tells the two apart.
+#[test]
+fn a_name_that_changed_hands_unnoticed_is_not_asked_about() {
+    let mut s = Setup::new("x-unnoticed", |_| Ok(()));
+    s.by_hand();
+    let seen = rivet_store::SeenRepository { repo: repo("a"), provider_id: 1, installation_id: Some(1) };
+    s.store.recognize(&seen, 1).unwrap();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    for n in [1, 2] {
+        s.store.apply_change_request(&open_change("a", n, &s.head, 1), None, 0).unwrap();
+    }
+    let before = s.store.open_change_requests(&repo("a")).unwrap();
+    let now = NOW.get();
+    let new = |n| ChangeRequestState { title: "of the new one".into(), ..open_change("a", n, &s.head, now) };
+    let closed = ChangeRequestState { status: ChangeRequestStatus::Closed, ..new(1) };
+    let (listed, became) = (vec![new(2), new(3)], vec![closed, new(2)]);
+
+    // The list is another's, and then one that says nothing of its own.
+    for (list, asked) in [(listed.clone(), 0), (vec![], 2)] {
+        s.forge.owner.set(2);
+        *s.forge.open.borrow_mut() = Ok(list);
+        *s.forge.became.borrow_mut() = became.clone();
+        s.forge.asked.lock().unwrap().clear();
+        plan_catch_up(&s.store, &s.cfg).unwrap();
+        s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+        assert_eq!((s.forge.times("(open)"), s.forge.times("(one)"), s.forge.times("a")), (1, asked, 0));
+        assert_eq!(s.store.open_change_requests(&repo("a")).unwrap(), before);
+    }
+
+    // It changes hands while what was found waits.
+    s.forge.owner.set(1);
+    *s.forge.open.borrow_mut() = Ok(listed);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.forge.asked.lock().unwrap().clear();
+    s.until(HOUR, |s| s.forge.times("(open)") == 1);
+    s.forge.owner.set(2);
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    assert_eq!(s.store.open_change_requests(&repo("a")).unwrap(), before);
+    assert_eq!((s.forge.times("a"), s.store.queue_counts().unwrap().dead), (0, 0));
+
+    // The same answers, of the one that is meant.
+    s.forge.owner.set(1);
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    let open = s.store.open_change_requests(&repo("a")).unwrap();
+    assert_eq!(open.iter().map(|c| c.number).collect::<Vec<_>>(), [2, 3]);
+}
+
+/// A webhook that comes before the answer, and is newer, stays. The log says so.
+#[test]
+fn an_answer_older_than_what_is_stored_changes_nothing() {
+    let mut s = Setup::new("x-older", |_| Ok(()));
+    s.by_hand();
+    s.store.note_repository(&repo("a"), 1, 1).unwrap();
+    for (n, stored, closed) in [(1, 9000, 5000), (2, 5000, 9000)] {
+        s.store.apply_change_request(&open_change("a", n, &s.head, stored), None, 0).unwrap();
+        let closed = open_change("a", n, &s.head, closed);
+        s.forge.became.borrow_mut().push(ChangeRequestState { status: ChangeRequestStatus::Closed, ..closed });
+    }
+    plan_catch_up(&s.store, &s.cfg).unwrap();
+    s.until(HOUR, |s| s.store.queue_counts().unwrap().pending == 0);
+    let sql = "SELECT outcome FROM events WHERE kind = 'rivet.catch_up_ask' ORDER BY outcome";
+    let mut said = s.store.connection().prepare(sql).unwrap();
+    let said: Vec<String> = said.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(said, ["#1 is closed, but something newer is stored", "#2 is closed"]);
+    let open = s.store.open_change_requests(&repo("a")).unwrap();
+    assert_eq!(open.iter().map(|c| c.number).collect::<Vec<_>>(), [1]);
 }
 
 /// GitHub answered, so the repository has no long wait left.

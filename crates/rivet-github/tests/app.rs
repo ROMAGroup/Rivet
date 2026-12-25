@@ -159,7 +159,7 @@ fn tokens_check_runs_and_reconciliation() {
         )
         .unwrap();
     assert_eq!(id, 7);
-    let open = client.open_pull_requests(&t1, &repo).unwrap();
+    let open = client.open_pull_requests(&t1, &repo, None).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].number, 3);
     assert_eq!(open[0].head_ref, "claude/cache");
@@ -257,7 +257,7 @@ fn open_pull_requests_are_listed_however_much_they_say() {
     let (base, _) = mock();
     let client = AppClient::new(config(&keys, &base), false).unwrap();
     let token = client.installation_token(42, &RepoKey::parse("github:roma/fixture").unwrap()).unwrap();
-    let open = client.open_pull_requests(&token, &RepoKey::parse("github:roma/big").unwrap()).unwrap();
+    let open = client.open_pull_requests(&token, &RepoKey::parse("github:roma/big").unwrap(), None).unwrap();
     assert_eq!(open.iter().map(|c| c.number).collect::<Vec<_>>(), (1..=45).collect::<Vec<_>>());
 }
 
@@ -310,7 +310,7 @@ fn a_list_ends_in_time() {
     for (page, found) in [(0, None), (1, None), (3, Some(60)), (usize::MAX, Some(0))] {
         let client = AppClient::new(config(&keys, &slow_from(page)), false).unwrap();
         let start = Instant::now();
-        let list = client.latest_pull_requests(42, &repo, Duration::from_millis(700));
+        let list = client.latest_pull_requests(42, &repo, None, Duration::from_millis(700));
         let took = start.elapsed();
         assert!(took < Duration::from_secs(3), "page {page}: {took:?}");
         match (list, found) {
@@ -321,7 +321,7 @@ fn a_list_ends_in_time() {
         }
         // Nor does the question about one take longer.
         let start = Instant::now();
-        let one = client.pull_request(42, &repo, 7, Duration::from_millis(700)).unwrap_err();
+        let one = client.pull_request(42, &repo, None, 7, Duration::from_millis(700)).unwrap_err();
         assert!(one.outage().is_some() && start.elapsed() < Duration::from_secs(3), "{one} {:?}", start.elapsed());
     }
 }
@@ -345,6 +345,55 @@ fn a_list_that_breaks_off_is_no_list() {
     });
     let client = AppClient::new(config(&keys, &base), false).unwrap();
     let repo = RepoKey::parse("github:roma/fixture").unwrap();
-    let e = client.latest_pull_requests(42, &repo, Duration::from_secs(20)).unwrap_err();
+    let e = client.latest_pull_requests(42, &repo, None, Duration::from_secs(20)).unwrap_err();
     assert!(e.outage().is_some(), "{e}");
+}
+
+/// A name can have another repository by the time that GitHub is asked.
+#[test]
+fn an_answer_about_another_repository_is_no_answer() {
+    let keys = Keys::new("taken");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+    std::thread::spawn(move || {
+        for req in server.incoming_requests() {
+            // From a fork that is gone, to `owner`. Without one GitHub says nothing of it.
+            let pull = |owner: Option<u64>| {
+                let side = |name: &str| serde_json::json!({ "ref": name, "sha": "a".repeat(40), "repo": null });
+                let mut to = side("main");
+                if let Some(id) = owner {
+                    to["repo"] = serde_json::json!({ "id": id, "name": "fixture" });
+                }
+                serde_json::json!({ "number": 7, "title": "t", "state": "open",
+                    "updated_at": "2026-12-13T08:30:00Z", "base": to, "head": side("f") })
+            };
+            let (code, text) = match req.url() {
+                u if u.contains("/pulls?") => (200, serde_json::json!([pull(Some(42))]).to_string()),
+                u if u.ends_with("/pulls/7") => (200, pull(Some(42)).to_string()),
+                u if u.ends_with("/pulls/8") => (200, pull(None).to_string()),
+                _ => (201, r#"{"token":"ghs_test","expires_at":"2099-01-01T00:00:00Z"}"#.into()),
+            };
+            req.respond(tiny_http::Response::from_string(text).with_status_code(code)).unwrap();
+        }
+    });
+    let client = AppClient::new(config(&keys, &base), false).unwrap();
+    let repo = RepoKey::parse("github:roma/fixture").unwrap();
+    let most = Duration::from_secs(20);
+    let token = client.installation_token(1, &repo).unwrap();
+    for (id, right) in [(None, true), (Some(42), true), (Some(41), false)] {
+        let answers = [
+            client.open_pull_requests(&token, &repo, id).map(|all| all.len()),
+            client.latest_pull_requests(1, &repo, id, most).map(|all| all.len()),
+            client.pull_request(1, &repo, id, 7, most).map(|_| 1),
+        ];
+        for answer in answers {
+            match answer {
+                Ok(1) if right => {}
+                Err(e @ GithubError::Taken(_)) if !right => assert!(e.outage().is_none(), "it does not go away"),
+                other => panic!("{id:?}: {other:?}"),
+            }
+        }
+        // Not known is not another.
+        client.pull_request(1, &repo, id, 8, most).unwrap();
+    }
 }

@@ -45,6 +45,9 @@ pub enum GithubError {
         /// What was wrong.
         detail: String,
     },
+    /// The name has another repository now than the one that was meant.
+    #[error("another repository has the name {0} now")]
+    Taken(String),
 }
 
 /// Longest wait for one answer.
@@ -102,6 +105,15 @@ impl GithubError {
             _ => None,
         }
     }
+}
+
+/// A pull request as GitHub gave it, if it is one of the repository `id`.
+fn state_of(repo: &RepoKey, id: Option<u64>, pr: PullRequest) -> Result<ChangeRequestState, GithubError> {
+    if id.zip(pr.repository_id()).is_some_and(|(meant, given)| meant != given) {
+        return Err(GithubError::Taken(repo.to_string()));
+    }
+    pull_request_state("pull_request", repo.clone(), pr)
+        .map_err(|e| GithubError::Decode { what: "pull request".into(), detail: e.to_string() })
 }
 
 /// A secret value whose `Debug` output is redacted.
@@ -420,14 +432,18 @@ impl AppClient {
     }
 
     /// Every open pull request, for reconciliation after missed webhooks.
+    /// `id`, here and below: which repository is meant, by GitHub's own id if
+    /// it is known. An answer about another that has its name now is an error
+    /// ([`GithubError::Taken`]).
     pub fn open_pull_requests(
         &self,
         token: &InstallationToken,
         repo: &RepoKey,
+        id: Option<u64>,
     ) -> Result<Vec<ChangeRequestState>, GithubError> {
         let mut out = Vec::new();
         for page in 1..=5000_usize.div_ceil(PER_PAGE) {
-            if self.open_page(LONGEST, token, repo, page, &mut out)? < PER_PAGE {
+            if self.open_page(LONGEST, token, (repo, id), page, &mut out)? < PER_PAGE {
                 return Ok(out);
             }
         }
@@ -443,6 +459,7 @@ impl AppClient {
         &self,
         installation_id: u64,
         repo: &RepoKey,
+        id: Option<u64>,
         most: Duration,
     ) -> Result<Vec<ChangeRequestState>, GithubError> {
         let end = Instant::now() + most;
@@ -450,7 +467,7 @@ impl AppClient {
         let token = self.token_within(most.min(LONGEST), installation_id, repo)?;
         let mut out = Vec::new();
         for page in 1..=5000_usize.div_ceil(PER_PAGE) {
-            match self.open_page(left().min(LONGEST), &token, repo, page, &mut out) {
+            match self.open_page(left().min(LONGEST), &token, (repo, id), page, &mut out) {
                 Ok(PER_PAGE) => {}
                 // What came before is the more important part.
                 Err(e) if page == 1 || !left().is_zero() => return Err(e),
@@ -466,6 +483,7 @@ impl AppClient {
         &self,
         installation_id: u64,
         repo: &RepoKey,
+        id: Option<u64>,
         number: u64,
         most: Duration,
     ) -> Result<ChangeRequestState, GithubError> {
@@ -474,8 +492,7 @@ impl AppClient {
         let left = end.saturating_duration_since(Instant::now()).min(LONGEST);
         let url = format!("{}/repos/{}/{}/pulls/{number}", self.config.api_base, repo.owner, repo.name);
         let pr: PullRequest = self.send(left, "read pull request", "GET", &url, token.expose(), None)?;
-        pull_request_state("pull_request", repo.clone(), pr)
-            .map_err(|e| GithubError::Decode { what: "pull request".into(), detail: e.to_string() })
+        state_of(repo, id, pr)
     }
 
     /// Adds one page of the open pull requests, those that changed last
@@ -484,7 +501,7 @@ impl AppClient {
         &self,
         most: Duration,
         token: &InstallationToken,
-        repo: &RepoKey,
+        (repo, id): (&RepoKey, Option<u64>),
         page: usize,
         out: &mut Vec<ChangeRequestState>,
     ) -> Result<usize, GithubError> {
@@ -495,9 +512,7 @@ impl AppClient {
         let prs: Vec<PullRequest> = self.send(most, "list pull requests", "GET", &url, token.expose(), None)?;
         let n = prs.len();
         for pr in prs {
-            let state = pull_request_state("pull_request", repo.clone(), pr)
-                .map_err(|e| GithubError::Decode { what: "pull request".into(), detail: e.to_string() })?;
-            out.push(state);
+            out.push(state_of(repo, id, pr)?);
         }
         Ok(n)
     }

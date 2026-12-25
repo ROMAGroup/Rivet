@@ -83,6 +83,13 @@ fn name_change(conn: &Connection, seen: &SeenRepository) -> Result<NameChange> {
 }
 
 impl Store {
+    /// The provider's id of the repository that this name stands for here.
+    pub fn provider_id(&self, repo: &RepoKey) -> Result<Option<u64>> {
+        let sql = "SELECT provider_id FROM repository_ids WHERE repo = ?1";
+        let id: Option<i64> = self.conn.query_row(sql, [repo.to_string()], |r| r.get(0)).optional()?;
+        Ok(id.and_then(|id| u64::try_from(id).ok()))
+    }
+
     /// What [`Store::recognize`] will change for this repository.
     pub fn name_change(&self, seen: &SeenRepository) -> Result<NameChange> {
         name_change(&self.conn, seen)

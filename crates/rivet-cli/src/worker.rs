@@ -47,13 +47,28 @@ pub trait Forge {
     /// Publishes a check run; returns its id when one was created.
     fn publish(&self, installation: Option<u64>, repo: &RepoKey, run: &CheckRun) -> Result<Option<u64>>;
     /// The change requests that are open in a repository, those that changed
-    /// last first, as many as can be had in `most`.
-    fn open_changes(&self, _installation: u64, _repo: &RepoKey, _most: Duration) -> Result<Vec<ChangeRequestState>> {
+    /// last first, as many as can be had in `most`. `id`: the provider's id of
+    /// the one that is meant, if it is known; no answer about another that has
+    /// its name now.
+    fn open_changes(
+        &self,
+        _installation: u64,
+        _repo: &RepoKey,
+        _id: Option<u64>,
+        _most: Duration,
+    ) -> Result<Vec<ChangeRequestState>> {
         Ok(Vec::new())
     }
     /// One change request as it is now, open or not, asked for at most that
     /// long.
-    fn change(&self, _installation: u64, repo: &RepoKey, number: u64, _most: Duration) -> Result<ChangeRequestState> {
+    fn change(
+        &self,
+        _installation: u64,
+        repo: &RepoKey,
+        _id: Option<u64>,
+        number: u64,
+        _most: Duration,
+    ) -> Result<ChangeRequestState> {
         anyhow::bail!("nobody to ask about {repo}#{number}")
     }
     /// What is wrong with the forge as a whole, asked in a way that has to
@@ -99,12 +114,25 @@ impl Forge for GithubForge {
         Ok(Some(self.client.create_check_run(&token, repo, run)?))
     }
 
-    fn open_changes(&self, installation: u64, repo: &RepoKey, most: Duration) -> Result<Vec<ChangeRequestState>> {
-        Ok(self.client.latest_pull_requests(installation, repo, most)?)
+    fn open_changes(
+        &self,
+        installation: u64,
+        repo: &RepoKey,
+        id: Option<u64>,
+        most: Duration,
+    ) -> Result<Vec<ChangeRequestState>> {
+        Ok(self.client.latest_pull_requests(installation, repo, id, most)?)
     }
 
-    fn change(&self, installation: u64, repo: &RepoKey, number: u64, most: Duration) -> Result<ChangeRequestState> {
-        Ok(self.client.pull_request(installation, repo, number, most)?)
+    fn change(
+        &self,
+        installation: u64,
+        repo: &RepoKey,
+        id: Option<u64>,
+        number: u64,
+        most: Duration,
+    ) -> Result<ChangeRequestState> {
+        Ok(self.client.pull_request(installation, repo, id, number, most)?)
     }
 
     fn outage(&self) -> Option<Outage> {
@@ -1140,8 +1168,9 @@ const BETWEEN_FOUND: Duration = Duration::from_secs(8);
 const LONG_AGO: Duration = Duration::from_secs(60 * 60);
 
 /// How many a start asks about, of one repository and of all: an installation
-/// has some 5,000 requests an hour for everything. Each start begins somewhere
-/// else, so that no change request is always left out.
+/// has some 5,000 requests an hour for everything. Each start begins with
+/// another repository, and elsewhere in each: else the same ones are left out
+/// every time.
 const ASKED_OF_ONE: usize = 300;
 const ASKED_IN_A_START: usize = 1000;
 
@@ -1183,7 +1212,9 @@ pub fn plan_catch_up(store: &Store, cfg: &WorkerConfig) -> Result<usize> {
     let mut planned = 0;
     cfg.beat(); // the queue may be long
     let waiting = store.waiting(CATCH_UP)?;
-    for repo in store.repositories(CATCH_UP_MOST)? {
+    let mut repos = store.repositories(CATCH_UP_MOST)?;
+    begin_elsewhere(&mut repos, now);
+    for repo in repos {
         let Some(id) = store.installation_for(&repo)? else { continue };
         let full_name = repo.full_name();
         let look =
@@ -1206,6 +1237,12 @@ pub fn plan_catch_up(store: &Store, cfg: &WorkerConfig) -> Result<usize> {
     Ok(planned)
 }
 
+/// Another one first with every second that a start is later.
+fn begin_elsewhere<T>(all: &mut [T], started_at_ms: i64) {
+    let second = usize::try_from(started_at_ms / 1000).unwrap_or(0);
+    all.rotate_left(second % all.len().max(1));
+}
+
 /// Whether a [`CATCH_UP`] event only asks GitHub something: what is open, or
 /// what became of one.
 fn is_look_through(payload: &[u8]) -> bool {
@@ -1219,7 +1256,10 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
     if let Some(found) = change {
         // It may have waited for hours, and been closed with nobody told.
         let now = match store.installation_for(&found.repo)? {
-            Some(id) => forge.change(id, &found.repo, found.number, CATCH_UP_LIST),
+            Some(at) => {
+                let id = store.provider_id(&found.repo)?;
+                forge.change(at, &found.repo, id, found.number, CATCH_UP_LIST)
+            }
             None => return Ok("nothing to catch up with: the App has left".into()),
         };
         let state = match now {
@@ -1240,9 +1280,10 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
     let Some(installation) = store.installation_for(&repo)? else {
         return Ok("nothing to catch up with: the App has left".into());
     };
+    let id = store.provider_id(&repo)?;
     let now = match unlisted {
-        None => forge.open_changes(installation, &repo, CATCH_UP_LIST),
-        Some(number) => forge.change(installation, &repo, number, CATCH_UP_LIST).map(|state| vec![state]),
+        None => forge.open_changes(installation, &repo, id, CATCH_UP_LIST),
+        Some(number) => forge.change(installation, &repo, id, number, CATCH_UP_LIST).map(|state| vec![state]),
     };
     let now = match now {
         // The App may have left without a word, too.
@@ -1296,9 +1337,7 @@ fn catch_up(store: &Store, forge: &dyn Forge, cfg: &WorkerConfig, ev: &ClaimedEv
     let mut gone = not_listed(store, &repo, &now)?;
     let room = ASKED_IN_A_START.saturating_sub(cfg.shift.asked.load(Ordering::Relaxed)).min(ASKED_OF_ONE);
     if gone.len() > room {
-        let second = usize::try_from(ev.received_at_ms / 1000).unwrap_or(0);
-        let first = second % gone.len();
-        gone.rotate_left(first);
+        begin_elsewhere(&mut gone, ev.received_at_ms);
         gone.truncate(room);
     }
     cfg.shift.asked.fetch_add(gone.len(), Ordering::Relaxed);
@@ -1342,7 +1381,8 @@ pub fn reconcile(
 ) -> Result<String> {
     let installation = store.installation_for(repo)?.context("no installation is known for this repository yet")?;
     let token = client.installation_token(installation, repo)?;
-    let open = client.open_pull_requests(&token, repo)?;
+    let id = store.provider_id(repo)?;
+    let open = client.open_pull_requests(&token, repo, id)?;
     let (mut applied, mut analysed) = (0, 0);
     let mut catch_up = |state: &ChangeRequestState| -> Result<()> {
         if store.apply_change_request(state, Some(installation), weight(state))? == ApplyOutcome::Applied {
@@ -1366,7 +1406,7 @@ pub fn reconcile(
     open.iter().try_for_each(&mut catch_up)?;
     let mut unanswered = String::new();
     for number in not_listed(store, repo, &open)? {
-        match client.pull_request(installation, repo, number, cfg.work) {
+        match client.pull_request(installation, repo, id, number, cfg.work) {
             Ok(state) => catch_up(&state)?,
             // The others may be answered.
             Err(e) if e.outage().is_none() => unanswered += &format!(", #{number} left as it was: {e}"),
