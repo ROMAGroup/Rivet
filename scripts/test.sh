@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # What `cargo test` runs, with several test programs at the same time.
-# `cargo test` starts one after another, and few of them use more than one
-# processor or do more than wait. Usage: scripts/test.sh [arguments
-# for cargo test]. TEST_JOBS=<n> sets how many run at once (default: one per
-# processor).
+# `cargo test` starts one after another, which leaves processors idle.
+# Usage: scripts/test.sh [arguments for cargo test]. TEST_JOBS=<n> sets how
+# many run at once (default: one per processor).
 #
 # Cargo builds the programs and calls this script to start each one (its
 # "runner" setting), so folder, environment and arguments are Cargo's own.
