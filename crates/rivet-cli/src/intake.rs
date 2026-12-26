@@ -988,12 +988,7 @@ mod tests {
             let now = start + Duration::from_millis(ms as u64);
             let open_one = |g: &Gate| g.enter(ip("172.16.0.1"), None, now).unwrap();
             if ms < 1500 {
-                let left = open(&g); // both in order
-                let mut left = left.iter().peekable();
-                quiet.retain(|id| {
-                    while left.next_if(|other| *other < id).is_some() {}
-                    left.peek() == Some(&id)
-                });
+                quiet.retain(|id| g.client_of(*id).is_some());
                 for _ in 0..silent.saturating_sub(quiet.len()).min(if ms == 0 { 256 } else { 5 }) {
                     let id = open_one(&g);
                     quiet.push(id);
@@ -1043,20 +1038,16 @@ mod tests {
     #[test]
     fn no_flood_from_one_address_costs_a_delivery() {
         let mixes = std::env::var("RIVET_MIXES").ok().and_then(|n| n.parse().ok()).unwrap_or(14);
-        // Each has a gate and a time of its own, so many can go at once.
-        let seeds: Vec<u64> = (0..mixes).collect();
-        for some in seeds.chunks(14) {
+        for seed in 0..mixes {
             let every = &[1, 1, 3, 10, 20][..];
             std::thread::scope(|t| {
-                for &seed in some {
-                    for (addresses, address, bursts) in
-                        [(1, ipv4 as fn(usize) -> String, every), (1 << 16, network, every), (40, ipv4, &[1])]
-                    {
-                        t.spawn(move || {
-                            let (deliveries, lost) = mix(seed, addresses, address, bursts);
-                            assert_eq!(lost, 0, "seed {seed}, {addresses} addresses: of {deliveries}");
-                        });
-                    }
+                for (addresses, address, bursts) in
+                    [(1, ipv4 as fn(usize) -> String, every), (1 << 16, network, every), (40, ipv4, &[1])]
+                {
+                    t.spawn(move || {
+                        let (deliveries, lost) = mix(seed, addresses, address, bursts);
+                        assert_eq!(lost, 0, "seed {seed}, {addresses} addresses: of {deliveries}");
+                    });
                 }
             });
         }

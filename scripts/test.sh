@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What `cargo test` runs, with several test programs at the same time.
-# `cargo test` starts one after another, and most of them spend their time
-# waiting: for a server, a deadline, Git. Usage: scripts/test.sh [arguments
+# `cargo test` starts one after another, and few of them use more than one
+# processor or do more than wait. Usage: scripts/test.sh [arguments
 # for cargo test]. TEST_JOBS=<n> sets how many run at once (default: one per
 # processor).
 #
@@ -11,9 +11,16 @@
 # Doc tests come from a temporary folder of rustdoc's and run at once.
 set -euo pipefail
 
+# These hold how long something takes against a limit of a few seconds, so
+# they run one at a time and before the others, as `cargo test` runs them. With
+# four programs at once on four processors, review2_pr9_extract missed its limit.
+alone='survival intake review_pr10_defects review2_pr9_extract review_pr9_extract_robustness'
+
 if [ -n "${TEST_NOTES:-}" ]; then # called by Cargo, or by rustdoc
   case "$1" in */rustdoctest*) exec "$@" ;; esac
-  note="$TEST_NOTES/$(printf %04d "$(find "$TEST_NOTES" -name '*.sh' | wc -l)").sh"
+  name="$(basename "$1")"
+  case " $alone " in *" ${name%-*} "*) when=alone ;; *) when=together ;; esac
+  note="$TEST_NOTES/$when-$(printf %04d "$(find "$TEST_NOTES" -name '*.sh' | wc -l)").sh"
   runner="$TEST_RUNNER_SETTING"
   unset TEST_NOTES TEST_RUNNER_SETTING "$runner"
   { export -p; printf 'cd %q\nexec' "$PWD"; printf ' %q' "$@"; echo; } >"$note"
@@ -39,7 +46,8 @@ one() {
   cat "$1.said"
 }
 export -f one
-find "$notes" -name '*.sh' | sort | xargs -P "${TEST_JOBS:-$(nproc)}" -I{} bash -c 'one {}'
+find "$notes" -name 'alone-*.sh' | sort | xargs -P 1 -I{} bash -c 'one {}'
+find "$notes" -name 'together-*.sh' | sort | xargs -P "${TEST_JOBS:-$(nproc)}" -I{} bash -c 'one {}'
 
 started="$(grep -cE '^ +Running ' "$notes/build.log" || true)"
 noted="$(find "$notes" -name '*.sh' | wc -l)"

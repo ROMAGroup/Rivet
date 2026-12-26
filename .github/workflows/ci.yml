@@ -17,12 +17,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: scripts/test.sh
-  measure: # temporary
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install --no-self-update
-      - run: S=scripts/test.sh bash scripts/measure.sh
   start-script:
     runs-on: ubuntu-latest
     steps:
