@@ -23,3 +23,8 @@ tracing = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Backtraces keep file and line; what only a debugger reads takes a quarter of
+# the time to build the tests.
+[profile.dev]
+debug = "line-tables-only"

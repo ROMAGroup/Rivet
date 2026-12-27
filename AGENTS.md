@@ -21,9 +21,10 @@ a shipped migration: undo one with a new migration, never by reverting it.
 
 ## Build and test
 ```sh
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && scripts/test.sh
 ```
-Tests need `git` and `openssl` on PATH. Speed: [docs/performance.md](docs/performance.md).
+`scripts/test.sh` is `cargo test` with several test programs at once; plain
+`cargo test` runs the same tests, slower. Tests need `git` and `openssl` on PATH. Speed: [docs/performance.md](docs/performance.md).
 
 ## Repo-specific rules
 - Never read, print, log or commit a RivetGA private key or webhook secret.
