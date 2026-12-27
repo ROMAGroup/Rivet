@@ -16,7 +16,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: scripts/test_test.sh
       - run: scripts/test.sh
   start-script:
     runs-on: ubuntu-latest
@@ -28,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: bash deploy/fly/pipeline_test.sh
+      - run: scripts/test_test.sh # here, because `check` is the longest job
   budget:
     needs: [repo-standard, check, start-script, deploy-script]
     if: ${{ !cancelled() }}
