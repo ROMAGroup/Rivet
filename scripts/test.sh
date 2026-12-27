@@ -22,7 +22,9 @@ if [ -n "${TEST_NOTES:-}" ]; then # called by Cargo, or by rustdoc
   note="$TEST_NOTES/$when-$(printf %04d "$(find "$TEST_NOTES" -name '*.sh' | wc -l)").sh"
   runner="$TEST_RUNNER_SETTING"
   unset TEST_NOTES TEST_RUNNER_SETTING "$runner"
-  { export -p; printf 'cd %q\nexec' "$PWD"; printf ' %q' "$@"; echo; } >"$note"
+  # (Not `export -p`: it leaves out names like CARGO_BIN_EXE_my-program.)
+  env -0 >"$note.env"
+  { printf 'cd %q\nmapfile -d "" -t set <%q\nexec env -i "${set[@]}"' "$PWD" "$note.env"; printf ' %q' "$@"; echo; } >"$note"
   exit
 fi
 
@@ -31,7 +33,7 @@ trap 'rm -rf "$notes"' EXIT
 host="$(rustc -vV | sed -n 's/^host: //p')"
 runner="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$host")_RUNNER"
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-env TEST_NOTES="$notes" TEST_RUNNER_SETTING="$runner" "$runner=bash $self" cargo test "$@" 2>&1 | tee "$notes/build.log"
+env CARGO_TERM_COLOR=never TEST_NOTES="$notes" TEST_RUNNER_SETTING="$runner" "$runner=bash $self" cargo test "$@" 2>&1 | tee "$notes/build.log"
 
 # One program: its output in one piece, and a mark only if it said and
 # returned that all of its tests passed.
@@ -41,7 +43,7 @@ one() {
   if [ "$status" = 0 ] && grep -q '^test result: ok\.' "$1.out"; then
     touch "$1.ok"
   fi
-  { echo "== $(tail -n 1 "$1" | sed 's/^exec //') ($((SECONDS - began)) s, exit $status)"; cat "$1.out"; } >"$1.said"
+  { echo "== $(tail -n 1 "$1" | sed 's/^exec env -i "${set\[@\]}" //') ($((SECONDS - began)) s, exit $status)"; cat "$1.out"; } >"$1.said"
   cat "$1.said"
 }
 export -f one
@@ -51,12 +53,12 @@ find "$notes" -name 'together-*.sh' | sort | xargs -P "${TEST_JOBS:-$(nproc)}" -
 started="$(grep -cE '^ +Running ' "$notes/build.log" || true)"
 noted="$(find "$notes" -name '*.sh' | wc -l)"
 passed="$(find "$notes" -name '*.ok' | wc -l)"
-tests="$(cat "$notes"/*.out | sed -n 's/^test result: .* \([0-9]*\) passed; .*/\1/p' | awk '{ n += $1 } END { print n + 0 }')"
+tests="$(find "$notes" -name '*.out' -exec cat {} + | sed -n 's/^test result: .* \([0-9]*\) passed; .*/\1/p' | awk '{ n += $1 } END { print n + 0 }')"
 echo "$passed of $noted test programs passed, $tests tests"
 if [ "$noted" = 0 ] || [ "$noted" != "$started" ] || [ "$noted" != "$passed" ]; then
   echo "Cargo named $started test programs, $noted were started. Not passed:" >&2
   for note in "$notes"/*.sh; do
-    [ -e "$note.ok" ] || tail -n 1 "$note" | sed 's/^exec /  /' >&2
+    [ -e "$note.ok" ] || tail -n 1 "$note" | sed 's/^exec env -i "${set\[@\]}" /  /' >&2
   done
   exit 1
 fi
