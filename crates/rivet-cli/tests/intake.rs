@@ -105,35 +105,41 @@ fn behind_fly() -> IntakeLimits {
 
 /// 300 connections from five addresses, each with a perfect head, an
 /// unfinished body and the patience to send it byte by byte. What the same
-/// requests take at a server nobody holds up is this machine's own time and does
-/// not count: a slow one took over 4 seconds for 20 rounds, with nothing wrong.
-/// To wait for one held connection takes longer than all rounds may.
+/// requests take while nobody is held is this machine's own time and does not
+/// count: a slow one took over 4 seconds for 20 rounds, with nothing wrong. It
+/// is taken before and after, never meanwhile, because what the held ones cost
+/// everybody in this process does count. To wait for one of them takes longer
+/// than all rounds may.
 #[test]
 fn unfinished_requests_do_not_keep_signed_ones_out() {
     let limits = behind_fly();
     let most = Duration::from_secs(3);
     assert!(most < limits.body_grace);
-    let (s, quiet) = (Server::start("slow", 2, limits.clone()), Server::start("quiet", 2, limits));
-    let mut held: Vec<TcpStream> = (0..300)
-        .map(|i| s.connect(head(&format!("x{i}"), &format!("198.51.100.{}", i % 5), &forged(), 5000).as_bytes()))
-        .collect();
-    // The held ones send before both, so they cost both the same work.
-    let mut round = |s: &Server, i: usize| {
-        held.iter_mut().for_each(|c| {
-            let _ = c.write_all(b"x");
-        });
+    let round = |s: &Server, id: String| {
         let started = Instant::now();
-        assert_eq!(s.deliver(&format!("d{i}"), GITHUB), 202);
+        assert_eq!(s.deliver(&id, GITHUB), 202);
         assert!(s.healthy());
         started.elapsed()
     };
-    let (mut took, mut own) = (Duration::ZERO, Duration::ZERO);
+    let quiet = Server::start("quiet", 2, limits.clone());
+    let alone = |when: &str| -> Duration { (0..20).map(|i| round(&quiet, format!("{when}{i}"))).sum() };
+    let before = alone("before");
+    let s = Server::start("slow", 2, limits);
+    let mut held: Vec<TcpStream> = (0..300)
+        .map(|i| s.connect(head(&format!("x{i}"), &format!("198.51.100.{}", i % 5), &forged(), 5000).as_bytes()))
+        .collect();
+    let mut took = Duration::ZERO;
     for i in 0..20 {
-        own += round(&quiet, i);
-        took += round(&s, i);
+        held.iter_mut().for_each(|c| {
+            let _ = c.write_all(b"x");
+        });
+        took += round(&s, format!("d{i}"));
     }
+    assert_eq!(s.stored(), 20);
+    drop(held);
+    drop(s);
+    let own = before.max(alone("after"));
     assert!(took < own + most, "{took:?}, and {own:?} with nobody else there");
-    assert_eq!((s.stored(), quiet.stored()), (20, 20));
 }
 
 /// Three addresses fill the memory for bodies with ones that never end.
