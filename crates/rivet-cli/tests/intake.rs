@@ -104,23 +104,43 @@ fn behind_fly() -> IntakeLimits {
 }
 
 /// 300 connections from five addresses, each with a perfect head, an
-/// unfinished body and the patience to send it byte by byte.
+/// unfinished body and the patience to send it byte by byte. What the same
+/// requests take while nobody is held is this machine's own time and does not
+/// count: a slow one took over 4 seconds for 20 rounds, with nothing wrong. It
+/// is taken before and after, never meanwhile, because what the held ones cost
+/// everybody in this process does count. The shorter one counts: other tests of
+/// this file hold connections too, in the same process and at the same time. To
+/// wait for one of them takes longer than all rounds may.
 #[test]
 fn unfinished_requests_do_not_keep_signed_ones_out() {
-    let s = Server::start("slow", 2, behind_fly());
+    let limits = behind_fly();
+    let most = Duration::from_secs(3);
+    assert!(most < limits.body_grace);
+    let round = |s: &Server, id: String| {
+        let started = Instant::now();
+        assert_eq!(s.deliver(&id, GITHUB), 202);
+        assert!(s.healthy());
+        started.elapsed()
+    };
+    let quiet = Server::start("quiet", 2, limits.clone());
+    let alone = |when: &str| -> Duration { (0..20).map(|i| round(&quiet, format!("{when}{i}"))).sum() };
+    let before = alone("before");
+    let s = Server::start("slow", 2, limits);
     let mut held: Vec<TcpStream> = (0..300)
         .map(|i| s.connect(head(&format!("x{i}"), &format!("198.51.100.{}", i % 5), &forged(), 5000).as_bytes()))
         .collect();
-    let started = Instant::now();
+    let mut took = Duration::ZERO;
     for i in 0..20 {
         held.iter_mut().for_each(|c| {
             let _ = c.write_all(b"x");
         });
-        assert_eq!(s.deliver(&format!("d{i}"), GITHUB), 202);
-        assert!(s.healthy());
+        took += round(&s, format!("d{i}"));
     }
-    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     assert_eq!(s.stored(), 20);
+    drop(held);
+    drop(s);
+    let own = before.min(alone("after"));
+    assert!(took < own + most, "{took:?}, and {own:?} with nobody else there");
 }
 
 /// Three addresses fill the memory for bodies with ones that never end.
