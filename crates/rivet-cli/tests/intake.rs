@@ -136,7 +136,7 @@ fn with_share<T>(what: impl FnOnce() -> T) -> (T, f64) {
 /// this file hold connections too, in the same process and at the same time. To
 /// wait for one of them takes longer than all rounds may.
 ///
-/// Only a machine that others left less than half a processor of, before and
+/// Only a machine that others left less than a fifth of a processor, before and
 /// after, gets more tries, each with a new server, and of each round its shortest
 /// time counts: a wait for the held ones is there in every try, one for a
 /// processor is not. What the held ones take of it earns no try.
@@ -177,7 +177,7 @@ fn unfinished_requests_do_not_keep_signed_ones_out() {
         }
         let spare = share.max(share_after);
         assert!(
-            spare < 0.5 && tried < 5,
+            spare < 0.2 && tried < 5,
             "{took:?}, and {own:?} with nobody else there; try {tried}, {spare:.2} to spare"
         );
         share = share_after;
