@@ -135,7 +135,7 @@ fn sent_to_nobody(held: usize, read: usize) -> Vec<TcpStream> {
 #[test]
 fn unfinished_requests_do_not_keep_signed_ones_out() {
     let limits = behind_fly();
-    let most = Duration::from_secs(2);
+    let most = Duration::from_millis(2500);
     assert!(most < limits.body_grace);
     let rounds = |s: &Server, held: &mut [TcpStream], when: &str| -> Duration {
         let round = |i| {

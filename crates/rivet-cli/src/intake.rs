@@ -278,7 +278,6 @@ impl Gate {
     fn close(&self, s: &mut State, id: u64, now: Instant) {
         let Some(c) = s.cut_off(id) else { return };
         self.changed.notify_all(); // it may be waiting here, and hold memory
-        s.wake_next(c.client);
         if self.made_way.add(Some(c.client), now) {
             let (client, stage, open_ms) = (c.client, c.stage, now.saturating_duration_since(c.since).as_millis());
             tracing::warn!(%client, ?stage, open_ms, "closed a connection to make room");
@@ -331,16 +330,16 @@ impl Gate {
             let first = !mine().any(|(other, c)| c.stage == Stage::Waiting && *other < id);
             if first && mine().filter(|(_, c)| c.stage == Stage::Reading).count() < at_once {
                 s.set(id, Stage::Reading);
-                s.wake_next(client); // it may have a turn too
                 return Ok(());
             }
             let mut left = deadline.saturating_duration_since(now);
             if left.is_zero() {
                 return Err(Refused::Busy);
             }
-            if first && at_once == 1 {
+            if first && s.has_no_more_tries(client, now, &self.limits) {
                 // A bad signature is forgotten with time, which wakes nobody.
-                left = left.min(self.limits.forget_after);
+                let over = s.bad_signatures(client, now, &self.limits) + 1.0 - f64::from(self.limits.bad_signatures);
+                left = left.min(self.limits.forget_after.mul_f64(over) + Duration::from_millis(1));
             }
             let turn = s.conns.get(&id).ok_or(Refused::Closed)?.turn.clone();
             s = turn.wait_timeout(s, left).unwrap_or_else(|p| p.into_inner()).0;
@@ -401,19 +400,17 @@ impl Gate {
     /// Everything is read: from here on the connection is not closed for
     /// others. False when it already was.
     pub(crate) fn has_sent_all(&self, id: u64) -> bool {
-        let mut s = self.lock();
-        let going = s.set(id, Stage::Answering);
-        if let Some(client) = s.conns.get(&id).map(|c| c.client) {
-            s.wake_next(client);
-        }
+        let going = self.lock().set(id, Stage::Answering);
         self.changed.notify_all();
         going
     }
 
     /// The answer is sent, and the memory given back.
     pub(crate) fn is_answered(&self, id: u64) {
-        if let Some(c) = self.lock().conns.get_mut(&id) {
-            (c.stage, c.held) = (Stage::Answered, 0);
+        let mut s = self.lock();
+        s.set(id, Stage::Answered);
+        if let Some(c) = s.conns.get_mut(&id) {
+            c.held = 0;
         }
         self.changed.notify_all();
     }
@@ -421,9 +418,7 @@ impl Gate {
     /// The connection is over.
     pub(crate) fn leave(&self, id: u64) {
         let mut s = self.lock();
-        if let Some(c) = s.conns.remove(&id) {
-            s.wake_next(c.client);
-        }
+        s.remove(id);
         s.closing.remove(&id);
         self.changed.notify_all();
     }
@@ -472,7 +467,7 @@ impl Gate {
 impl State {
     /// Ends a connection from under its thread.
     fn cut_off(&mut self, id: u64) -> Option<Conn> {
-        let c = self.conns.remove(&id)?;
+        let c = self.remove(id)?;
         if c.held > 0 {
             self.closing.insert(id, c.held);
         }
@@ -483,9 +478,17 @@ impl State {
         Some(c)
     }
 
+    /// Takes a connection out, which can be a turn for the next of its client.
+    fn remove(&mut self, id: u64) -> Option<Conn> {
+        let c = self.conns.remove(&id)?;
+        self.wake_next(c.client);
+        Some(c)
+    }
+
     /// Wakes the first of a client that waits for its turn: no other of them
-    /// can have one, and when it does, it wakes the next. To be called when
-    /// anything of that client changed that a turn hangs on.
+    /// can have one, and when it does, it wakes the next. A turn hangs on what
+    /// the client's connections do, which only [`State::set`] and
+    /// [`State::remove`] change, and on what is known of its signatures.
     fn wake_next(&self, client: IpAddr) {
         let waiting = self.conns.iter().filter(|(_, c)| c.client == client && c.stage == Stage::Waiting);
         if let Some((_, first)) = waiting.min_by_key(|(id, _)| **id) {
@@ -493,8 +496,14 @@ impl State {
         }
     }
 
+    /// Changes what a connection does, which can be a turn for the next of its
+    /// client. False when it is closed.
     fn set(&mut self, id: u64, stage: Stage) -> bool {
-        self.conns.get_mut(&id).map(|c| c.stage = stage).is_some()
+        let Some(c) = self.conns.get_mut(&id) else { return false };
+        c.stage = stage;
+        let client = c.client;
+        self.wake_next(client);
+        true
     }
 
     fn is_proven(&self, client: IpAddr, now: Instant) -> bool {
@@ -887,8 +896,9 @@ mod tests {
         let now = Instant::now();
         let close = |g: &Gate, id| g.close(&mut g.lock(), id, now);
         type Step = (&'static str, fn(&Gate, u64));
-        let one_is_done: [Step; 3] = [
+        let one_is_done: [Step; 4] = [
             ("has sent all", |g, id| assert!(g.has_sent_all(id))),
+            ("is answered before its end", |g, id| g.is_answered(id)),
             ("is gone", |g, id| g.leave(id)),
             ("is closed for another", |g, id| g.close(&mut g.lock(), id, Instant::now())),
         ];
@@ -912,13 +922,11 @@ mod tests {
             g.leave(ids[0]);
         });
         assert_eq!(both, [(ids[2], Err(Refused::Closed)), (ids[3], Ok(()))]);
-        // One that held up others goes, with room for them behind it.
+        // The one in front gives up, and there is room before it has its answer.
         let (g, ids) = gate();
-        let both = told(&g, &ids[2..], || {
-            g.lock().set(ids[0], Stage::Answering); // as it is on its way, unseen
-            close(&g, ids[2]);
-        });
-        assert_eq!(both, [(ids[2], Err(Refused::Closed)), (ids[3], Ok(()))]);
+        assert_eq!(turn(&g, ids[2]), Err(Refused::Busy));
+        g.leave(ids[0]);
+        assert_eq!(told(&g, &ids[3..], || g.is_answered(ids[2])), [(ids[3], Ok(()))]);
         // A good signature lifts the limit for all that wait.
         let (g, ids) = gate();
         let both = told(&g, &ids[2..], || g.good_signature(ids[0], now));
@@ -931,14 +939,17 @@ mod tests {
         assert_eq!(both, [2, 3].map(|i| (ids[i], Err(Refused::Closed))));
     }
 
-    /// Time alone brings on a turn when bad signatures are forgotten.
+    /// Time alone brings on a turn when a bad signature is forgotten, and it
+    /// comes right then: most of that time is over when the wait begins.
     #[test]
-    fn a_turn_comes_when_bad_signatures_are_forgotten() {
-        let limits = IntakeLimits { bad_signatures: 1, forget_after: Duration::from_millis(500), ..small() };
+    fn a_turn_comes_when_a_bad_signature_is_forgotten() {
+        let limits = IntakeLimits { bad_signatures: 1, forget_after: Duration::from_secs(600), ..small() };
         let g = Gate::new(limits);
-        let ids: Vec<u64> = (0..2).map(|_| g.enter(ip("192.0.2.1"), None, Instant::now()).unwrap()).collect();
+        let now = Instant::now();
+        let ids: Vec<u64> = (0..2).map(|_| g.enter(ip("192.0.2.1"), None, now).unwrap()).collect();
         turn(&g, ids[0]).unwrap();
-        g.bad_signature(ids[0], Instant::now());
+        g.bad_signature(ids[0], now);
+        g.lock().clients.get_mut(&ip("192.0.2.1")).unwrap().bad = 1.0 / 600.0; // a second is left
         assert_eq!(told(&g, &ids[1..], || {}), [(ids[1], Ok(()))]);
     }
 
