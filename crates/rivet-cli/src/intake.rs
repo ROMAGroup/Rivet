@@ -152,6 +152,8 @@ struct Conn {
     /// Body bytes held in memory.
     held: usize,
     sock: Option<Arc<TcpStream>>,
+    /// Wakes its thread while that waits for its turn.
+    turn: Arc<Condvar>,
 }
 
 /// What is remembered of a client.
@@ -189,6 +191,10 @@ pub(crate) enum Refused {
 pub(crate) struct Gate {
     limits: IntakeLimits,
     state: Mutex<State>,
+    /// For those that wait to hold more memory: anything may free some. Who
+    /// waits for a turn is woken alone, by its own [`Conn::turn`]: hundreds may
+    /// wait, and all of them awake at each step of each request would take the
+    /// processor from the request.
     changed: Condvar,
     /// Connections closed to make room.
     pub(crate) made_way: Tally,
@@ -221,8 +227,19 @@ impl Gate {
         }
         s.next += 1;
         let id = s.next;
-        s.conns
-            .insert(id, Conn { client, seated: false, is_slow: false, stage: Stage::Head, since: now, held: 0, sock });
+        s.conns.insert(
+            id,
+            Conn {
+                client,
+                seated: false,
+                is_slow: false,
+                stage: Stage::Head,
+                since: now,
+                held: 0,
+                sock,
+                turn: Arc::default(),
+            },
+        );
         self.changed.notify_all();
         Ok(id)
     }
@@ -313,14 +330,19 @@ impl Gate {
             let first = !mine().any(|(other, c)| c.stage == Stage::Waiting && *other < id);
             if first && mine().filter(|(_, c)| c.stage == Stage::Reading).count() < at_once {
                 s.set(id, Stage::Reading);
-                self.changed.notify_all(); // the next in line may have a turn too
                 return Ok(());
             }
-            let left = deadline.saturating_duration_since(now);
+            let mut left = deadline.saturating_duration_since(now);
             if left.is_zero() {
                 return Err(Refused::Busy);
             }
-            s = self.changed.wait_timeout(s, left).unwrap_or_else(|p| p.into_inner()).0;
+            if first && s.has_no_more_tries(client, now, &self.limits) {
+                // A bad signature is forgotten with time, which wakes nobody.
+                let over = s.bad_signatures(client, now, &self.limits) + 1.0 - f64::from(self.limits.bad_signatures);
+                left = left.min(self.limits.forget_after.mul_f64(over) + Duration::from_millis(1));
+            }
+            let turn = s.conns.get(&id).ok_or(Refused::Closed)?.turn.clone();
+            s = turn.wait_timeout(s, left).unwrap_or_else(|p| p.into_inner()).0;
         }
     }
 
@@ -385,8 +407,10 @@ impl Gate {
 
     /// The answer is sent, and the memory given back.
     pub(crate) fn is_answered(&self, id: u64) {
-        if let Some(c) = self.lock().conns.get_mut(&id) {
-            (c.stage, c.held) = (Stage::Answered, 0);
+        let mut s = self.lock();
+        s.set(id, Stage::Answered);
+        if let Some(c) = s.conns.get_mut(&id) {
+            c.held = 0;
         }
         self.changed.notify_all();
     }
@@ -394,7 +418,7 @@ impl Gate {
     /// The connection is over.
     pub(crate) fn leave(&self, id: u64) {
         let mut s = self.lock();
-        s.conns.remove(&id);
+        s.remove(id);
         s.closing.remove(&id);
         self.changed.notify_all();
     }
@@ -404,6 +428,7 @@ impl Gate {
         let mut s = self.lock();
         let Some(client) = s.conns.get(&id).map(|c| c.client) else { return };
         s.client(client, now, &self.limits).proven = Some(now);
+        s.wake_next(client);
         self.changed.notify_all();
     }
 
@@ -442,18 +467,43 @@ impl Gate {
 impl State {
     /// Ends a connection from under its thread.
     fn cut_off(&mut self, id: u64) -> Option<Conn> {
-        let c = self.conns.remove(&id)?;
+        let c = self.remove(id)?;
         if c.held > 0 {
             self.closing.insert(id, c.held);
         }
         if let Some(sock) = &c.sock {
             let _ = sock.shutdown(Shutdown::Both);
         }
+        c.turn.notify_all();
         Some(c)
     }
 
+    /// Takes a connection out, which can be a turn for the next of its client.
+    fn remove(&mut self, id: u64) -> Option<Conn> {
+        let c = self.conns.remove(&id)?;
+        self.wake_next(c.client);
+        Some(c)
+    }
+
+    /// Wakes the first of a client that waits for its turn: no other of them
+    /// can have one, and when it does, it wakes the next. A turn hangs on what
+    /// the client's connections do, which only [`State::set`] and
+    /// [`State::remove`] change, and on what is known of its signatures.
+    fn wake_next(&self, client: IpAddr) {
+        let waiting = self.conns.iter().filter(|(_, c)| c.client == client && c.stage == Stage::Waiting);
+        if let Some((_, first)) = waiting.min_by_key(|(id, _)| **id) {
+            first.turn.notify_all();
+        }
+    }
+
+    /// Changes what a connection does, which can be a turn for the next of its
+    /// client. False when it is closed.
     fn set(&mut self, id: u64, stage: Stage) -> bool {
-        self.conns.get_mut(&id).map(|c| c.stage = stage).is_some()
+        let Some(c) = self.conns.get_mut(&id) else { return false };
+        c.stage = stage;
+        let client = c.client;
+        self.wake_next(client);
+        true
     }
 
     fn is_proven(&self, client: IpAddr, now: Instant) -> bool {
@@ -806,6 +856,101 @@ mod tests {
             g.has_sent_all(ids[0]);
             waiting.join().unwrap().expect("its turn came");
         });
+    }
+
+    /// What each of `ids` was told that waits for its turn while `then` happens
+    /// to the gate. Who is not told within ten seconds is missing.
+    fn told(g: &Gate, ids: &[u64], then: impl FnOnce()) -> Vec<(u64, Result<(), Refused>)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            for id in ids {
+                let tx = tx.clone();
+                s.spawn(move || tx.send((*id, g.wait_turn(*id, Instant::now() + Duration::from_secs(20)))));
+                // Once it says so, it waits: it lets go of the lock only then.
+                while g.lock().conns.get(id).is_none_or(|c| c.stage != Stage::Waiting) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let end = Instant::now() + Duration::from_secs(10);
+            then();
+            assert!(Instant::now() < end, "nobody was woken meanwhile");
+            let next = || rx.recv_timeout(end.saturating_duration_since(Instant::now())).ok();
+            let mut all: Vec<_> = std::iter::from_fn(next).take(ids.len()).collect();
+            all.sort_unstable_by_key(|(id, _)| *id);
+            g.close_unfinished(); // or a thread that nobody woke is waited for
+            all
+        })
+    }
+
+    /// Each waits alone, so whatever makes room for the next of a client has to
+    /// wake it.
+    #[test]
+    fn whoever_has_a_turn_is_woken_at_once() {
+        let gate = || {
+            let g = Gate::new(small());
+            let ids: Vec<u64> = (0..4).map(|_| g.enter(ip("192.0.2.1"), None, Instant::now()).unwrap()).collect();
+            turn(&g, ids[0]).unwrap();
+            turn(&g, ids[1]).unwrap();
+            (g, ids)
+        };
+        let now = Instant::now();
+        let close = |g: &Gate, id| g.close(&mut g.lock(), id, now);
+        type Step = (&'static str, fn(&Gate, u64));
+        let one_is_done: [Step; 4] = [
+            ("has sent all", |g, id| assert!(g.has_sent_all(id))),
+            ("is answered before its end", |g, id| g.is_answered(id)),
+            ("is gone", |g, id| g.leave(id)),
+            ("is closed for another", |g, id| g.close(&mut g.lock(), id, Instant::now())),
+        ];
+        for (what, step) in one_is_done {
+            let (g, ids) = gate();
+            let both = told(&g, &ids[2..], || {
+                step(&g, ids[0]);
+                while g.lock().conns[&ids[2]].stage == Stage::Waiting {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(g.lock().conns[&ids[3]].stage, Stage::Waiting, "only one has a turn");
+                step(&g, ids[1]);
+            });
+            assert_eq!(both, [(ids[2], Ok(())), (ids[3], Ok(()))], "one that {what}");
+        }
+        // The one in front is closed while it waits: it hears of it, and the
+        // next is in front.
+        let (g, ids) = gate();
+        let both = told(&g, &ids[2..], || {
+            close(&g, ids[2]);
+            g.leave(ids[0]);
+        });
+        assert_eq!(both, [(ids[2], Err(Refused::Closed)), (ids[3], Ok(()))]);
+        // The one in front gives up, and there is room before it has its answer.
+        let (g, ids) = gate();
+        assert_eq!(turn(&g, ids[2]), Err(Refused::Busy));
+        g.leave(ids[0]);
+        assert_eq!(told(&g, &ids[3..], || g.is_answered(ids[2])), [(ids[3], Ok(()))]);
+        // A good signature lifts the limit for all that wait.
+        let (g, ids) = gate();
+        let both = told(&g, &ids[2..], || g.good_signature(ids[0], now));
+        assert_eq!(both, [(ids[2], Ok(())), (ids[3], Ok(()))]);
+        // The end of the server.
+        let (g, ids) = gate();
+        let both = told(&g, &ids[2..], || {
+            g.close_unfinished();
+        });
+        assert_eq!(both, [2, 3].map(|i| (ids[i], Err(Refused::Closed))));
+    }
+
+    /// Time alone brings on a turn when a bad signature is forgotten, and it
+    /// comes right then: most of that time is over when the wait begins.
+    #[test]
+    fn a_turn_comes_when_a_bad_signature_is_forgotten() {
+        let limits = IntakeLimits { bad_signatures: 1, forget_after: Duration::from_secs(600), ..small() };
+        let g = Gate::new(limits);
+        let now = Instant::now();
+        let ids: Vec<u64> = (0..2).map(|_| g.enter(ip("192.0.2.1"), None, now).unwrap()).collect();
+        turn(&g, ids[0]).unwrap();
+        g.bad_signature(ids[0], now);
+        g.lock().clients.get_mut(&ip("192.0.2.1")).unwrap().bad = 1.0 / 600.0; // a second is left
+        assert_eq!(told(&g, &ids[1..], || {}), [(ids[1], Ok(()))]);
     }
 
     /// However many bad signatures came from an address, the next request

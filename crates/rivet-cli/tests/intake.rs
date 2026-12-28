@@ -9,11 +9,10 @@ use rivet_cli::serve::{ServeConfig, run_with};
 use rivet_github::app::Secret;
 use rivet_store::Store;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 const SECRET: &[u8] = b"0123456789abcdef-intake";
@@ -39,7 +38,7 @@ impl Server {
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = ServeConfig { db: dir.join("r.db"), threads };
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::channel();
         let s = stop.clone();
         let thread = std::thread::spawn(move || {
             run_with(&cfg, limits, "127.0.0.1:0", Secret::new(SECRET.to_vec()), s, |a| tx.send(a).unwrap())
@@ -104,84 +103,70 @@ fn behind_fly() -> IntakeLimits {
     IntakeLimits { behind_fly: true, ..IntakeLimits::default() }
 }
 
-/// Runs `what`, and says how much of a processor was left for one more thread
-/// meanwhile, from 0 to 1: how long it was at the same small sum, had each taken
-/// as long as the fastest. Others take the rest, on this machine or on its host.
-fn with_share<T>(what: impl FnOnce() -> T) -> (T, f64) {
-    let (on, ended) = channel::<()>();
-    std::thread::scope(|t| {
-        let share = t.spawn(move || {
-            let (started, mut fastest, mut sums) = (Instant::now(), Duration::MAX, 0);
-            while ended.try_recv() == Err(TryRecvError::Empty) {
-                let from = Instant::now();
-                std::hint::black_box((0..5000u64).fold(0, |a, i| std::hint::black_box(a ^ i)));
-                fastest = fastest.min(from.elapsed());
-                sums += 1;
-            }
-            fastest.as_secs_f64() * f64::from(sums) / started.elapsed().as_secs_f64()
-        });
-        let on = on; // goes with this thread, also when `what` panics
-        let out = what();
-        drop(on);
-        (out, share.join().unwrap())
-    })
+/// As many connections as a test holds at Rivet, to a program that does nothing
+/// but read from the first `read` of them, each in a thread: what it costs this
+/// machine that so many send, without anything of Rivet's.
+fn sent_to_nobody(held: usize, read: usize) -> Vec<TcpStream> {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pair = |i| {
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut other = l.accept().unwrap().0;
+        if i < read {
+            std::thread::spawn(move || while other.read(&mut [0; 8192]).is_ok_and(|n| n > 0) {});
+            (c, None)
+        } else {
+            (c, Some(other))
+        }
+    };
+    let (ours, unread): (Vec<_>, Vec<_>) = (0..held).map(pair).unzip();
+    ours.into_iter().chain(unread.into_iter().flatten()).collect()
 }
 
 /// 300 connections from five addresses, each with a perfect head, an
-/// unfinished body and the patience to send it byte by byte. What the same
-/// requests take while nobody is held is this machine's own time and does not
-/// count: a slow one took over 4 seconds for 20 rounds, with nothing wrong. It
-/// is taken before and after, never meanwhile, because what the held ones cost
-/// everybody in this process does count. The shorter one counts: other tests of
-/// this file hold connections too, in the same process and at the same time. To
-/// wait for one of them takes longer than all rounds may.
+/// unfinished body and the patience to send it byte by byte. To wait for one of
+/// them takes longer than all rounds may.
 ///
-/// Only a machine that others left less than a fifth of a processor, before and
-/// after, gets more tries, each with a new server, and of each round its shortest
-/// time counts: a wait for the held ones is there in every try, one for a
-/// processor is not. What the held ones take of it earns no try.
+/// What the same requests take while nobody is held is this machine's own time
+/// and does not count: a slow or busy one takes over 4 seconds for them, with
+/// nothing wrong. As much is sent meanwhile, to a program that is not Rivet, or
+/// the work of sending would count. It is taken before and after, never while
+/// they are held, because what they cost everybody in this process does count.
+/// The shorter one counts, as other tests of this file hold connections too.
 #[test]
 fn unfinished_requests_do_not_keep_signed_ones_out() {
     let limits = behind_fly();
-    let most = Duration::from_secs(3);
+    let most = Duration::from_millis(2500);
     assert!(most < limits.body_grace);
-    let round = |s: &Server, id: String| {
-        let started = Instant::now();
-        assert_eq!(s.deliver(&id, GITHUB), 202);
-        assert!(s.healthy());
-        started.elapsed()
-    };
-    let quiet = Server::start("quiet", 2, limits.clone());
-    let alone = |when: usize| with_share(|| (0..20).map(|i| round(&quiet, format!("{when}-{i}"))).sum::<Duration>());
-    let (mut own, mut share) = alone(0);
-    let mut shortest = [Duration::MAX; 20];
-    for tried in 1.. {
-        let s = Server::start("slow", 2, limits.clone());
-        let mut held: Vec<TcpStream> = (0..300)
-            .map(|i| s.connect(head(&format!("x{i}"), &format!("198.51.100.{}", i % 5), &forged(), 5000).as_bytes()))
-            .collect();
-        for (i, shortest) in shortest.iter_mut().enumerate() {
+    let rounds = |s: &Server, held: &mut [TcpStream], when: &str| -> Duration {
+        let round = |i| {
             held.iter_mut().for_each(|c| {
                 let _ = c.write_all(b"x");
             });
-            *shortest = round(&s, format!("d{i}")).min(*shortest);
-        }
-        assert_eq!(s.stored(), 20);
-        drop(held);
-        drop(s);
-        let (own_after, share_after) = alone(tried);
-        own = own.min(own_after);
-        let took: Duration = shortest.iter().sum();
-        if took < own + most {
-            break;
-        }
-        let spare = share.max(share_after);
-        assert!(
-            spare < 0.2 && tried < 5,
-            "{took:?}, and {own:?} with nobody else there; try {tried}, {spare:.2} to spare"
-        );
-        share = share_after;
-    }
+            let started = Instant::now();
+            assert_eq!(s.deliver(&format!("{when}{i}"), GITHUB), 202);
+            assert!(s.healthy());
+            started.elapsed()
+        };
+        (0..20).map(round).sum()
+    };
+    let reads = 5 * limits.reading_per_client;
+    let quiet = Server::start("quiet", 2, limits.clone());
+    let alone = |when: &str| {
+        let mut others = sent_to_nobody(300, reads);
+        rounds(&quiet, &mut others[..300], when)
+    };
+    let before = alone("before");
+    let s = Server::start("slow", 2, limits);
+    let mut held: Vec<TcpStream> = (0..300)
+        .map(|i| s.connect(head(&format!("x{i}"), &format!("198.51.100.{}", i % 5), &forged(), 5000).as_bytes()))
+        .collect();
+    let took = rounds(&s, &mut held, "d");
+    assert_eq!(s.stored(), 20);
+    drop(held);
+    drop(s);
+    let after = alone("after");
+    let own = before.min(after);
+    assert!(took < own + most, "{took:?}, and {own:?} with nobody else there");
 }
 
 /// Three addresses fill the memory for bodies with ones that never end.
