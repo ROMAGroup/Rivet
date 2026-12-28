@@ -108,8 +108,9 @@ fn behind_fly() -> IntakeLimits {
 /// requests take while nobody is held is this machine's own time and does not
 /// count: a slow one took over 4 seconds for 20 rounds, with nothing wrong. It
 /// is taken before and after, never meanwhile, because what the held ones cost
-/// everybody in this process does count. To wait for one of them takes longer
-/// than all rounds may.
+/// everybody in this process does count. The shorter one counts: other tests of
+/// this file hold connections too, in the same process and at the same time. To
+/// wait for one of them takes longer than all rounds may.
 #[test]
 fn unfinished_requests_do_not_keep_signed_ones_out() {
     let limits = behind_fly();
@@ -138,7 +139,7 @@ fn unfinished_requests_do_not_keep_signed_ones_out() {
     assert_eq!(s.stored(), 20);
     drop(held);
     drop(s);
-    let own = before.max(alone("after"));
+    let own = before.min(alone("after"));
     assert!(took < own + most, "{took:?}, and {own:?} with nobody else there");
 }
 
