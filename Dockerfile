@@ -2,7 +2,7 @@
 # deploy/fly/start.sh. Built by `fly deploy` (docs/fly.md)
 # or `docker build` (docs/self-hosting.md).
 
-FROM rust:1.97.0-slim-trixie@sha256:686a437ead83701e8f871e66e838c3ec55f46b5fc235b025756396ac823bdc51 AS build
+FROM rust:1.101.0-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS build
 WORKDIR /src
 COPY . .
 # Build with the toolchain baked into the image, without the components
@@ -11,7 +11,7 @@ COPY . .
 ENV RUSTUP_TOOLCHAIN=1.97.0
 RUN cargo build --release --locked -p rivet-cli
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/* \
